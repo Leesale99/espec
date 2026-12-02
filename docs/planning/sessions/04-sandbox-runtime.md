@@ -1,8 +1,9 @@
 # Session 04 — Sandbox runtime and ExecutionEnv
 
-**Status:** Ready
-**Planning output:** `docs/planning/plans/04-sandbox-runtime.md`
+**Status:** Complete — plan accepted
+**Planning output:** `docs/planning/plans/04-sandbox-runtime.md` (accepted)
 **Prior handoff:** `docs/planning/handoffs/03-to-04.md`
+**Next handoff:** `docs/planning/handoffs/04-to-05.md`
 **Read first:** Sessions 01–03 outputs; `docs/research/02-docker-sbx.md` and `03-execution-env-and-sandbox-bridge.md`; installed package/CLI references only where contested.
 
 ## Goal

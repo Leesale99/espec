@@ -1,8 +1,9 @@
 # Session 05 — Workspaces, isolation, and Git capture
 
-**Status:** Not started  
-**Planning output:** `docs/planning/plans/05-workspaces-and-git.md`  
-**Read first:** Sessions 01, 02, and 04 outputs; `docs/research/04-workspace-isolation-and-proof.md` §§1–4, 9–10; relevant `02-docker-sbx.md` workspace findings.
+**Status:** Ready
+**Planning output:** `docs/planning/plans/05-workspaces-and-git.md`
+**Prior handoff:** `docs/planning/handoffs/04-to-05.md`
+**Read first:** Sessions 01–04 outputs, especially accepted Plan 04 mount/resolver/retention contracts; `docs/research/04-workspace-isolation-and-proof.md` §§1–4, 9–10; relevant `02-docker-sbx.md` workspace findings.
 
 ## Goal
 
