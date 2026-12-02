@@ -1,8 +1,9 @@
 # Session 06 — Project hooks, checks, and artifacts
 
-**Status:** Not started  
-**Planning output:** `docs/planning/plans/06-hooks-checks-and-artifacts.md`  
-**Read first:** Sessions 01, 04, and 05 outputs; `docs/research/06-executable-specifications.md`; sketch §§7 and 12.
+**Status:** Ready
+**Planning output:** `docs/planning/plans/06-hooks-checks-and-artifacts.md`
+**Prior handoff:** `docs/planning/handoffs/05-to-06.md`
+**Read first:** Sessions 01–05 outputs, especially accepted Plan 05 capture/workspace contracts; `docs/research/06-executable-specifications.md`; sketch §§7 and 12.
 
 ## Goal
 
