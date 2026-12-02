@@ -32,7 +32,7 @@ The initial product is one host-side Pi Durable harness per project, Docker SBX 
 - **Do not use task-scoped documents for historical plans/proofs.** They retire at task termination; use session documents and immutable audit entries.
 - **A read-only Main mount is not necessarily safe.** Main may need a sanitized project view, not the main checkout with specs, `.env`, and `.git`.
 - **Same-repo sparse checkout is a compatibility mode, not automatically the hardened default.** Decide whether both layouts are implemented in MVP or only represented in configuration.
-- **“Pause,” “retry,” and “resume” are not free-form flags.** Define their exact Pi Durable abort/checkpoint/generation semantics and side-effect fencing.
+- **“Pause,” “retry,” and “resume” are not free-form flags.** Define their exact Pi Durable abort/checkpoint semantics and fresh attempt/task side-effect fencing.
 - **Resource claims cannot guarantee semantic independence.** They are conservative coordination metadata; integration and proof remain mandatory.
 - **Automatic promotion is separate from fast-forward mechanics.** Even with fast-forward-only promotion, decide whether a human must authorize the final ref update.
 

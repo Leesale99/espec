@@ -1,6 +1,7 @@
 # Plan 01 — MVP boundary and domain contracts
 
 > **Status:** Accepted
+> **Amendments:** A02-1 in [`02-durable-state-and-tasks.md`](02-durable-state-and-tasks.md) replaces the assumed general Pi generation fence with fresh attempt/task identity.
 > **Session:** 01 — MVP boundary and domain contracts
 > **Next:** [Handoff to session 02](../handoffs/01-to-02.md)
 > **Sources:** `docs/SKETCH_DESIGN.md`, `docs/research/07-planning-handoff.md`, and the decisions recorded during session 01
@@ -98,7 +99,7 @@ Original sketch criteria 19 and 21–23, and the enforceable-resource-claim port
 
 ### ADR-06 — Root-task-owned domain state, not synchronized statuses
 
-**Decision:** The root FeatureJob task owns one application snapshot containing `domainState`; Pi owns runtime task state/outcome/generation. Immutable `FeatureJobMetadata` links `jobId` to `rootTaskId` and contains no live status. A non-persisted view composes both.
+**Decision:** The root FeatureJob task owns one application snapshot containing `domainState`; Pi owns runtime task state/outcome. Immutable `FeatureJobMetadata` links `jobId` to `rootTaskId` and contains no live status. A non-persisted view composes both. Plan 02 clarifies that the root-owned application snapshot is session-scoped so it survives root termination/faults; it contains no mirrored runtime status.
 
 **Rationale:** Runtime and business states serve different purposes and can legitimately differ. One root task applies domain transitions, so there is no bidirectional synchronization or duplicate mutable job document.
 
@@ -149,7 +150,7 @@ Original sketch criteria 19 and 21–23, and the enforceable-resource-claim port
 | **Task** | A Pi-owned runtime execution record. Task completion is not a domain verdict. |
 | **Stage** | A logical RED, GREEN, integration, PROVE, or promotion unit, stable across retries. |
 | **Attempt** | One numbered execution of a stage with a fresh `AttemptId`. |
-| **Generation** | Pi-owned fencing value for a task execution; never invented or reused by the harness. |
+| **Model generation attempt** | Pi-internal model-request retry counter; diagnostic only, never a general task/stage fence. |
 | **Conversation** | A Pi-owned agent transcript/context identity. Summaries are non-authoritative continuation aids. |
 | **Worker** | An isolated GREEN implementation unit scoped to one GREEN attempt. |
 | **Claim** | Immutable worker-reported evidence tied to source/checks/artifacts. Never proof. |
@@ -176,7 +177,7 @@ Original sketch criteria 19 and 21–23, and the enforceable-resource-claim port
 - Digests match `^sha256:[0-9a-f]{64}$`.
 - Git OIDs are lowercase SHA-1/SHA-256 hexadecimal according to repository format.
 - Pi task/conversation and provider identifiers are non-empty opaque strings; harness code does not parse their structure.
-- `attemptNumber` starts at `1`; every retry receives a new `AttemptId` and increments the number. `generation` comes only from Pi.
+- `attemptNumber` starts at `1`; every retry receives a new `AttemptId`, increments the number, and creates a fresh Pi `TaskId`. The exact attempt/task tuple fences late effects. Pi 1.7.0 has no general task-generation fencing field.
 
 ```ts
 declare const brand: unique symbol;
@@ -199,7 +200,6 @@ type OperationId = Brand<string, "OperationId">;   // op_<ulid>
 
 type TaskId = Brand<string, "PiTaskId">;             // Pi-owned opaque
 type ConversationId = Brand<string, "PiConversationId">; // Pi-owned opaque
-type Generation = Brand<number, "PiGeneration">;     // Pi-owned fencing value
 type GitOid = Brand<string, "GitOid">;
 type Sha256 = Brand<string, "Sha256">;               // sha256:<64 hex>
 type IsoDateTime = Brand<string, "IsoDateTime">;
@@ -266,8 +266,7 @@ interface StageAttemptRef {
   stage: StageRef;
   attemptId: AttemptId;
   attemptNumber: number;
-  taskId: TaskId;
-  generation: Generation;
+  taskId: TaskId;             // Fresh Pi child task for every attempt.
 }
 
 interface ArtifactRef {
@@ -526,7 +525,7 @@ interface FeatureJobApplicationSnapshot {
 }
 ```
 
-The exact Pi checkpoint union is session 02's responsibility. Conditional validation requires `pausedFrom` for `paused`, `needsHumanFrom` plus a reason for `needs_human`, and an exact candidate/proof binding before promotion. Terminal states cannot retain active stage/attempt grants.
+The concrete Pi checkpoint union and expanded root-owned snapshot are defined by accepted Plan 02. Conditional validation requires `pausedFrom` for `paused`, `needsHumanFrom` plus a reason for `needs_human`, and an exact candidate/proof binding before promotion. Terminal states cannot retain active stage/attempt grants.
 
 The service creates an ephemeral `FeatureJobView` by joining metadata, root application snapshot/outcome, Pi runtime facts, and child stage records. It is never persisted. Normal combinations include `red_approval_pending` + sleeping, `green_active` + running/sleeping, and `needs_human` + sleeping. A faulted root task is surfaced as a runtime health problem rather than silently rewriting domain state.
 
@@ -716,8 +715,7 @@ approved plan + manual start while idle
   },
   "attemptId": "att_01jycq8f7wq2v4n6m0k8e3t5ae",
   "attemptNumber": 1,
-  "taskId": "pi-task-green-attempt-opaque",
-  "generation": 3
+  "taskId": "pi-task-green-attempt-opaque"
 }
 ```
 
@@ -792,7 +790,7 @@ approved plan + manual start while idle
 | FeaturePlan | Immutable session-scoped revisions | Planning path; prior revisions remain auditable. |
 | Approval decisions | Immutable session-scoped host-authenticated records | Trusted service; append-only. Signals are delivery, not history. |
 | FeatureJob metadata | Immutable session-scoped record with `jobId/rootTaskId` | Host at start; retained after termination. |
-| Job domain state | Root task application snapshot/checkpoint/outcome | Root workflow only; defined transitions. |
+| Job domain state | Root-owned session application snapshot plus root checkpoint/outcome | Root workflow only; defined transitions; no mirrored Pi runtime status. |
 | Task/stage runtime | Pi task records | Pi runtime; `scanTasks` is canonical history. |
 | Conversations | Pi conversation transcripts | Pi; summaries are continuation aids only. |
 | Source/target revisions | Git objects/refs | Trusted host Git code; target update only by CAS. |
@@ -856,7 +854,7 @@ Routine terminal handling stops unneeded sandboxes but preserves workspaces, com
 ### Replay and idempotency
 
 - `OperationId` is stable across retries of the same logical external effect. A retry must not mint a new identity merely because a process restarted.
-- `AttemptId + generation` fences late stage effects; a superseded attempt cannot approve, capture, prove, or promote for the current attempt.
+- The exact `(jobId, stageId, attemptId, attemptNumber, taskId)` tuple fences late stage effects; a superseded attempt cannot approve, capture, prove, or promote for the current attempt.
 - Approval subject comparison is exact. Replayed signals reference an existing immutable decision and cannot approve a newer revision.
 - Candidate/proof comparison includes commit/tree and all required identities; a changed candidate invalidates promotion eligibility.
 
@@ -867,7 +865,7 @@ Routine terminal handling stops unneeded sandboxes but preserves workspaces, com
 3. External sandbox/Git/hook effect versus operation commit: reconcile by `OperationId`, never blind repeat.
 4. Candidate/proof write versus root domain transition: derive safe recovery from immutable records, not worker claims.
 5. Target CAS versus recording promotion: inspect the actual ref and exact commit before deciding recovery.
-6. Cancellation versus late provider completion: generation/operation fencing prevents stale effects.
+6. Cancellation versus late provider completion: fresh attempt/task identity and operation fencing prevent stale effects.
 7. Cleanup versus capture/export: refuse removal while required work or evidence is unretained.
 
 Concrete transaction/checkpoint and reconciliation designs are owned by sessions 02, 04–06, and 09–10.
@@ -1047,7 +1045,7 @@ Concrete transaction/checkpoint and reconciliation designs are owned by sessions
 | 6 — Complete proof binding | Candidate/spec/config/approval/artifact identities established; full proof schema in sessions 06/09. |
 | 7 — New revision needs new proof | Candidate/target state rules and exact identity matching. |
 | 8 — Authenticated approvals | Immutable actor/subject/digest decisions and no agent approval capability. |
-| 9 — Replay-safe effects/cleanup | Operation/attempt/generation identities and explicit crash windows for later sessions. |
+| 9 — Replay-safe effects/cleanup | Operation and exact attempt/task identities plus explicit crash windows for later sessions. |
 | 10 — Context is not authority | Conversation summaries excluded from all authoritative sources. |
 
 ### 11.2 Sketch acceptance criteria
@@ -1057,7 +1055,7 @@ Concrete transaction/checkpoint and reconciliation designs are owned by sessions
 | 1–2 | Plan/start/domain/task linkage contracts established; runtime evidence in sessions 02/07/10. |
 | 3–8 | Exact spec/stage/claim/approval identities established; workflows and isolation in sessions 03–07. |
 | 9–10, 26 | Candidate/proof states and revision binding established; Git/gate implementation in sessions 06/09. |
-| 11 | Operation/attempt/generation identities and crash requirements established; implementation in sessions 02/04–06. |
+| 11 | Operation and exact attempt/task identities plus crash requirements established; concrete mapping in Plan 02 and implementation in sessions 02/04–06. |
 | 12–18 | Conversation/context not authoritative and service boundary established; Main behavior in sessions 03–05/10–11. |
 | 19, 21–23 | **Explicitly deferred post-MVP** with concurrent FeatureJobs/admission; session 08 designs the future increment and session 12 schedules it. |
 | 20 | Human-readable impact retained; enforceable cross-job claims deferred with session 08. |
@@ -1072,7 +1070,7 @@ No MVP product decision from this session remains unresolved. These are implemen
 
 | Question | Owner |
 |---|---|
-| Exact root checkpoint/document/signal storage and atomic serial-start/start-operation transaction | Session 02, with service transport in session 10 |
+| Exact root checkpoint/document/signal storage and atomic serial-start/start-operation transaction | Resolved by accepted Plan 02; service transport remains session 10 |
 | Main sanitized path view and final protected/sensitive path categories | Sessions 03 and 05 |
 | SBX `0.55.0` CLI compatibility versus researched `0.54.0`; network/secret translation | Session 04 |
 | Physical sparse isolation, symlink tests, and future separate-package implementation | Session 05; separate package remains post-MVP unless explicitly re-scoped |

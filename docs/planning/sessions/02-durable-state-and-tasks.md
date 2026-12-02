@@ -1,8 +1,9 @@
 # Session 02 — Durable state and task architecture
 
-**Status:** Ready  
-**Planning output:** `docs/planning/plans/02-durable-state-and-tasks.md`  
+**Status:** Complete  
+**Planning output:** `docs/planning/plans/02-durable-state-and-tasks.md` (accepted, including A02-1)  
 **Prior handoff:** `docs/planning/handoffs/01-to-02.md`  
+**Next handoff:** `docs/planning/handoffs/02-to-03.md`  
 **Read first:** Session 01 output and handoff; `docs/research/01-pi-durable.md`; installed `pi-durable` README/types only for contested API details.
 
 ## Goal
@@ -13,7 +14,7 @@ Define the canonical Pi Durable mapping for jobs, stages, LLM work, persistence,
 
 - Main-owned background FeatureJob versus a dedicated ownerless jobs conversation; creation/approval transaction boundary.
 - Child tasks for RED, GREEN, integration, PROVE, workers, and specialists; which work is only a conversation.
-- Phase/checkpoint contents, task inputs/outcomes, and retry attempt/generation identity.
+- Phase/checkpoint contents, task inputs/outcomes, and fresh retry attempt/task identity (amended by accepted A02-1).
 - Session/conversation/task document selection; document keys and retention; immutable audit entry taxonomy.
 - Typed signal definitions and single-use key derivation for plan approval, RED decisions, admission, operator decisions, and submission settlement.
 - Pause/resume/cancel/retry semantics using actual Pi Durable capabilities, including owned-subtree behavior and late side effects.
