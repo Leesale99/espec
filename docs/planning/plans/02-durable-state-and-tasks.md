@@ -1,9 +1,10 @@
 # Plan 02 — Durable state and task architecture
 
-> **Status:** Accepted, including Plan 01 amendment A02-1
+> **Status:** Accepted, including Plan 01 amendment A02-1 and Plan 03 amendment A03-1
 > **Session:** 02 — Durable state and task architecture
 > **Accepted foundation:** [`01-mvp-and-domain.md`](01-mvp-and-domain.md)
 > **Prior handoff:** [`../handoffs/01-to-02.md`](../handoffs/01-to-02.md)
+> **Accepted refinement:** [`03-agents-main-and-context.md`](03-agents-main-and-context.md) A03-1 adds one bounded RED worker per RED attempt; its Main/Planning/start refinements are consumed with this plan
 > **Verified runtime:** installed `@earendil-works/pi-durable` **1.7.0**
 > **Scope rule:** This plan defines durable orchestration and strict fake ports. It does not implement real RED/GREEN policy, sandboxes, Git, hooks, IPC, or TUI behavior.
 
@@ -84,7 +85,8 @@ There is no task `generation` field, no durable pause API, and no waiting state 
 Create one ownerless conversation per project during host initialization and store its opaque ID in `espec.project-control`. It has no user-facing agent role and no model work of its own. It is the audit transcript and the conversation owner of every FeatureJob root.
 
 ```text
-Main conversation (disposable planning/context; owns no FeatureJob)
+Main conversation (durable lean project assistant; owns no FeatureJob)
+Planning conversations (durable ownerless per planning effort; no FeatureJob or application root)
 
 Ownerless jobs conversation (one per project; audit entries)
 └── FeatureJob root — conversation-owned, background: true
@@ -92,6 +94,9 @@ Ownerless jobs conversation (one per project; audit entries)
     ├── RED/GREEN/integration/PROVE/promotion stage-attempt child — ordinary
     │   ├── task-owned stage conversation — only for model-using stages
     │   │   └── built-in pi.generation / pi.tool tasks
+    │   ├── RED worker child — ordinary, at most one within RED (A03-1)
+    │   │   └── task-owned RED worker conversation
+    │   │       └── built-in pi.generation / pi.tool tasks
     │   ├── GREEN worker children — ordinary, concurrent within GREEN
     │   │   └── task-owned worker conversation
     │   │       └── built-in pi.generation / pi.tool tasks
@@ -109,7 +114,7 @@ A root is never a child of a Main generation. `abandonOnRestart` is never set on
 
 - **Root task:** the only ordinary domain-transition executor and owner of all stage attempts.
 - **Stage task:** one physical attempt of a logical `StageRef`; produces evidence or a host result, never directly advances the job domain state.
-- **Worker task:** one GREEN worker within one GREEN attempt; produces a claim or structured failure, never proof.
+- **Worker task:** at most one RED worker within a RED attempt produces a specification change draft or structured failure; GREEN workers within one GREEN attempt produce claims or structured failures. Neither produces approval, proof, or domain state.
 - **Specialist task:** optional bounded child used when a specialist needs an independently durable join/abort lifecycle. It produces a structured report only.
 - **Task-owned conversation:** model transcript/context for a stage, worker, or specialist. It is not an authoritative result store.
 - **Built-in generation/tool tasks:** Pi-owned implementation details of a conversation run. The harness does not duplicate their status into domain documents.
@@ -361,6 +366,7 @@ Entries describe authoritative mutations, not every Pi runtime status change. Th
 |---|---:|---|---|
 | `espec.feature-job` | 1 | Jobs conversation; background | Domain transitions and terminal root summary. |
 | `espec.stage` | 1 | Root FeatureJob | One stage attempt's evidence/verdict/host result. |
+| `espec.red-worker` | 1 | RED stage attempt | One specification change draft or structured failure; A03-1. |
 | `espec.green-worker` | 1 | GREEN stage attempt | Worker claim or structured worker failure. |
 | `espec.specialist` | 1 | Requesting stage/worker | Structured specialist report only. |
 | `espec.command-receiver` | 1 | Root FeatureJob | Reference to one persisted operator command. |
@@ -493,7 +499,7 @@ Stage-specific behavior:
 
 | Stage | Conversation/children | Completed result required for root transition |
 |---|---|---|
-| RED | One task-owned RED conversation; optional specialists. | `red_submitted` with exact new spec identity. Approval is deliberately absent. |
+| RED | One task-owned RED orchestrator conversation; at most one ordinary RED worker child (A03-1); optional Scout specialists. Human collaboration in RED is not approval. | `red_submitted` with exact new spec identity captured/validated by trusted stage/host code after the worker's change draft and `author_red`. Approval is deliberately absent. |
 | GREEN | One orchestrator conversation plus at least two worker tasks in the acceptance fixture; optional specialists. | `green_claimed` with validated worker claim references and host handoff evidence. |
 | Integration | No LLM; trusted host effect port only. | `integrated` with immutable candidate. No proof or target update. |
 | PROVE | No LLM; trusted host gate port only. | `proof_verdict`; `proved` requires a host-written exact proof. Failed/inconclusive remains a completed verdict. |
@@ -502,6 +508,18 @@ Stage-specific behavior:
 ### 6.5 Worker, specialist, and command-receiver contracts
 
 ```ts
+interface RedWorkerTaskInput {
+  schemaVersion: 1;
+  projectId: ProjectId;
+  jobId: FeatureJobId;
+  redStage: StageRef;
+  redAttemptId: AttemptId;
+  workerId: WorkerId;
+  ordinal: 1;
+  approvedPlan: PlanRevisionRef;
+  configSnapshot: ConfigSnapshotRef;
+}
+
 interface GreenWorkerTaskInput {
   schemaVersion: 1;
   projectId: ProjectId;
@@ -538,6 +556,18 @@ type AgentWorkCheckpoint<R> =
   | { phase: "settle_specialists"; specialistTaskIds: TaskId[] }
   | { phase: "finalize"; result: R };
 
+type RedWorkerTaskResult = {
+  schemaVersion: 1;
+  jobId: FeatureJobId;
+  redAttemptId: AttemptId;
+  workerId: WorkerId;
+  artifacts: ArtifactRef[];
+} & (
+  | { kind: "red_work_completed"; result: ChildResultRef }
+  | { kind: "worker_failed"; failure: Failure }
+  | { kind: "worker_aborted" }
+);
+
 type WorkerTaskResult = {
   schemaVersion: 1;
   jobId: FeatureJobId;
@@ -570,7 +600,7 @@ interface CommandReceiverResult {
 }
 ```
 
-Worker and specialist tasks use `AgentWorkCheckpoint<WorkerTaskResult>` and `AgentWorkCheckpoint<SpecialistTaskResult>` respectively. Their specialist joins use `allSettled`; model waits use §8.3. `worker_failed`/`specialist_failed` are completed structured results; inability to produce a trustworthy result uses Pi `failed`, while a task-contract throw is `faulted`. Worker claims bind the captured commit and GREEN attempt; specialist reports bind the parent attempt and request digest. Neither has approval, proof, promotion, or domain-write capability.
+RED worker, GREEN worker, and specialist tasks use `AgentWorkCheckpoint<RedWorkerTaskResult>`, `AgentWorkCheckpoint<WorkerTaskResult>`, and `AgentWorkCheckpoint<SpecialistTaskResult>` respectively. Their worker/specialist joins use `allSettled`; model waits use §8.3. A RED stage admits at most one RED worker and no concurrent/replacement RED writer in the same attempt. The worker's `spec_change_draft` and `ChildResultRef` are defined by accepted Plan 03; trusted stage/host code captures/validates the actual spec and constructs `SpecRevisionRef`, so the worker cannot self-issue that identity or approval. `worker_failed`/`specialist_failed` are completed structured results; inability to produce a trustworthy result uses Pi `failed`, while a task-contract throw is `faulted`. GREEN worker claims bind the captured commit and GREEN attempt; specialist reports bind the parent attempt and request digest. No worker/specialist has approval, proof, promotion, or domain-write capability. Every RED retry creates a fresh RED attempt/task and fresh RED worker task.
 
 The command receiver starts at `{ phase: "wait" }`, commits a signal sleep whose next checkpoint is `{ phase: "settle" }`, then reads the signal once and completes with `CommandReceiverResult`. Its checkpoint union is exactly those two phase objects. The root re-reads and authorizes the persisted command. If the stage finishes first, the root aborts the receiver; a command record remains durable and may be reconciled, but cannot apply to a later snapshot revision.
 
@@ -914,11 +944,11 @@ root phase throws/restart limit → Pi faulted/orphaned without checkpoint
 **Steps:**
 
 1. Implement task-owned conversation creation, request IDs, notify keys, sleep/wake validation, and structured result persistence.
-2. Add parallel fake GREEN workers and optional specialist children under one GREEN stage.
+2. Add at most one fake RED worker under a RED attempt (A03-1), parallel fake GREEN workers, and optional specialist children under the corresponding stages.
 3. Inject crashes after conversation creation, after submit before sleep, during model request, after answer before stage commit, and during retry.
 4. Verify old submissions cannot wake/authorize a new attempt and transcripts cannot become proof.
 
-**Acceptance:** At least two workers run concurrently inside one job; all parking survives restart; duplicate request IDs create no duplicate submission; unanswered/malformed output never succeeds.
+**Acceptance:** At most one RED worker exists per RED attempt and cannot create approval/spec identity; at least two GREEN workers run concurrently inside one job; all parking survives restart; duplicate request IDs create no duplicate submission; unanswered/malformed output never succeeds.
 
 ### Phase 02.5 — Cancellation, retry, recovery, and effect crash windows
 

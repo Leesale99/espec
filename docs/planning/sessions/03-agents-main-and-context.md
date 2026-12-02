@@ -1,7 +1,7 @@
 # Session 03 — Agents, Main, delegation, and context
 
-**Status:** Ready  
-**Planning output:** `docs/planning/plans/03-agents-main-and-context.md`  
+**Status:** Complete — plan accepted
+**Planning output:** `docs/planning/plans/03-agents-main-and-context.md` (accepted, including A03-1)
 **Prior handoff:** `docs/planning/handoffs/02-to-03.md`  
 **Read first:** Sessions 01–02 outputs; `docs/research/05-context-tui-and-app-services.md` §1; `docs/research/01-pi-durable.md` §§3–4; sketch §§5, 8, 10.
 

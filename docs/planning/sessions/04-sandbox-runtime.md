@@ -1,8 +1,9 @@
 # Session 04 — Sandbox runtime and ExecutionEnv
 
-**Status:** Not started  
-**Planning output:** `docs/planning/plans/04-sandbox-runtime.md`  
-**Read first:** Sessions 01–02 outputs; `docs/research/02-docker-sbx.md` and `03-execution-env-and-sandbox-bridge.md`; installed package/CLI references only where contested.
+**Status:** Ready
+**Planning output:** `docs/planning/plans/04-sandbox-runtime.md`
+**Prior handoff:** `docs/planning/handoffs/03-to-04.md`
+**Read first:** Sessions 01–03 outputs; `docs/research/02-docker-sbx.md` and `03-execution-env-and-sandbox-bridge.md`; installed package/CLI references only where contested.
 
 ## Goal
 
