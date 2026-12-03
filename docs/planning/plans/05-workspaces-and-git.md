@@ -1,11 +1,11 @@
 # Plan 05 — Workspaces, isolation, and trusted Git capture
 
-> **Status:** Accepted, including Plan 03 amendment A05-1
+> **Status:** Accepted, including Plan 03 amendment A05-1 and Plan 06 amendment A05-2
 > **Session:** 05 — Workspaces, isolation, and Git capture
 > **Accepted foundations:** [`01-mvp-and-domain.md`](01-mvp-and-domain.md), including A02-1; [`02-durable-state-and-tasks.md`](02-durable-state-and-tasks.md), including A03-1; [`03-agents-main-and-context.md`](03-agents-main-and-context.md); and [`04-sandbox-runtime.md`](04-sandbox-runtime.md)
 > **Prior handoff:** [`../handoffs/04-to-05.md`](../handoffs/04-to-05.md)
 > **Next:** [Handoff to session 06](../handoffs/05-to-06.md)
-> **Accepted amendment:** A05-1 adds host-mediated `workspace_status` and `workspace_diff` to RED/GREEN worker profiles without adding standalone Git
+> **Accepted amendment:** A05-1 adds host-mediated `workspace_status` and `workspace_diff` to RED/GREEN worker profiles without adding standalone Git; A05-2 adds sequential post-capture validation materializations for hook execution without changing mount, access, or capture contracts
 > **Verified provider contract consumed:** SBX **0.55.0**, `@earendil-works/pi-env` **1.7.0**, and accepted Plan 04
 > **Local Git checked:** **2.56.1**, using disposable temporary repositories
 > **Scope rule:** This plan implements only `same_repo_sparse`. `separate_package` remains recognized and rejected with `SPEC_LAYOUT_UNSUPPORTED`. It defines physical workspaces, mount-plan assembly, host Git capture, and workspace retention. It does not implement hooks, claims/check verdicts, RED/GREEN business workflows, merge/candidate construction, proof execution/persistence, promotion, transport, or TUI behavior.
@@ -470,6 +470,7 @@ The bootstrap is `mounts[0]` and `sourceKind = "scratch"`; all remaining mounts 
 Additional rules:
 
 - Main has no Planning scratch or job mount. Planning scratch is never shared with Main, another Planning effort, a Scout, or a job.
+- A05-2: after RED or GREEN worker capture, trusted code may assemble **one** fresh `red_coordination` or `green_worker` validation materialization from that exact capture for hook execution. It reuses the accepted mount/access shapes, receives a new `WorkspaceId`/`SandboxId`/mount/policy identity, records the same exact attempt/worker/brief fence, and is admitted only after the pre-capture environment is drained. It is not a new capture, worker, or retry; mutation of its expected source invalidates the hook invocation.
 - RED `/source` contains the baseline specification for reading, while `/spec` is the only current writable specification view. The worker brief names exact `/spec/...` paths derived from the sealed repository scope. `/spec` physically contains no unassigned siblings.
 - GREEN coordination/worker source excludes every protected/gate/mutant/credential path, untracked/ignored host content, `.git`, and harness state. Scratch is not a capture source and never contains baseline/protected material.
 - A GREEN worker Scout never mounts the worker's live writable worktree. Delegation creates an immutable attenuated snapshot with a new digest/sandbox. Coordination/Planning Scouts may share a read-only sandbox only when Plan 04's exact read-boundary equality check passes; otherwise allocation gets a separate read-only sandbox or an immediate capacity error.

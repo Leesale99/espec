@@ -1,8 +1,9 @@
 # Session 07 — RED and GREEN workflows
 
-**Status:** Not started  
-**Planning output:** `docs/planning/plans/07-red-green-workflows.md`  
-**Read first:** Sessions 02–06 outputs; sketch §6; `docs/research/06-executable-specifications.md` §§2–5; handoff D7.
+**Status:** Ready
+**Planning output:** `docs/planning/plans/07-red-green-workflows.md`
+**Prior handoff:** `docs/planning/handoffs/06-to-07.md`
+**Read first:** Sessions 02–06 outputs, especially accepted Plan 06 hook/evidence/claim contracts and Plan 05 capture; sketch §6; `docs/research/06-executable-specifications.md` §§2–5.
 
 ## Goal
 

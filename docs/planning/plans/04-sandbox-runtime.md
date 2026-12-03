@@ -1,10 +1,11 @@
 # Plan 04 — Sandbox runtime and ExecutionEnv
 
-> **Status:** Accepted
+> **Status:** Accepted, including Plan 06 amendment A04-1
 > **Session:** 04 — Sandbox runtime and ExecutionEnv
 > **Accepted foundations:** [`01-mvp-and-domain.md`](01-mvp-and-domain.md), including A02-1; [`02-durable-state-and-tasks.md`](02-durable-state-and-tasks.md), including A03-1; and [`03-agents-main-and-context.md`](03-agents-main-and-context.md)
 > **Prior handoff:** [`../handoffs/03-to-04.md`](../handoffs/03-to-04.md)
 > **Next:** [Handoff to session 05](../handoffs/04-to-05.md)
+> **Accepted amendment:** A04-1 permits one sequential post-capture validation materialization per RED/GREEN owner so hook validation uses exact captured bytes; it adds no binding, mount, or agent capability
 > **Verified provider:** local SBX **v0.55.0**, build `46438929366.1`, commit `4e3a1998da25c1634f14e4c6ddc6ccefc9904449`
 > **Verified bridge:** `@earendil-works/pi-env` **1.7.0** package artifact and a disposable SBX smoke test
 > **Scope rule:** This plan defines trusted physical execution primitives and strict fake/provider conformance tests. It does not assemble project workspaces, capture Git revisions, implement hook/check semantics, implement RED/GREEN workflows, or define transport/TUI behavior.
@@ -813,6 +814,7 @@ Leases are explicit:
 - RED/GREEN stage coordination: held from stage preparation through finalization, including durable model sleeps, then released.
 - Worker/specialist: held for that exact task lifecycle and released on terminal/abort after drainage.
 - Host integration/PROVE: held only for the exact attempt.
+- A04-1: RED coordination and GREEN worker validation each acquire a **separate** lease after the pre-capture lease is released and drained, and never before. At most one active environment/lease exists per `(owner, binding)` at a time; the validation successor is a fresh workspace/sandbox/policy under the same exact attempt/worker fence, and its mutation invalidates the invocation rather than becoming new capture content.
 
 Holding a connection while a Pi task sleeps does not hold a task invocation or poll an LLM. Restart discards the cache and reconstructs it only on demand.
 
