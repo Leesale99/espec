@@ -262,7 +262,7 @@ Do not start with the TUI. The durable/sandbox/proof core is the risk; the TUI i
 
 Local:
 
-- `docs/SPEC.md` — preserved mechanical spec; `docs/MVP.md` — active plan and build order.
+- `docs/MVP.md` — the plan, build order and mechanical spec (single file).
 - `docs/research/01-pi-durable.md` … `06-executable-specifications.md` — details.
 - `node_modules/@earendil-works/pi-durable/README.md` — Pi Durable guide.
 - `node_modules/@earendil-works/pi-durable/dist/*.d.ts` — exact 1.7.0 API.

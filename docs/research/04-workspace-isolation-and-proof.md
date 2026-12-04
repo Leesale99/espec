@@ -8,7 +8,7 @@ Sources:
 - [Docker Sandboxes Git workflows](https://docs.docker.com/ai/sandboxes/workflows/git/)
 - [Docker Sandboxes security model](https://docs.docker.com/ai/sandboxes/security/)
 - Local Git 2.56.1 (`git worktree`, `git sparse-checkout`, `git merge-tree`, `git bundle`, `git commit-tree`)
-- [`../SPEC.md` §4, §7, §9](../SPEC.md)
+- [`../MVP.md` §3 (invariants), §13 (workspaces, capture, `specHash`), §14 (PROVE)](../MVP.md)
 
 ## 1. The problem
 

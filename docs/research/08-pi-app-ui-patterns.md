@@ -12,7 +12,7 @@ Sources:
   Raw URL form: `https://raw.githubusercontent.com/earendil-works/pi/v1.0.0/packages/coding-agent/src/experimental/durable/<file>`
 - `@earendil-works/pi-tui` v1.0.0 [`README.md`](https://raw.githubusercontent.com/earendil-works/pi/v1.0.0/packages/tui/README.md)
 - `@earendil-works/pi-durable` **1.7.0** installed here: [`README.md`](../../node_modules/@earendil-works/pi-durable/README.md) (1,154 lines)
-- [`05-context-tui-and-app-services.md`](05-context-tui-and-app-services.md), [`../SPEC.md`](../SPEC.md), [`../MVP.md`](../MVP.md)
+- [`05-context-tui-and-app-services.md`](05-context-tui-and-app-services.md), [`../MVP.md`](../MVP.md)
 
 Pinned: example repo **v1.0.0**; local `pi-durable` **1.7.0**; local `pi-tui` **1.7.0** (Pi install tree, per
 doc 05). The example's source was **read, not executed** — no command here was run.
