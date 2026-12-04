@@ -3,9 +3,9 @@
 > **Purpose:** Give the next planning session enough verified detail to brainstorm and decide architecture without re-reading the packages, CLI help, and vendor docs.
 >
 > **Researched:** 2026-12-01 (local machine)
-> **Design source:** [`../MVP-v2.md`](../MVP-v2.md) (active plan); mechanical spec in [`../SPEC.md`](../SPEC.md)
+> **Design source:** [`../MVP.md`](../MVP.md) (active plan); mechanical spec in [`../SPEC.md`](../SPEC.md)
 > **Status:** research notes, not decisions. The handoff/decision summary is [`07-planning-handoff.md`](07-planning-handoff.md).
-> **Historical:** these notes are evidence gathered 2026-12-01, not decisions. Where they disagree with an accepted decision, the decision wins (see MVP-v2 §2.1).
+> **Historical:** these notes are evidence gathered 2026-12-01, not decisions. Where they disagree with an accepted decision, the decision wins (see MVP §2.1).
 
 ## Pinned environment actually inspected
 
@@ -55,8 +55,8 @@ All temporary sandboxes created for these tests were removed.
 
 ## Highest-signal findings
 
-1. **The design's core durable pattern works in 1.7.0.** A FeatureJob can be a conversation-owned **background** Pi Durable task; Main abort/reset does not touch it, and a typed signal wakes it after a restart. This is the mechanical basis for "job survives Main". *Superseded by MVP v2 D7: the job is a child of a dispatcher task in an ownerless conversation; `background: true` is not used.*
-2. **Background is only allowed on conversation-owned tasks, not child tasks.** A FeatureJob should therefore be created directly in a conversation (`ownership: { kind: "conversation" }, background: true`), or be owned by a background anchor task. Stage tasks can be children of the FeatureJob. *Superseded by MVP v2 D7: the job is a child of a dispatcher task in an ownerless conversation; `background: true` is not used.*
+1. **The design's core durable pattern works in 1.7.0.** A FeatureJob can be a conversation-owned **background** Pi Durable task; Main abort/reset does not touch it, and a typed signal wakes it after a restart. This is the mechanical basis for "job survives Main". *Superseded by MVP D7: the job is a child of a dispatcher task in an ownerless conversation; `background: true` is not used.*
+2. **Background is only allowed on conversation-owned tasks, not child tasks.** A FeatureJob should therefore be created directly in a conversation (`ownership: { kind: "conversation" }, background: true`), or be owned by a background anchor task. Stage tasks can be children of the FeatureJob. *Superseded by MVP D7: the job is a child of a dispatcher task in an ownerless conversation; `background: true` is not used.*
 3. **Pi Durable has no external job queue and does not need one.** `watchTaskGraph()` is the live view; terminal task records remain queryable with `scanTasks`. A separate job catalog is optional and should not duplicate live state.
 4. **Typed signals are an exact fit for RED approval.** They are durable, may arrive before the sleep, survive restart, and hold no process while waiting. The host must authenticate the human before calling `harness.signal()`.
 5. **`sbx` is a CLI, not an SDK.** The supported control surface is `create/exec/cp/ls/inspect/stop/rm/policy/secret`. Parse JSON output, pin the version, and fail closed on missing/ambiguous state.
@@ -65,7 +65,7 @@ All temporary sandboxes created for these tests were removed.
 8. **Read-only is not confidentiality; clone mode is not hiding.** A `:ro` mount is readable. Clone mode still mounts the whole host repo read-only at `/run/sandbox/source`. Neither keeps specifications away from GREEN.
 9. **Host worktrees are the strongest simple GREEN isolation.** `sbx` mounts only the worktree directory, so the agent has no Git access and no history. Combine with sparse checkout excluding protected paths (verified: protected files stay in the commit tree) or a separate protected spec package.
 10. **`pi-env` over `sbx exec -i` is a viable `ExecutionEnv`.** It avoids per-call CLI startup, keeps the sandbox alive, and preserves file/exec semantics. This is the recommended bridge, not one `sbx exec` per tool call.
-11. **The TUI cannot be the durable runtime if closing it must not stop jobs.** Either run the harness as a separate host service and make the TUI a read-only/RPC client, or weaken the invariant. This is a key planning decision. *Resolved by MVP v2 D4/D5: closing the app stops work by design; one process, no service + client split.*
+11. **The TUI cannot be the durable runtime if closing it must not stop jobs.** Either run the harness as a separate host service and make the TUI a read-only/RPC client, or weaken the invariant. This is a key planning decision. *Resolved by MVP D4/D5: closing the app stops work by design; one process, no service + client split.*
 12. **Pi TUI is a low-level component kit.** It has editor, markdown, scroll views, lists, overlays, and alt-screen layouts, but no table/tree/dashboard components; the dashboard needs custom components.
 
 ## Caveats

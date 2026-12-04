@@ -1,6 +1,6 @@
-# MVP v2 — the app surface (build order)
+# MVP — the app surface (build order)
 
-> **Status:** Accepted 2026-12-04 by decisions D4–D10 (§2.1); approval record in §20; D10 (§2.1) consolidates the docs. This is now the only active plan and build order: it supersedes MVP v1 (the CLI surface, process model, milestones and narrative) and cites the preserved mechanical spec in `docs/SPEC.md`. Build starts at milestone M0.1 (§15). Nothing described here is implemented.
+> **Status:** Accepted 2026-12-04 by decisions D4–D11 (§2.1); approval record in §20. This is the only active plan and build order. It supersedes the v1 plan — whose CLI surface, process model, milestones and narrative were dropped and whose preserved mechanical detail lives in `docs/SPEC.md`. Build starts at milestone M0.1 (§15). Nothing described here is implemented.
 > **Preserved by reference, unchanged:** `docs/SPEC.md` §4 trust model and I1–I7; §7 workspaces, materialization, host capture and `specHash` (A-MVP-7..9); §8 config rules (argv arrays, env allowlist, `configHash`); §9 PROVE and A-MVP-11..13; §10 promotion and its refusal matrix; §11.3 the two crash windows.
 > **Reading rule:** read §1–§3 here, then the preserved sections in `docs/SPEC.md` as cited. The proof loop is not re-specified; only the process that hosts it changes.
 
@@ -35,19 +35,19 @@ v1's loop is a foreground batch process with a CLI-only approval surface. v2 kee
 
 The cost is stated once, plainly: **nothing runs while the app is closed**, and nothing can notify (`D4`). That is the same trade the v1 batch tool made, relocated from `espec run` to the app. No fiction about keepalive, no daemon.
 
-### 2.1 Decisions D1–D10
+### 2.1 Decisions D1–D11
 
-D1–D3 are inherited from MVP v1 and still bind; D4–D10 are v2's.
+D1–D3 are inherited from the v1 plan and still bind; D4–D11 are this plan's.
 
 **D1–D3 (inherited, still binding)**
 
 | ID | Decision | Consequence |
 |---|---|---|
-| D1 | **Archive the old plans.** Freeze plans 01–06 and sessions 07–12 into `docs/archive/`, and make `docs/MVP.md` the only active plan. | *Consequence:* the build order was §13, now `MVP-v2.md` §15; the archive becomes reference, not instruction. — amended by D10: the archive itself was deleted. |
+| D1 | **Archive the old plans.** Freeze plans 01–06 and sessions 07–12 into `docs/archive/`, and make `docs/MVP.md` the only active plan. | *Consequence:* the build order was §13, now §15 of this document; the archive becomes reference, not instruction. — amended by D10: the archive itself was deleted. |
 | D2 | **Agents run on the host in MVP.** `sbx` is deferred to M4. | *Consequence:* we accept the loss of host-fallback protection; the trust assumption in §4 is explicit and recorded. |
 | D3 | **One GREEN worker in MVP.** The candidate is the captured GREEN commit; the integration lane is deferred. | *Consequence:* no merge-tree candidate, no conflict resolution path, no parallel-worker state to model. |
 
-**D4–D10 (v2)**
+**D4–D11**
 
 | ID | Decision | Consequence |
 |---|---|---|
@@ -58,6 +58,7 @@ D1–D3 are inherited from MVP v1 and still bind; D4–D10 are v2's.
 | D8 | **`.espec/` holds evidence and workspace trees; SQLite holds every fact needed to resume.** | Rule: if a fact exists in both, one copy is wrong. No mirrored status, no UI prefs, no caches in `.espec/`. `.espec/state.sqlite` is the single durable store; `.espec/` is gitignored entirely while `espec.json` and `prompts/` stay tracked. |
 | D9 | **Main is a lean Project Assistant.** Cheap model, aggressive compaction, answers status questions from read-only tools (never from memory), reports rather than acts on anything irreversible. | No long agent loops in Main, no stage work in Main. See §7. |
 | D10 | **Delete the superseded documents.** `docs/MVP.md` is reduced to `docs/SPEC.md` (preserved sections only); `docs/SKETCH_DESIGN.md` and `docs/archive/` are deleted. | *Consequence:* one plan, one spec, no contradictory build order; the deleted corpus stays recoverable from git (`git show 5e34055:docs/archive/...`, `git show 5e34055:docs/SKETCH_DESIGN.md`). |
+| D11 | **The plan is named `MVP.md`.** Rename `docs/MVP-v2.md` → `docs/MVP.md`; the "v2" distinction died when v1's remaining content moved to `SPEC.md` (D10). | *Consequence:* one file name for the active plan again; all citations, the session entry point and the research index repointed. History is preserved by `git mv`. |
 
 ### 2.2 Invariant-preservation check
 
@@ -492,7 +493,7 @@ Checked against `node_modules/@earendil-works/pi-durable/README.md` (1.7.0) and 
 
 Each session starts fresh. Paste this as the task:
 
-> Read `docs/MVP-v2.md` in full. We are at milestone **M0.1**. Read `docs/SPEC.md` §4, §7, §8, §9, §10 and §11.3 only when M0.1 needs them. Implement M0.1 exactly as defined in §15 and stop when its acceptance criterion and tests pass.
+> Read `docs/MVP.md` in full. We are at milestone **M0.1**. Read `docs/SPEC.md` §4, §7, §8, §9, §10 and §11.3 only when M0.1 needs them. Implement M0.1 exactly as defined in §15 and stop when its acceptance criterion and tests pass.
 
 **M0.1 in scope**
 
@@ -521,19 +522,22 @@ Each session starts fresh. Paste this as the task:
 - [x] **D8 — `.espec/` is evidence, SQLite is truth.** `.espec/state.sqlite` is the single durable store; `.espec/` is gitignored; `proof.json` is demoted to export while remaining cross-checked at promotion. *Consequence:* no mirrored state, no UI prefs, no caches; deleting `.espec/` except `state.sqlite` loses evidence but never a resumable fact.
 - [x] **D9 — Main is a lean Project Assistant.** Cheap model, aggressive compaction, status answered from READ tools. *Consequence:* Main is not a stage worker and must not run agent loops.
 - [x] **D10 — Delete the superseded documents.** `docs/MVP.md` is reduced to `docs/SPEC.md` (preserved sections only); `docs/SKETCH_DESIGN.md` and `docs/archive/` are deleted. *Consequence:* one plan, one spec, no contradictory build order; the deleted corpus stays recoverable from git (`git show 5e34055:docs/archive/...`, `git show 5e34055:docs/SKETCH_DESIGN.md`).
+- [x] **D11 — The plan is named `MVP.md`.** `docs/MVP-v2.md` → `docs/MVP.md`; every citation repointed. *Consequence:* no file called `MVP-v2.md` remains; `git log --follow docs/MVP.md` crosses the rename.
 
-Approved 2026-12-04. D1–D3 (§2.1) and D4–D10 are binding.
+Approved 2026-12-04. D1–D3 (§2.1) and D4–D11 are binding.
 
 Two items are recorded as open technical questions rather than settled facts, and M0.1 must resolve them (§18 rows 7 and 8): whether the editor intercepts submitted input before a model turn (D6's mechanism; fallback is a pre-submit check in `src/app/slash.ts`), and whether a pid lock file is sufficient to refuse a second interactive instance.
 
 Changed in this approval:
 
 ```
-docs/MVP-v2.md            new: the accepted build order (D4–D9, §15 milestones)
+docs/MVP-v2.md (now docs/MVP.md)
+                          new: the accepted build order (D4–D9, §15 milestones)
 docs/research/08-pi-app-ui-patterns.md
                           new: the single-process reference pattern the D5 rationale cites
 docs/research/README.md   index entry 8
-docs/MVP.md               one pointer line in the header blockquote
+docs/MVP.md (v1, now docs/SPEC.md)
+                          one pointer line in the header blockquote
 ```
 
 Nothing was executed: no code, no dependency added, no commit. `@earendil-works/pi-tui` is still not installed; §18 row 1 and §15 M0.1 name that as the first setup step.
@@ -542,11 +546,19 @@ Changed in D10 (documentation consolidation):
 
 ```
 docs/SPEC.md              new: preserved proof-loop sections from MVP v1 (§2.1, §2.2, §4–§14, incl. §13 items 1–8)
-docs/MVP-v2.md            citations repointed to SPEC.md; D1–D3 moved to §2.1; D10 recorded
-docs/MVP.md               deleted (content preserved in docs/SPEC.md)
+docs/MVP.md (then docs/MVP-v2.md)
+                          citations repointed to SPEC.md; D1–D3 moved to §2.1; D10 recorded
+docs/MVP.md (v1)          deleted (content preserved in docs/SPEC.md)
 docs/SKETCH_DESIGN.md     deleted (historical sketch; recoverable in git)
 docs/archive/             deleted (superseded planning corpus; recoverable in git)
 docs/research/README.md   dead link fixed; superseded findings annotated
 docs/research/08-pi-app-ui-patterns.md
                           dead link fixed
+```
+
+Changed in D11 (naming):
+
+```
+docs/MVP-v2.md → docs/MVP.md
+                          rename (git mv); citations, session entry point and research index repointed
 ```

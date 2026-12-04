@@ -1,19 +1,19 @@
 # SPEC — the proof loop (preserved by reference)
 
-> **Status:** Not a plan. This is the mechanical detail (trust model, domain records, workspaces and capture, `specHash`, config, PROVE, promotion, failures, file layout) preserved byte for byte from the superseded `MVP v1` plan. The active plan and build order is [`MVP-v2.md`](MVP-v2.md).
-> **Section numbers are inherited unchanged from MVP v1** so that every `SPEC.md §N` citation in `MVP-v2.md` resolves. The missing numbers are the sections superseded by v2 and removed on purpose:
+> **Status:** Not a plan. This is the mechanical detail (trust model, domain records, workspaces and capture, `specHash`, config, PROVE, promotion, failures, file layout) preserved byte for byte from the superseded v1 plan. The active plan and build order is [`MVP.md`](MVP.md).
+> **Section numbers are inherited unchanged from MVP v1** so that every `SPEC.md §N` citation in `MVP.md` resolves. The missing numbers are the sections superseded by v2 and removed on purpose:
 
 | Removed | Superseded by |
 |---|---|
 | §1 Why this document exists | historical narrative; not needed |
-| §2.3 CLI surface | `MVP-v2.md` §4 |
-| §2.4 Process model | `MVP-v2.md` §3 |
-| §3 What MVP is not | `MVP-v2.md` §17 |
-| §13 milestone tables | `MVP-v2.md` §15 (the definition-of-done list stays) |
-| §15 decisions D1–D3 | moved to `MVP-v2.md` §2.1 |
-| §16 session entry point | `MVP-v2.md` §19 |
+| §2.3 CLI surface | `MVP.md` §4 |
+| §2.4 Process model | `MVP.md` §3 |
+| §3 What MVP is not | `MVP.md` §17 |
+| §13 milestone tables | `MVP.md` §15 (the definition-of-done list stays) |
+| §15 decisions D1–D3 | moved to `MVP.md` §2.1 |
+| §16 session entry point | `MVP.md` §19 |
 
-> **v2 deltas, stated once:** a job is no longer created by `espec run` — the dispatcher creates it (`MVP-v2.md` §8); `PROJECT_BUSY` is replaced by the one-slot FIFO queue (`MVP-v2.md` §8); `espec approve|promote|retry|abort` are slash commands with read-only CLI fallbacks (`MVP-v2.md` §4); the file layout in §12 is grown by `MVP-v2.md` §14; `espec retry <stage> [--note]` carries an operator note on the new `Attempt` (already reflected in §6's transition table).
+> **v2 deltas, stated once:** a job is no longer created by `espec run` — the dispatcher creates it (`MVP.md` §8); `PROJECT_BUSY` is replaced by the one-slot FIFO queue (`MVP.md` §8); `espec approve|promote|retry|abort` are slash commands with read-only CLI fallbacks (`MVP.md` §4); the file layout in §12 is grown by `MVP.md` §14; `espec retry <stage> [--note]` carries an operator note on the new `Attempt` (already reflected in §6's transition table).
 
 ## 2. The MVP loop
 
@@ -219,7 +219,7 @@ interface JobSnapshot {
 
 Pi Durable `1.7.0` via `@earendil-works/pi-durable` is already a dependency. One root task per job (`espec.feature-job`), created from the ownerless `espec.jobs` conversation and marked `background: true`. Child stage tasks: `espec.red`, `espec.green`, `espec.prove`. Stage conversations are task-owned. No queue, no scheduler, no second workflow engine.
 
-> **v2 delta:** the job is an `espec.feature-job` **child** of the `espec.dispatcher` task, not a background root task — `background: true` is not used (D7, `MVP-v2.md` §8.2).
+> **v2 delta:** the job is an `espec.feature-job` **child** of the `espec.dispatcher` task, not a background root task — `background: true` is not used (D7, `MVP.md` §8.2).
 
 `JobSnapshot` is written only by the root workflow, and only before each external effect. The write is the intent record; the effect is attempted after the commit. A crash between commit and effect is reconciled by the next root phase, which re-reads `JobSnapshot` and re-derives the effect.
 
@@ -245,7 +245,7 @@ Pi Durable `1.7.0` via `@earendil-works/pi-durable` is already a dependency. One
 
 **Concurrency.** There is no queue and no scheduler. At most one non-terminal job exists. `espec run` while another job is active fails with `PROJECT_BUSY` and exits non-zero.
 
-> **v2 delta:** `PROJECT_BUSY` is replaced by the one-slot FIFO `JobQueue` (`MVP-v2.md` §8); the row triggers `espec run` / `espec approve spec` / `espec retry` / `espec abort` are the same host functions reached by slash commands (`MVP-v2.md` §4, §15 A2).
+> **v2 delta:** `PROJECT_BUSY` is replaced by the one-slot FIFO `JobQueue` (`MVP.md` §8); the row triggers `espec run` / `espec approve spec` / `espec retry` / `espec abort` are the same host functions reached by slash commands (`MVP.md` §4, §15 A2).
 
 ## 7. Workspaces and capture (the part that must be exact)
 
@@ -562,7 +562,7 @@ Rule: no module may be reachable from an agent-facing path if it carries spec or
 
 ## 13. Definition of MVP done (items 4–8 still bind)
 
-> Milestones are owned by `MVP-v2.md` §15; the list below still binds.
+> Milestones are owned by `MVP.md` §15; the list below still binds.
 
 **Definition of MVP done:**
 
@@ -586,5 +586,5 @@ Rule: no module may be reachable from an agent-facing path if it carries spec or
 | Artifact store + hook manifest/observation protocol | `docs/research/06` | M4, as soon as execution is sandboxed or parallel |
 | Retention refs / export / cleanup | `git history (archived plans 04, 05)` | M5 |
 
-The archived planning corpus was **deleted** under D10 (`MVP-v2.md` §2.1); it is not "work we are behind on". It stays recoverable with `git show 5e34055:docs/archive/<path>`: each deferred mechanism keeps its design, its attack matrix, and its motivating failure mode, so re-adding it is a matter of reading one document rather than re-deriving the reasoning. The rule that keeps it honest: **re-add a deferred mechanism only together with the test that motivated it in the original plan.** A mechanism that arrives without its test is a mechanism nobody can justify.
+The archived planning corpus was **deleted** under D10 (`MVP.md` §2.1); it is not "work we are behind on". It stays recoverable with `git show 5e34055:docs/archive/<path>`: each deferred mechanism keeps its design, its attack matrix, and its motivating failure mode, so re-adding it is a matter of reading one document rather than re-deriving the reasoning. The rule that keeps it honest: **re-add a deferred mechanism only together with the test that motivated it in the original plan.** A mechanism that arrives without its test is a mechanism nobody can justify.
 
