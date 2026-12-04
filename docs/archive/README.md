@@ -1,5 +1,11 @@
 # Planning roadmap — executable-spec harness
 
+> **Status: Design archive — frozen 2026-12-04.** This corpus is a re-entry guide, not a build order.
+> **Active plan:** [`../MVP.md`](../MVP.md). Approved decisions D1–D3 are recorded in its §15.
+> **What is here:** accepted designs for capabilities the MVP defers — `sbx` sandboxing (plan 04), parallel GREEN and the integration lane (05/07/09), admission and reservations (08), service/RPC/auth (10), TUI (11), artifact store and hook protocol (06), and retention/export (04/05). Session briefs 07–12 and their handoffs are retained unchanged as the design record; they are not a queue of work.
+> **Rule:** re-add a deferred mechanism only together with the test that motivated it in the plan below. A mechanism that arrives without its test is a mechanism nobody can justify.
+> **Links:** relative links between `plans/`, `sessions/`, and `handoffs/` still resolve. Paths written as plain text (e.g. `docs/SKETCH_DESIGN.md`) are historical and were never links.
+
 > **Status:** Proposed roadmap from planning session 00; session briefs are ready for review.
 > **Source material:** [`../SKETCH_DESIGN.md`](../SKETCH_DESIGN.md) and [`../research/07-planning-handoff.md`](../research/07-planning-handoff.md).
 > **Rule:** Research and sketch recommendations are hypotheses until accepted in the relevant session.
