@@ -262,7 +262,7 @@ Do not start with the TUI. The durable/sandbox/proof core is the risk; the TUI i
 
 Local:
 
-- `docs/DESIGN.md` — original design.
+- `docs/SPEC.md` — preserved mechanical spec; `docs/MVP-v2.md` — active plan and build order.
 - `docs/research/01-pi-durable.md` … `06-executable-specifications.md` — details.
 - `node_modules/@earendil-works/pi-durable/README.md` — Pi Durable guide.
 - `node_modules/@earendil-works/pi-durable/dist/*.d.ts` — exact 1.7.0 API.

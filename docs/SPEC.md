@@ -1,42 +1,19 @@
-# MVP — executable-spec harness (proposal)
+# SPEC — the proof loop (preserved by reference)
 
-> **Status:** Approved 2026-12-04 by decisions D1–D3 (§15). This is the single active plan; implementation starts at milestone M0.1 (§13).
-> **Relationship to existing planning:** The corpus at `docs/planning/` is archived at `docs/archive/` as a design archive (see `docs/archive/README.md`). This document supersedes it as the build order.
-> **Supersedes for MVP scope:** Plan 01 §1.1 items 1,2,6,7 (partly), 12; Plan 04 in full; Plan 05 §1.2 #4,5,6,7,12,13,14; Plan 06 §1.2 #1,3,5,7; Plan 07–12 in full. Method: those plans are deferred, not refuted.
-> **Evidence base:** planning corpus at `docs/` (11.5k lines); research spikes in `docs/research/`.
+> **Status:** Not a plan. This is the mechanical detail (trust model, domain records, workspaces and capture, `specHash`, config, PROVE, promotion, failures, file layout) preserved byte for byte from the superseded `MVP v1` plan. The active plan and build order is [`MVP-v2.md`](MVP-v2.md).
+> **Section numbers are inherited unchanged from MVP v1** so that every `SPEC.md §N` citation in `MVP-v2.md` resolves. The missing numbers are the sections superseded by v2 and removed on purpose:
 
-## 1. Why this document exists
+| Removed | Superseded by |
+|---|---|
+| §1 Why this document exists | historical narrative; not needed |
+| §2.3 CLI surface | `MVP-v2.md` §4 |
+| §2.4 Process model | `MVP-v2.md` §3 |
+| §3 What MVP is not | `MVP-v2.md` §17 |
+| §13 milestone tables | `MVP-v2.md` §15 (the definition-of-done list stays) |
+| §15 decisions D1–D3 | moved to `MVP-v2.md` §2.1 |
+| §16 session entry point | `MVP-v2.md` §19 |
 
-The planning corpus is larger than the thing it plans. The ratio is the finding.
-
-| Measure | Value |
-|---|---:|
-| Planning docs | 11,539 lines |
-| Accepted plans 01–06 | 8,171 lines |
-| Implementation code | 0 files |
-| Phases planned in accepted plans | 35 |
-| Sessions remaining | 6 of 12 |
-| Phases implied by full roadmap | ~70 |
-| Named contracts | ~60 |
-| Crash/attack matrices | 23 |
-| Processes implied by prior MVP | 4 (host service, pi-env bridge daemon, sbx microVM, TUI client) |
-
-Plan size trend (accepted plans 01–06):
-
-| Plan | 01 | 02 | 03 | 04 | 05 | 06 |
-|---|---:|---:|---:|---:|---:|---:|
-| Lines | 1082 | 1028 | 1245 | 1403 | 1031 | 1302 |
-
-The trend is not converging. It accelerates because each plan must reconcile the previous plan's invariant surface before adding its own.
-
-Four root causes:
-
-1. **The threat model is a multi-user CI system; the product is a local single-user assistant.** Sandboxes, admission, reservations, service auth, artifact grants and tamper-evident stores are answers to adversaries that are not in the MVP room.
-2. **~70 serially dependent phases put first user-visible value around phase 60.** A plan that long has no honest feedback loop; every phase is validated only by the next plan.
-3. **Planning substituted for validating.** The riskiest facts — durable signal survives restart, spec-hiding workspace, host capture — were already proven in `docs/research/07-planning-handoff.md` §2. Everything after that is defensive elaboration around proven mechanics.
-4. **Every session had to preserve every earlier invariant, so the invariant list became a ratchet.** Nothing can be removed, only deferred with ceremony. Deferral costs a section; removal costs a fight.
-
-Thesis: **ship the proof loop, not the platform.**
+> **v2 deltas, stated once:** a job is no longer created by `espec run` — the dispatcher creates it (`MVP-v2.md` §8); `PROJECT_BUSY` is replaced by the one-slot FIFO queue (`MVP-v2.md` §8); `espec approve|promote|retry|abort` are slash commands with read-only CLI fallbacks (`MVP-v2.md` §4); the file layout in §12 is grown by `MVP-v2.md` §14; `espec retry <stage> [--note]` carries an operator note on the new `Attempt` (already reflected in §6's transition table).
 
 ## 2. The MVP loop
 
@@ -52,6 +29,8 @@ Thesis: **ship the proof loop, not the platform.**
 8. The GREEN agent works in a directory that physically cannot contain the spec paths; the host captures a second commit.
 9. PROVE runs `checks.prove` on a fresh materialization of the exact candidate plus the exact approved spec files.
 10. The host writes `proof.json` binding candidate OID + spec hash + config hash + per-check log hashes; `espec promote` CAS-updates the target ref to the proved OID.
+
+When the captured spec is wrong, the operator rejects it by starting a new attempt with feedback: `espec retry red --note "<what to change>"`. The note is stored on the new `Attempt` and given to the next RED agent as operator feedback; it is advisory input to the agent, never an approval.
 
 ### 2.2 States
 
@@ -87,46 +66,6 @@ Thesis: **ship the proof loop, not the platform.**
 
 Canonical path: `created → red_running → red_awaiting_approval → green_running → proving → proved → promoted`.
 Side states: `needs_human`, `cancelled`. Both are terminal for the current attempt; `needs_human` can be retried by a human action.
-
-### 2.3 CLI surface
-
-| Command | Effect | Durability note |
-|---|---|---|
-| `espec init` | Write `espec.json`, `.espec/` state dir, open SQLite. | Idempotent; refuses to overwrite a differing config. |
-| `espec plan "<goal>"` | Create `plan_` record; write markdown plan; print `planId` + `contentHash`. | Session doc committed before returning; hash is the approval subject. |
-| `espec approve plan [--rev N]` | Write `Approval { kind: "plan", subjectHash }` for revision N (default latest). | Approval record first; signal after. Crash between is recoverable. |
-| `espec approve spec` | Print full `specHash`; write `Approval { kind: "spec", subjectHash }`. | Separate action; never bundled with `run`. |
-| `espec run` | Resume or start the single job; foreground, resumable. | Every phase reads durable state; `Ctrl-C` loses nothing committed. |
-| `espec status [--json]` | Read `JobSnapshot` + task records; render state, attempts, hashes. | Read-only; no writes, no scheduling. |
-| `espec log <job>` | Print stage logs and check logs for a job/attempt. | Reads log files referenced by durable records. |
-| `espec promote <proof>` | CAS `update-ref` to the proved candidate OID. | Fails closed if proof/target/OID do not match. |
-| `espec abort` | Mark the active job `cancelled`; abort owned tasks. | Durable terminal write; partial workspaces retained. |
-| `espec retry <stage>` | Create a new `attemptId` for `red` or `green`; resume from that stage. | New attempt is explicit; old attempt record is retained. |
-
-### 2.4 Process model
-
-One process owns the Pi Durable harness and is the single writer. There is no service, no socket, and no TUI in MVP, so “closing the UI cannot stop a job” is trivially true: there is no UI to close. `Ctrl-C` stops the process; the job remains in durable state, and the next `espec run` resumes from the last committed checkpoint. Nothing is scheduled in the background while the process is gone — that is a deliberate non-feature, not an omission.
-
-## 3. What MVP is not
-
-| Deferred item | Why deferred | Returns at |
-|---|---|---|
-| `sbx` sandboxes | Trusted host/operator/repo in MVP; model safety is not the MVP threat. | M4 sandbox |
-| `pi-env` bridge | Only needed to talk to a sandbox. | M4 sandbox |
-| Toolchain image | Host already has Node/git/pnpm. | M4 sandbox |
-| Network/secret policy | No sandbox, no network boundary to enforce. | M4 sandbox |
-| Parallel GREEN workers | One GREEN attempt is enough to prove the loop. | M4 parallel GREEN |
-| Integration lane / merge-tree candidate | Single worker means the candidate is the GREEN capture. | M4 parallel GREEN |
-| Admission / reservations / concurrent jobs | At most one non-terminal job. | M5 admission |
-| Long-lived service + Unix-socket RPC | Foreground process is the single writer; no keepalive fiction. | M4 TUI |
-| TUI | `status` + `log` cover inspection; approval is explicit CLI. | M4 TUI |
-| Content-addressed artifact store + grants | Log files + hashes on the host are enough for one user. | backlog |
-| Two-phase hook manifest/observation protocol | Fixed `checks.*` argv arrays replace the hook contract. | backlog |
-| `claim_green` hook | Host capture is the only claim; no worker self-report. | backlog |
-| Sanitized Main/Planning views | There is no Main sandbox and no planning UI. | backlog |
-| PROVE standalone shallow copy | Fresh `git archive` per run is already isolated enough. | backlog |
-| Retention refs / export-before-cleanup | No sandbox teardown and no GC in MVP. | backlog |
-| Main-checkout fallback | Fail closed instead; no fallback path to protect. | backlog |
 
 ## 4. Trust model and invariants
 
@@ -194,12 +133,13 @@ interface Attempt {
   taskId: string;        // Pi Durable stage task
   baselineOid: string;
   dir: string;
+  note?: string;         // operator feedback from `retry --note`; this attempt only
   capturedOid?: string;
   specHash?: string;     // RED only; adopted by GREEN
 }
 ```
 
-`Attempt` carries `jobId`, `stage`, `attempt`, `attemptId`, `taskId`, `baselineOid`, `dir`, `capturedOid?`, `specHash?`. A retry always creates a new `attemptId`; an existing `attemptId` is never re-run.
+`Attempt` carries `jobId`, `stage`, `attempt`, `attemptId`, `taskId`, `baselineOid`, `dir`, `note?`, `capturedOid?`, `specHash?`. A retry always creates a new `attemptId`; an existing `attemptId` is never re-run. `note` is the operator's feedback for this attempt only: it is passed to the stage agent as prompt input and is never an input to capture, `specHash`, or `Proof`.
 
 ### A-MVP-4 — `SpecRevision`
 
@@ -279,6 +219,8 @@ interface JobSnapshot {
 
 Pi Durable `1.7.0` via `@earendil-works/pi-durable` is already a dependency. One root task per job (`espec.feature-job`), created from the ownerless `espec.jobs` conversation and marked `background: true`. Child stage tasks: `espec.red`, `espec.green`, `espec.prove`. Stage conversations are task-owned. No queue, no scheduler, no second workflow engine.
 
+> **v2 delta:** the job is an `espec.feature-job` **child** of the `espec.dispatcher` task, not a background root task — `background: true` is not used (D7, `MVP-v2.md` §8.2).
+
 `JobSnapshot` is written only by the root workflow, and only before each external effect. The write is the intent record; the effect is attempted after the commit. A crash between commit and effect is reconciled by the next root phase, which re-reads `JobSnapshot` and re-derives the effect.
 
 | From | Trigger | To | Write | Effect |
@@ -287,13 +229,13 @@ Pi Durable `1.7.0` via `@earendil-works/pi-durable` is already a dependency. One
 | `red_running` | RED task completed; capture OK | `red_awaiting_approval` | `capturedOid`, `specHash`, `SpecRevision` | None; agent already stopped |
 | `red_running` | capture/symlink/absence error | `needs_human` | `needsHumanReason` | Retain dir; no commit |
 | `red_awaiting_approval` | `espec approve spec` matches hash | `green_running` | `approvedSpec`, GREEN `Attempt` | Materialize GREEN minus specs; create `espec.green` |
-| `red_awaiting_approval` | `espec retry red` | `red_running` | new `attemptId` | New RED dir from same baseline |
+| `red_awaiting_approval` | `espec retry red [--note]` | `red_running` | new `attemptId`, `note?` | New RED dir from same baseline |
 | `green_running` | GREEN task completed; capture OK | `proving` | `candidateOid` | Fresh PROVE dir; create `espec.prove` |
 | `green_running` | capture error | `needs_human` | `needsHumanReason` | Retain dir; no commit |
 | `proving` | All checks exit 0; hashes match | `proved` | `Proof` | Write `proof.json` |
 | `proving` | Any check nonzero / hash mismatch | `needs_human` | `needsHumanReason` | Retain logs; no promotion |
 | `proved` | `espec promote` CAS OK | `promoted` | `promotedAt`, target ref | `git update-ref` |
-| `proved` | `espec retry green` | `green_running` | new `attemptId` | New GREEN dir; old proof retained |
+| `proved` | `espec retry green [--note]` | `green_running` | new `attemptId`, `note?` | New GREEN dir; old proof retained |
 | any live | `espec abort` | `cancelled` | `state` | Abort owned tasks; retain workspaces |
 | any live | Unrecoverable internal error | `needs_human` | `needsHumanReason` | Stop; no fallback |
 
@@ -302,6 +244,8 @@ Pi Durable `1.7.0` via `@earendil-works/pi-durable` is already a dependency. One
 **Approval wait.** The root sleeps on a typed signal: `espec.plan-decision` with `{ planId, contentHash }`, or `espec.spec-decision` with `{ attemptId, specHash }`. Duplicate or stale signals are ignored: the payload hash must equal the currently expected hash, and one wait consumes one key. The approve command writes the `Approval` record first, then sends the signal. A crash between the two is recoverable: on resume, the root scans for an unclaimed `Approval` whose `subjectHash` matches the expected hash and adopts it.
 
 **Concurrency.** There is no queue and no scheduler. At most one non-terminal job exists. `espec run` while another job is active fails with `PROJECT_BUSY` and exits non-zero.
+
+> **v2 delta:** `PROJECT_BUSY` is replaced by the one-slot FIFO `JobQueue` (`MVP-v2.md` §8); the row triggers `espec run` / `espec approve spec` / `espec retry` / `espec abort` are the same host functions reached by slash commands (`MVP-v2.md` §4, §15 A2).
 
 ## 7. Workspaces and capture (the part that must be exact)
 
@@ -560,7 +504,7 @@ Every refusal is a distinct code, exits non-zero, and writes nothing. A refusal 
 | Check failure (`checks.red` nonzero) | `needs_human` | human: `espec retry red` or `espec abort` | check logs, attempt directory |
 | Inconclusive check (exit 0, empty log) | `needs_human` | human: `espec retry green` (new attempt) | logs, `proof.json` with `verdict: "inconclusive"` |
 | Capture failure (symlink, absent-check, git error) | `needs_human` | human: inspect dir, `espec retry <stage>` | attempt directory untouched, no commit created |
-| Approval rejection (hash mismatch, explicit reject) | `red_awaiting_approval` (mismatch) / `needs_human` (reject) | human: approve the exact printed hash, or `espec retry red` | RED capture, unclaimed `Approval` ignored |
+| Approval rejection (hash mismatch, explicit reject) | `red_awaiting_approval` (mismatch) / `needs_human` (reject) | human: approve the exact printed hash, or `espec retry red --note "<why>"` | RED capture, unclaimed `Approval` ignored |
 | Infrastructure or process loss (SIGKILL, host crash, terminal closed) | unchanged — last committed state | `espec run` resume | SQLite, log files, attempt directories |
 
 `needs_human` is a state, not an error. The job stays durable and inspectable: `espec status` prints the reason, `espec log <job>` prints the stage logs. The only exits are `espec retry <stage>` and, in the approval case, `espec approve spec`.
@@ -571,6 +515,7 @@ Every refusal is a distinct code, exits non-zero, and writes nothing. A refusal 
 - A retry materializes a **new** directory. The previous attempt directory is never reused and never deleted.
 - Attempt commits are retained. Nothing is garbage-collected and no ref is moved.
 - On `attempt > limits.maxAttempts` the job enters `needs_human` with reason `MAX_ATTEMPTS`. Retrying past the limit requires editing config, which is a deliberate speed bump.
+- A retry may carry an optional `--note`. It is stored on the new `Attempt`, shown by `espec status --json` and printed as a header by `espec log`, and injected into that stage agent's prompt as a delimited operator-feedback section. It is advisory input to the agent only: it is not an approval, does not change `specHash`, is not an input to capture or `Proof`, and cannot skip the approval gate. A whitespace-only `--note` is rejected (`EMPTY_NOTE`).
 
 ### 11.3 The two crash windows we test
 
@@ -615,26 +560,9 @@ fixtures/                demo-repo/ — spec paths, a failing-then-passing check
 
 Rule: no module may be reachable from an agent-facing path if it carries spec or proof authority. `job/prove.ts`, `promote.ts`, `workspace/spec-hash.ts` and `workspace/capture.ts` are host-only; the tool registry imports none of them, and a unit test asserts that.
 
-## 13. Milestones
+## 13. Definition of MVP done (items 4–8 still bind)
 
-| Milestone | Demo / acceptance | Phases | Sessions |
-|---|---|---|---:|
-| M0 — skeleton + durable fake job | `init`/`plan`/`approve`/`run`/`status` work against fake RED and GREEN commands from config; kill and resume mid-job loses nothing; `PROJECT_BUSY` works; one acceptance test per state transition. | M0.1, M0.2 | 2 |
-| M1 — real RED | RED agent runs in a materialized directory; host capture; `specHash`; exact-hash approval; rejection loop. | M1.1, M1.2 | 2 |
-| M2 — real GREEN + PROVE | GREEN works with spec paths deleted and post-asserted absent; capture; candidate materialization with approved spec overwrite; check runner; `proof.json`; failure → `needs_human`. | M2.1, M2.2 | 2 |
-| M3 — promotion + hardening | CAS promote, refusal matrix, retry and attempt limits, the two crash tests, `status --json`, docs. | M3.1 | 1 |
-
-**Total: 7 phases.** The prior roadmap implied ~70. That is the entire delta this document argues for.
-
-| ID | Objective | Files touched | Acceptance |
-|---|---|---|---|
-| M0.1 | Durable job skeleton: `espec.json` load, SQLite store, root task, `init`/`plan`/`approve`/`status`. | `src/config.ts`, `src/domain/*`, `src/durable/harness.ts`, `src/cli.ts` | `plan` prints a content hash; `approve plan` binds it; a second `run` returns `PROJECT_BUSY`. |
-| M0.2 | Fake RED/GREEN stages + full transition table + resume. | `src/job/root.ts`, `src/job/red.ts`, `src/job/green.ts`, `src/durable/signals.ts` | Kill after `red_running`; next `run` resumes the same `attemptId`; one test per transition in the §6 table. |
-| M1.1 | Materialization and host capture for RED; `specHash`. | `src/workspace/materialize.ts`, `src/workspace/capture.ts`, `src/workspace/spec-hash.ts` | Capturing the same directory twice yields the same OID; `specHash` is stable across re-runs. |
-| M1.2 | RED agent in the directory, `approve spec`, rejection loop. | `src/job/red.ts`, `src/cli.ts`, `prompts/red.md` | Approving a stale hash is `HASH_MISMATCH`; rejecting then retrying produces a new `attemptId` and keeps the old dir. |
-| M2.1 | GREEN with spec paths physically absent, capture, candidate materialization. | `src/job/green.ts`, `src/workspace/materialize.ts`, `src/job/prove.ts` | GREEN dir contains no configured spec path; PROVE dir contains the approved spec bytes. |
-| M2.2 | Check runner, `proof.json`, verdicts, failure → `needs_human`. | `src/checks/run.ts`, `src/job/prove.ts` | Zero-exit-empty-log yields `inconclusive`; nonzero yields `failed_assertion`; only all-pass writes `proved`. |
-| M3.1 | CAS promote, refusal matrix, retry limits, crash tests, docs. | `src/promote.ts`, `tests/crash/*`, `docs/MVP.md` | All six refusals leave refs untouched; ref moves only for a `passed` proof on the reviewed OID. |
+> Milestones are owned by `MVP-v2.md` §15; the list below still binds.
 
 **Definition of MVP done:**
 
@@ -651,60 +579,12 @@ Rule: no module may be reachable from an agent-facing path if it carries spec or
 
 | Deferred capability | Designed in | Returns at |
 |---|---|---|
-| `sbx` sandbox + `pi-env` bridge | `docs/archive/plans/04-sandbox-runtime.md` | M4 |
-| Parallel GREEN workers + integration lane | `docs/archive/plans/05-workspaces-and-git.md`, `07`, `09` | M4 |
-| Admission / reservations / concurrent jobs | `docs/archive/plans/08-admission-and-reservations.md` | M5 |
-| Service + Unix-socket RPC + auth | `docs/archive/plans/10-service-api-and-security.md` | M5 |
-| TUI | `docs/archive/plans/11-tui-and-operations.md` | M5 |
-| Artifact store + hook manifest/observation protocol | `docs/archive/plans/06-hooks-checks-and-artifacts.md` | M4, as soon as execution is sandboxed or parallel |
-| Retention refs / export / cleanup | `docs/archive/plans/04`, `05` | M5 |
+| `sbx` sandbox + `pi-env` bridge | `docs/research/02`, `docs/research/03` | M4 |
+| Parallel GREEN workers + integration lane | `docs/research/04` | M4 |
+| Admission / reservations / concurrent jobs | `git history (archived plan 08)` | M5 |
+| Service + Unix-socket RPC + auth | `docs/research/05`, `docs/research/08` | M5 |
+| Artifact store + hook manifest/observation protocol | `docs/research/06` | M4, as soon as execution is sandboxed or parallel |
+| Retention refs / export / cleanup | `git history (archived plans 04, 05)` | M5 |
 
-The archive is not "work we are behind on". It is a re-entry guide: each deferred mechanism keeps its design, its attack matrix, and its motivating failure mode, so re-adding it is a matter of reading one document rather than re-deriving the reasoning. The rule that keeps it honest: **re-add a deferred mechanism only together with the test that motivated it in the original plan.** A mechanism that arrives without its test is a mechanism nobody can justify.
+The archived planning corpus was **deleted** under D10 (`MVP-v2.md` §2.1); it is not "work we are behind on". It stays recoverable with `git show 5e34055:docs/archive/<path>`: each deferred mechanism keeps its design, its attack matrix, and its motivating failure mode, so re-adding it is a matter of reading one document rather than re-deriving the reasoning. The rule that keeps it honest: **re-add a deferred mechanism only together with the test that motivated it in the original plan.** A mechanism that arrives without its test is a mechanism nobody can justify.
 
-## 15. Approval checklist
-
-- [x] **D1 — Archive the old plans.** Freeze plans 01–06 and sessions 07–12 into `docs/archive/`, and make `docs/MVP.md` the only active plan. *Consequence:* the build order is §13; the archive becomes reference, not instruction.
-- [x] **D2 — Agents run on the host in MVP.** `sbx` is deferred to M4. *Consequence:* we accept the loss of host-fallback protection; the trust assumption in §4 is explicit and recorded.
-- [x] **D3 — One GREEN worker in MVP.** The candidate is the captured GREEN commit; the integration lane is deferred. *Consequence:* no merge-tree candidate, no conflict resolution path, no parallel-worker state to model.
-
-Approved 2026-12-04. D1 was executed: `docs/planning/` is now `docs/archive/`. D2 and D3 are binding for MVP scope.
-
-Commands executed on approval (recorded for reproducibility):
-
-```bash
-mkdir -p docs/archive
-git mv docs/planning/plans     docs/archive/plans
-git mv docs/planning/sessions  docs/archive/sessions
-git mv docs/planning/handoffs  docs/archive/handoffs
-git mv docs/planning/README.md docs/archive/README.md
-rmdir docs/planning
-# prepend a header note to docs/archive/README.md marking the corpus as a design archive
-```
-
-`git mv` preserves history for every moved file; nothing is deleted, and `git log --follow` keeps working. The header note is the only content change.
-
-Decisions D1–D3 are confirmed. The archive is frozen; implementation proceeds from §13, starting at M0.1.
-
-## 16. Session entry point
-
-Each implementation session starts fresh with no prior conversation. Paste this as the task:
-
-> Read `docs/MVP.md` in full. We are at milestone **M0.1**. Do not open `docs/archive/` unless M0.1 needs a specific deferred design. Implement M0.1 exactly as defined in §13 and stop when its acceptance criterion and tests pass.
-
-**M0.1 in scope**
-
-- `espec.json` load and strict validation: unknown fields and unknown `version` are rejected (§8); `configHash` computed over canonical JSON.
-- SQLite durable store via `@earendil-works/pi-durable`: one ownerless `espec.jobs` conversation, one background root task kind `espec.feature-job`.
-- Exactly the six records in §5. No additional record types.
-- CLI verbs `init`, `plan "<goal>"`, `approve plan [--rev N]`, `status [--json]`.
-- One acceptance test per row of the §6 transition table that M0.1 can reach, plus `PROJECT_BUSY`.
-
-**M0.1 explicitly out**
-
-- Any `sbx`, sandbox, bridge, container, or network code.
-- Any long-lived service, socket, RPC, or TUI.
-- `run`, the RED/GREEN agents, capture, checks, proof, and promotion (those are M0.2+).
-- Any domain state not in the §6 transition table, and any mirrored Pi task status.
-- Any abstraction layer added "for later" — M2 and M4 will need one when they need it.
-
-**Setup facts for a fresh machine:** the root `package.json` already declares `@earendil-works/pi-durable`, `@earendil-works/pi-ai`, and `@earendil-works/chord` at `^1.7.0`; `pnpm` is the package manager (`pnpm-workspace.yaml` exists). Verify the installed version before coding and record it, rather than trusting this line.
