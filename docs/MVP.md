@@ -693,7 +693,7 @@ Each implementation session starts fresh with no prior conversation. Paste this 
 
 **M0.1 in scope**
 
-- `espec.json` load and strict validation: unknown fields and unknown `version` are rejected (A-? §8); `configHash` computed over canonical JSON.
+- `espec.json` load and strict validation: unknown fields and unknown `version` are rejected (§8); `configHash` computed over canonical JSON.
 - SQLite durable store via `@earendil-works/pi-durable`: one ownerless `espec.jobs` conversation, one background root task kind `espec.feature-job`.
 - Exactly the six records in §5. No additional record types.
 - CLI verbs `init`, `plan "<goal>"`, `approve plan [--rev N]`, `status [--json]`.
