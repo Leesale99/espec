@@ -2,7 +2,7 @@
 
 > **Status:** decided. A record of the shipping decision, not a description of implemented behaviour. Nothing here is built; the install commands fail until the first Release exists. Terminology, error codes and milestone IDs follow [`MVP.md`](MVP.md) (§5, §17, §18, §20, §21).
 >
-> **Context:** the repo has no git remote configured; `ORG` and `<version>` below are placeholders. Measurements are from the 1.7.0 dependency tree installed in this repo (`node_modules/.pnpm`).
+> **Context:** the repo is public at `github.com/Leesale99/espec` (`git@github.com:Leesale99/espec.git`), so the owner is spelled out in the URLs below; `<version>` remains a placeholder. Package counts and sizes in §4 and §8 were measured on the 1.7.0 dependency tree this decision was taken against, not re-measured since the move to 1.8.0.
 
 ## 1. Decision
 
@@ -46,10 +46,10 @@ The release `package.json` differs from the working one (which has `main`, no `b
   "engines": { "node": ">=24.15.0" },
   "private": true,
   "dependencies": {
-    "@earendil-works/chord": "1.7.0",
-    "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-durable": "1.7.0",
-    "@earendil-works/pi-tui": "1.7.0"
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-durable": "1.8.0",
+    "@earendil-works/pi-tui": "1.8.0"
   }
 }
 ```
@@ -57,10 +57,10 @@ The release `package.json` differs from the working one (which has `main`, no `b
 | Rule | Reason |
 |---|---|
 | Exact pins, no `^` or `~` | A release is a deliberate act; a re-install of the same tarball must resolve the same versions. |
-| The four `@earendil-works` packages move on one version line | `pi-tui` is installable from the registry but is not yet in this repo's `package.json`; MVP §21 row 1 requires adding it at the same line. The values above are the installed 1.7.0 line; 1.8.0 is the current registry latest. |
+| The four `@earendil-works` packages move on one version line | `pi-tui` is installable from the registry but is not yet in this repo's `package.json`; MVP §21 row 1 requires adding it at the same line. The values above are the current registry latest for all four, and are the 1.8.0 line this repo is installed on. |
 | `main` is dropped | `bin` is the only entry point; a stale `main` invites `require("espec")`. |
 | `private: true`, no `npm publish` step | Guard against an accidental publish; the Release asset is the channel. This does not preclude publishing later (§10). |
-| `bundleDependencies` only in the bundled job | Set at pack time in the materialized tree (a pack-time `npm pkg set`, or a generated list of the 92 resolved names), immediately before `npm pack`. It is never a permanent field: a committed `bundleDependencies` would silently change what a local `npm pack` produces. |
+| `bundleDependencies` only in the bundled job | Set at pack time in the materialized tree (a pack-time `npm pkg set`, or a generated list of the resolved package names), immediately before `npm pack`. It is never a permanent field: a committed `bundleDependencies` would silently change what a local `npm pack` produces. |
 | `bin` target needs `#!/usr/bin/env node` | npm creates the shim from the shebang; without it the shim execs the file and fails. The repo is `"type": "module"`, so `dist/cli.js` must be valid ESM on Node's loader — no `require`, no CJS-only dependency. |
 
 ## 5. Version enforcement
@@ -79,7 +79,7 @@ The release `package.json` differs from the working one (which has `main`, no `b
 **a. One-liner (recommended).** Resolves the latest Release, verifies the checksum, installs globally, then verifies:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ORG/espec/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Leesale99/espec/main/install.sh | sh
 ```
 
 The URL is the repo file on the default branch, not a Release asset: `releases/latest/download/<asset>` resolves only to assets attached to the latest Release, so it cannot serve `install.sh`.
@@ -92,7 +92,7 @@ The script is version-pinned internally: it resolves the newest `v*` Release thr
 
 ```sh
 npm i -g --allow-remote=all \
-  "https://github.com/ORG/espec/releases/download/v<version>/espec-<version>.tgz"
+  "https://github.com/Leesale99/espec/releases/download/v<version>/espec-<version>.tgz"
 espec --version
 ```
 
@@ -101,8 +101,8 @@ npm 12 blocks remote tarball URLs and git installs by default, so `--allow-remot
 **c. Dev convenience only, never the release channel.**
 
 ```sh
-npx github:ORG/espec
-pnpm dlx --package github:ORG/espec espec
+npx github:Leesale99/espec
+pnpm dlx --package github:Leesale99/espec espec
 ```
 
 Git installs run `prepare`, not `prepublishOnly`, so the repo must build on install. npm 12 blocks git installs (`--allow-git=all`); pnpm 10.26+/11+ blocks the git dependency's build unless approved (`pnpm approve-builds -g`, `allowBuilds`). These paths track `main` and are for contributors, not operators.
@@ -150,7 +150,7 @@ The bundled asset needs one extra step before packing: materialize a real tree i
 
 | Fact | Consequence |
 |---|---|
-| Measured in this repo: 92 packages, 132 MB unpacked; 190 non-exact ranges inside transitive `dependencies` (`gaxios ^7`, `node-fetch ^3`, `ws` optional peers). | Exact top-level pins do not pin the tree. Lean installs can drift between two installs of the same tarball. |
+| Measured on the 1.7.0 tree in this repo: 92 packages, 132 MB unpacked; 190 non-exact ranges inside transitive `dependencies` (`gaxios ^7`, `node-fetch ^3`, `ws` optional peers). Not re-measured on 1.8.0, which adds `@earendil-works/pi-images`; the named examples still resolve as stated. | Exact top-level pins do not pin the tree. Lean installs can drift between two installs of the same tarball. |
 | The three direct deps pin their own deps exactly, including `@anthropic-ai/sdk 0.129.0`, `openai 7.59.0`, AWS SDK `3.1127.0`. | Drift surface is HTTP and utility chains, not the LLM client. |
 | Licences are Apache-2.0 and MIT; no copyleft. | Lean redistributes no third-party code. Bundling redistributes the tree, so the bundled tarball must carry `LICENSE`/`NOTICE` for it. |
 
