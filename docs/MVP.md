@@ -17,8 +17,8 @@ Do not relitigate these while building; they are rules, not open questions.
 1. **No daemon, no headless mode.** Nothing runs and nothing notifies while the app is closed.
 2. **One writer process.** Closing the app parks invocations without writing outcomes; reopening resumes them.
 3. **One job slot.** No queue, no priorities, reservations, admission, or preemption.
-4. **Human authority never traverses a model.** Approve, promote, and abort are editor-intercepted slash commands.
-5. **SQLite is truth; `.espec/` is disposable.** `.espec/` holds `state.sqlite` (the store), check logs, disposable work trees, derived `export/` bundles, and the ephemeral `app.lock`; everything except `state.sqlite` is regenerable or expendable.
+4. **Human authority never traverses a model.** Approve, promote, and abort are consumed by host code in the editor's submit path: `/approve spec`, `/start`, `/promote` and `/abort` never become a `pi.user` entry and never reach a model.
+5. **SQLite is truth; `.espec/` is disposable.** `.espec/` holds `state.sqlite` (the store), the ephemeral lock directory `.espec/state.sqlite.lock/`, the diagnostics-only `app.lock`, check logs, disposable work trees, and derived `export/` bundles; everything except `state.sqlite` is regenerable or expendable.
 6. **Agents run on the host.** There is no sandbox yet; the trust assumption in §3 is explicit.
 7. **One GREEN worker.** The candidate is the captured GREEN commit; there is no integration lane.
 
@@ -96,9 +96,9 @@ Canonical path: `created → red_running → red_awaiting_approval → green_run
 | I5 | **Separate exact-subject human approval.** Plan and spec approvals are distinct human actions over exact content: the plan approval is the `(planId, rev)` in the job task's immutable input, the spec approval is the `capturedOid` typed back at the prompt and carried by one signal. | `/start` input immutability; `/approve spec` compares the typed prefix to the pending attempt's `capturedOid` and refuses `INVALID_PREFIX` otherwise. Never a warning. |
 | I6 | **Durable single-writer state.** One process owns one SQLite store; state advances only by committed checkpoints. | `Harness.open(openNodeSqliteStorage(...))`; no second writer; a second interactive instance is refused, and the job task holds the only slot. |
 | I7 | **Fail closed.** Missing spec path, symlink, spec verification mismatch, busy slot, capture error → stop with a typed error. | `throw` in the relevant host module; no fallback branch exists in the MVP. |
-| I8 | **Human-authority actions are unreachable from the model.** Approve, promote, and abort cannot be performed by any agent path. | `src/app/slash.ts` intercepts the input before a submission forms; no registry contains such a function; a unit test asserts both (§17). No tool-confirmation flow exists to bypass. |
-| I9 | **One writer process.** A second interactive instance is refused (`ESPEC_RUNNING`); every read-only verb (`status`, `log`, `export`) opens with `readOnly: true`, and writes then reject with `ReadOnlySession`. | `.espec/app.lock` + `Harness.open(..., { readOnly: true })`; no code path opens the storage read-write outside `OpenDurable()`. |
-| I10 | **`.espec/` holds no durable fact.** It contains only `state.sqlite` (the store), the ephemeral `app.lock`, disposable work trees, check logs, and derived `export/` bundles — nothing else; every one regenerable or expendable; SQLite is authority. | Review rule plus the §11 table; any new file under `.espec/` must cite how it is regenerated. |
+| I8 | **Human-authority actions are unreachable from the model.** Approve, promote, and abort cannot be performed by any agent path. | `src/app/slash.ts` is called from the editor's submit callback, which returns before `session.prompt()` for authority commands; there is no other code path that submits user text to a model; no registry contains such a function; a unit test asserts both (§17). No tool-confirmation flow exists to bypass. |
+| I9 | **One writer process.** A second interactive instance is refused (`ESPEC_RUNNING`); every read-only verb (`status`, `log`, `export`) opens with `readOnly: true`, and writes then reject with `ReadOnlySession`. | An atomic `mkdir` lock directory `.espec/state.sqlite.lock/` (via `proper-lockfile`) acquired **before** `Harness.open` and held past `harness.close()`, with a heartbeat, a stale threshold, and an `onCompromised` handler that fails closed by aborting the process rather than continuing to write; `Harness.open(..., { readOnly: true })`; no code path opens the storage read-write outside `OpenDurable()`. `.espec/app.lock` is diagnostic metadata only — never the authority that permits or forbids. |
+| I10 | **`.espec/` holds no durable fact.** It contains only `state.sqlite` (the store), the ephemeral lock directory `.espec/state.sqlite.lock/`, the diagnostics-only `app.lock`, disposable work trees, check logs, and derived `export/` bundles — nothing else; every one regenerable or expendable; SQLite is authority. | Review rule plus the §11 table; any new file under `.espec/` must cite how it is regenerated. |
 
 ### 3.2 What we give up
 
@@ -133,7 +133,7 @@ espec - one OS process
 | One command queue | Every view-originated intent is a plain value (`{ type: "approve-spec", prefix }`, `{ type: "start", planId, rev }`, `{ type: "select", jobId }`, `{ type: "retry", stage, note }`) pushed onto one queue and executed in order. Two intents never interleave. |
 | Rendering | The view subscribes to the sources it needs (`harness.watchTaskGraph`, conversation watches, doc watches) and re-renders on each commit value. There is no polling loop and no state cached outside a watch value. |
 | Not the only writer | Model-driven writes (tools, stage tasks) commit through the Task runtime, which is already serialized by the Harness commit line. The controller queue is for human intents; **this is not a global write lock** and must not be described as one. |
-| Model is downstream | Slash commands are consumed by `src/app/slash.ts` from the editor before a submission is formed. A `/approve spec`, `/start`, `/promote` or `/abort` never becomes a `pi.user` entry and never reaches a model. |
+| Model is downstream | Slash commands are consumed by `src/app/slash.ts`, which is called from the editor's submit callback and returns before `session.prompt()` for authority commands. A `/approve spec`, `/start`, `/promote` or `/abort` never becomes a `pi.user` entry and never reaches a model, and no other code path submits user text to a model. |
 
 ### 4.2 Views
 
@@ -148,13 +148,15 @@ Hotkeys `F1` dashboard, `F2` plan, plus `/dashboard` and `/plan`. The active vie
 
 | Concern | Behavior |
 |---|---|
-| Session lock | `OpenDurable()` writes `.espec/app.lock` = `{ pid, startedAt, version }` after a successful `Harness.open`, and removes it on close. This is our code, not a pi-durable feature: pi-durable documents "one process writes a storage at a time" and no cross-process write lock, so the lock must be explicit. |
-| Second interactive instance | Refused: `ESPEC_RUNNING` plus `Another espec app owns .espec/state.sqlite (pid 4812, started 14:02). Open the dashboard there: F1. Or run \`espec status\`.` Exit non-zero, write nothing. |
-| Stale lock | If the recorded pid is not alive (`process.kill(pid, 0)` throws `ESRCH`), reclaim the lock, print one notice line, continue. Pid reuse is an assumption to verify at M0.1 (§22). |
+| Session lock | `OpenDurable()` takes an atomic `mkdir` lock directory `.espec/state.sqlite.lock/` — the dependency of record is `proper-lockfile`, which pi itself already uses in `coding-agent/src/core/auth-storage.ts`. It is acquired **before** `Harness.open`, held past `harness.close()`, and released in a `finally`. Options: `stale: 30_000`, `update: 10_000`, `realpath: false` (the store may not exist yet on first run). `proper-lockfile` refreshes the lock's mtime on every `update`, so liveness is the heartbeat and never a pid. An `onCompromised` handler fails closed: it aborts the process rather than keep writing without the lock. This is our code, not a pi-durable feature — pi-durable documents "One process writes a storage at a time; **there is no cross-process locking**." Only writable opens take the lock; `readOnly: true` verbs never do. |
+| Second interactive instance | Refused: `proper-lockfile`'s `ELOCKED` maps to `ESPEC_RUNNING` plus `Another espec app owns .espec/state.sqlite (pid 4812, started 14:02). Open the dashboard there: F1. Or run \`espec status\`.` The pid and start time are read from `.espec/app.lock` for display only; if it is absent or malformed the message omits them and the refusal stands. Exit non-zero, write nothing. |
+| Stale lock | Reclaimed by `proper-lockfile` when the lock directory's heartbeat has not been refreshed for `stale` (30 s); a live owner refreshes it every `update` (10 s). Pid liveness is never consulted, so pid reuse and containers cannot produce a false refusal. The trade-off is stated rather than hidden: a heartbeat lock always trades a **false-`ESPEC_RUNNING` window** (a stalled-but-alive writer whose heartbeat lapsed) against a **takeover window** (a stale lock reclaimed while the original is somehow still writing). We pick one threshold deliberately and document it; these values are the M0.1 starting point and are re-confirmed against real close/reopen timing at M0.1 (§21, §22). An unreadable or malformed `app.lock` is never a reason to refuse and never a reason to proceed — it is display metadata only. |
 | `espec status [--json]` while the app runs | Opens the Harness with `{ readOnly: true }`, which pi-durable supports beside a live writer (SQLite file locks). Every write, `resume()`, and task-running call rejects with `ReadOnlySession`. The value is the state at open — a snapshot, not a live view. |
 | `espec log <job>` while the app runs | Same read-only open; reads durable records plus the log files they reference. No writes. |
 | `espec export <jobId>` \| `espec export plan <planId> [--rev N]` while the app runs | Same read-only open; renders the durable `Proof` into `.espec/export/<jobId>/` or the `Plan` revision into `.espec/export/plan/<planId>/plan.md`. No writes to the store, one derivable directory on disk (§14.1). |
 | Live view of another process's commits | Not offered. A `readOnly: true` Harness holds the state committed at open, and pi-durable documents no cross-process live watch, so `status` says "snapshot at open" and nothing pretends to be live. |
+
+**Why the lock exists at all.** SQLite's WAL journal with `synchronous = NORMAL`, `BEGIN IMMEDIATE` for writable transactions, and a 5 s busy timeout (`busyTimeoutMs: 5_000`) keep the **file** consistent and let a read-only reader work beside a live writer; a competing writer is refused with `SQLITE_BUSY` rather than corrupting anything. None of that serializes the **Session mutation line** — the scheduler, the seq/ID checks, task state, sleep deadlines and the `resume()` scan would all be duplicated or fought over by two writable Harnesses. The lock exists so "one writer process" is a fact the API enforces rather than a convention the operator remembers.
 
 ## 5. CLI surface
 
@@ -405,7 +407,8 @@ A view value computed from: (1) live task graph nodes that are `sleeping` on the
 | Stage work trees | `.espec/work/<jobId>/<taskId>/` | Disposable; regenerable from `baselineOid` plus the agent's run. |
 | Stage and proof check logs | `.espec/jobs/<jobId>/...` | Referenced by `CheckRecord.logPath`. Too large for SQLite; not authority. |
 | Derived export bundles | `.espec/export/<jobId>/proof.json` + copied logs, `.espec/export/plan/<planId>/plan.md` | Written by `espec export` only; regenerable at any time (§14.1). |
-| Session lock | `.espec/app.lock` | Ephemeral (§4.3). |
+| Session lock directory | `.espec/state.sqlite.lock/` | Atomic `mkdir` lock with a heartbeat (§4.3). Ephemeral: reclaimed after `stale` on any abnormal exit. |
+| Diagnostic lock metadata | `.espec/app.lock` | `{ pid, startedAt, version }`, rendered in the `ESPEC_RUNNING` message only. Ephemeral, never authority (§4.3). |
 | `espec.json`, `prompts/` | Repo root, tracked | Not under `.espec/`. |
 
 Rules:
@@ -745,7 +748,7 @@ Each of these reasons must render with its resolving command (M2.1 for the RED r
 
 **Spec approval is one signal, nothing to adopt.** The job task sleeps on `tx.signal(jobTaskId, SpecDecision, attemptId, { specCommitOid })`, where the payload's `attemptId` is the RED stage's `taskId` (A-MVP-2) — a durable fact committed atomically with the wake. The `/approve spec <prefix>` controller command issues that signal; the signal commit **is** the approval. A retry creates a new stage task, so the signal key (the attempt id) is fresh and pi-durable's single-use-key rule is satisfied without a sequence counter. Because there is nothing written before the signal, there is nothing that can get out of sync: after a crash the job is either still sleeping (approval never committed) or awake in `green_running` (approval committed with the wake). No adoption scan exists because no orphan record can exist.
 
-**Signals are unauthenticated by themselves.** Anyone who can submit can signal a task. The host, not the signal, authenticates the human: `src/app/slash.ts` intercepts `/approve spec` before a submission forms and compares the typed prefix to the pending attempt's `capturedOid` (I8). The signal is the transport for a decision the host already validated, not the authority itself.
+**Signals are unauthenticated by themselves.** Anyone who can submit can signal a task. The host, not the signal, authenticates the human: `src/app/slash.ts` is called from the editor's submit callback, which returns before `session.prompt()` for `/approve spec`, and compares the typed prefix to the pending attempt's `capturedOid` (I8); there is no other path that submits user text to a model. The signal is the transport for a decision the host already validated, not the authority itself.
 
 ### 16.5 App killed mid-run
 
@@ -772,12 +775,13 @@ Everything else is out of scope for crash testing because it does not exist in t
 
 **Why two windows are enough.** No stage performs a non-deterministic external effect: the only writes outside the state store are a git object store (deterministic), `update-ref` (atomic CAS), a terminal bell byte (no durable fact), and files under `.espec/` (idempotent rewrites). Postcondition reconciliation therefore replaces the operation journal: on resume the host recomputes the expected postcondition and compares it with the world.
 
-The app adds two things outside the job state machine. Neither is a new external effect:
+The app adds three things outside the job state machine. None is a new external effect:
 
 | Addition | Class | Verdict |
 |---|---|---|
 | `.espec/export/` bundles (proof and plan renders) | Idempotent file rewrite | Safe; recomputable from the `Proof` or `Plan` record at any time (§14.1). |
-| `.espec/app.lock` (session lock) | Write-once on open, removed on close | Safe; recreatable, and a stale lock is detected and reclaimed (§4.3). |
+| `.espec/state.sqlite.lock/` (session lock) | `mkdir` lock with a heartbeat; released in a `finally`, and reclaimed after `stale` on any abnormal exit | Safe. A SIGKILL leaves the directory behind, and the next start reclaims it only after the stale window; that delay is the documented false-`ESPEC_RUNNING` window, not a leak (§4.3). |
+| `.espec/app.lock` (diagnostics) | Idempotent rewrite on open | Safe; display metadata only, never the authority that permits or forbids a write (§4.3). |
 
 **Rule: if a non-deterministic external effect is ever added — anything whose second execution differs from its first — this section grows before that effect ships.** The bell is not one: it writes a byte to a terminal and no durable fact depends on it.
 
@@ -788,12 +792,13 @@ src/
   cli.ts                 verbs, exit codes, view selection
   config.ts              load + validate espec.json
   app/
-    open.ts              OpenDurable: lock file, Harness.open, registry, resume,
-                         view selection by argv
+    open.ts              OpenDurable: heartbeat lock directory, Harness.open,
+                         registry, resume, view selection by argv
     view.ts              DurableView / DurableController types; plain-value only
     dashboard.ts         alt-screen dashboard, attention banner, job list (§6)
     plan.ts              plan view; `/commit plan` and `/start` handlers
-    slash.ts             slash parsing; human-only handlers (start/approve spec/promote/abort)
+    slash.ts             slash parsing; submit-callback router; human-only handlers
+                         (start/approve spec/promote/abort)
     notify.ts            attention watcher, bell, in-memory debounce
   domain/
     types.ts             Plan, Attempt, Proof, CheckRecord, JobCheckpoint
@@ -828,7 +833,7 @@ fixtures/                demo-repo/ - spec paths, a failing-then-passing check
 
 Every module above keeps the path shown; `src/cli.ts` is amended (view selection, `ESPEC_RUNNING`, read-only verbs) and `src/job/*`, `src/workspace/*`, `src/checks/*`, `src/export.ts`, `src/promote.ts`, `src/durable/*`, `src/config.ts` keep their responsibilities.
 
-**Host-only module rule.** No module reachable from an agent-facing path may carry spec, proof, or promotion authority. `job/prove.ts`, `promote.ts`, `workspace/verify-spec.ts`, `workspace/capture.ts` are host-only, and no tool registry imports any of them; a unit test asserts that, and asserts that no registry exposes an approve/promote/abort/ref-writing entry.
+**Host-only module rule.** No module reachable from an agent-facing path may carry spec, proof, or promotion authority. `job/prove.ts`, `promote.ts`, `workspace/verify-spec.ts`, `workspace/capture.ts` are host-only, and no tool registry imports any of them; a unit test asserts that, and asserts that no registry exposes an approve/promote/abort/ref-writing entry. The I8 test asserts the structural property, not a hook: the submit-callback router in `src/app/slash.ts` returns "handled" for `/approve spec <prefix>`, `/start`, `/promote` and `/abort`, no code path calls `session.prompt()` with those texts, and the model-facing tool registry contains no approval, promotion or abort entry.
 
 ## 18. Milestones
 
@@ -844,7 +849,7 @@ The order is set by the proof loop; the UI trails it. Five milestones, eight pha
 
 | ID | Objective | Files touched | Acceptance |
 |---|---|---|---|
-| M0.1 | App skeleton: config load, `.espec/state.sqlite`, `OpenDurable()`, session lock, view boundary, one fake-stage job created by a test-only entry point, `espec init`, `espec status [--json]` read-only. | `src/app/open.ts`, `src/app/view.ts`, `src/app/dashboard.ts`, `src/cli.ts`, `src/config.ts` | `espec` opens, `espec status` prints the same jobs as of open, a second `espec` exits `ESPEC_RUNNING`, closing mid-fake-stage and reopening resumes the same stage task. |
+| M0.1 | App skeleton: config load, `.espec/state.sqlite`, `OpenDurable()`, heartbeat session lock directory, view boundary, one fake-stage job created by a test-only entry point, `espec init`, `espec status [--json]` read-only. | `src/app/open.ts`, `src/app/view.ts`, `src/app/dashboard.ts`, `src/cli.ts`, `src/config.ts` | `espec` opens, `espec status` prints the same jobs as of open, a second `espec` exits `ESPEC_RUNNING`, closing mid-fake-stage and reopening resumes the same stage task. |
 | M0.2 | Job task + slot + attention + bell + park-on-close. | `src/job/root.ts`, `src/app/notify.ts`, `src/app/slash.ts`, `src/domain/state.ts` | One slot: a `/start` while a job is live returns `SLOT_BUSY` and writes nothing; a terminal job frees the slot in its own terminal commit and the next `/start` succeeds; all three attention conditions derive; bell fires once per `(jobId, state, stageTaskId)`. |
 | M1.1 | Planning view, `/commit plan`, `/start` as plan approval, `espec export plan`. | `src/app/plan.ts`, `src/app/slash.ts`, `src/export.ts`, `src/domain/types.ts` | `/commit plan` writes only the `Plan` record and no file; `espec export plan <planId> [--rev N]` renders `plan.md` matching the record body and deleting it changes nothing; `/start --rev 1` creates the job task whose immutable input is `{ planId, rev, baselineOid }`; `/start --rev 2` binds a different revision, so the two jobs are distinguishable by their input; `sourceConversationId` points at a real conversation. |
 | M2.1 | Real RED: materialization, host capture, `checks.red`, captured OID, and the RED report. | `src/job/red.ts`, `src/workspace/*`, `src/checks/run.ts`, `src/report/red.ts`, `src/config.ts`, `prompts/red.md` | Same dir captured twice → same OID; the job reaches `red_awaiting_approval` unattended and prints the full `capturedOid`; (a) a RED whose spec tests accidentally pass makes `test:red` exit nonzero → `needs_human` `CHECK_FAILED` and no approval is offered; (b) a check that exits 0 with an empty log → `needs_human` `CHECK_INCONCLUSIVE`; (c) the report's changed-path list and scenario headings match the captured commit's actual `git diff-tree` and file bytes. |
@@ -897,7 +902,7 @@ The order is set by the proof loop; the UI trails it. Five milestones, eight pha
 
 ## 21. Verified vs assumed
 
-Checked against `node_modules/@earendil-works/pi-durable/README.md` (1.8.0) and `package.json` in this repo.
+Checked against `node_modules/@earendil-works/pi-durable/README.md` and the installed `@earendil-works/pi-tui` / `@earendil-works/chord` sources (all 1.8.0), and `package.json` in this repo.
 
 | # | Claim | State |
 |---|---|---|
@@ -909,11 +914,11 @@ Checked against `node_modules/@earendil-works/pi-durable/README.md` (1.8.0) and 
 | 6 | Task input is immutable after creation. | **Verified in README** ("Tasks"). This is what makes `/start` a durable plan approval (§7, I2). |
 | 7 | A terminal task record stays queryable via `scanTasks`; the task's own document retires at terminal. | **Verified in README.** This is why `Proof` lives in a session-scoped doc family and cannot be embedded in the job task doc (§10). |
 | 8 | SIGKILL/reopen resumes a sleeping task and a pending task; a close re-sends a stopped model request rather than treating it as a crash. | **Verified in README** ("Persist and Resume", "Failures and Recovery": "A close is not a crash"). Re-verify with a sleeping job at M0.2. |
-| 9 | The editor can intercept input before a model turn, so slash commands never reach the model. | **Assumed.** This is pi-tui/editor behavior and must be verified at M0.2. **Fallback:** a pre-submit check in `src/app/slash.ts` — weaker, but still no model-facing tool. |
-| 10 | A pid lock file is sufficient to refuse a second interactive instance. | **Assumed.** pi-durable documents no cross-process write lock; pid reuse and races must be handled at M0.1. **Fallback:** treat a suspicious lock as live and tell the operator which pid to inspect. |
+| 9 | The editor can intercept input before a model turn, so slash commands never reach the model. | **Verified, with a corrected mechanism.** `@earendil-works/pi-tui` 1.8.0 `Editor` has **no** pre-submit veto or transform hook: its surface is `onSubmit?: (text: string) => void`, `onChange`, `disableSubmit: boolean`, `handleInput(data)`, `getText()`, `setText()`; `submitValue()` is private and the buffer is **cleared before** `onSubmit` fires (`this.state = { lines: [""], … }; if (this.onChange) this.onChange(""); if (this.onSubmit) this.onSubmit(result);`), so `onSubmit` is a notification whose return value is ignored. pi's extension hooks (`registerCommand`, `pi.on("input", …)` returning `{ action: "handled" }`, which makes `prompt()` return "Extension command executed, no prompt to send") are emitted by `AgentSession.prompt()` — **not** by `Editor` or the TUI renderers — so a standalone `TuiMainScreen`/`TuiAltScreen` app with its own `Editor` does not get them automatically. The design therefore does not depend on a hook: the app owns its screens and its `Editor`, and interception is **host code in `editor.onSubmit`** that simply does not call `session.prompt()` for an authority command. Model-unreachability is **structural** — the app is the only code path to the model, so nothing else submits user text — and the escape hatches are `editor.setText(text)` (the buffer is already cleared), `disableSubmit = true` (preserves the buffer, blocks submission), and overriding `handleInput(data)` to return before `super.handleInput(data)` (the lower-level veto). Prompt templates are **not** a trust boundary: "Pi expands the template before the resulting text enters the agent." Only a branch inside pi's loop or the host's own submit path keeps text out of the model. |
+| 10 | A pid lock file is sufficient to refuse a second interactive instance. | **Disproven → replaced.** pi-durable 1.8.0 documents, verbatim: "One process writes a storage at a time; **there is no cross-process locking**." The SQLite adapter does set `PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, `wal_autocheckpoint = 1000`, defaults `busyTimeoutMs` to 5,000 ms, and uses `BEGIN IMMEDIATE` for writable transactions, so two writable processes do not *corrupt* the file — SQLite serializes at transaction level and returns `SQLITE_BUSY` after the timeout. What nothing serializes is the **Session mutation line**: scheduler, seq/ID checks, task state, sleep deadlines and the `resume()` scan can all be duplicated or fought over, and the second writer is silently permitted by the API and outside the documented contract. A pid file plus a `kill -0`-style liveness probe cannot carry that weight: pid reuse, PID namespaces (a container sees neither the host pid nor an invisible sibling), `EPERM` from another user's live process, zombies answering signal 0, the check→create TOCTOU, the create→pid-write gap, SIGKILL leaving no cleanup handler, manual deletion with mismatched stale thresholds, and `O_EXCL` being unreliable on network filesystems each yield a false `ESPEC_RUNNING` or a silent double-write — only a "no such process" error means gone, so treating any throw as dead is a double-write. Node has no built-in advisory file lock at all (`fs.flock`/`flockSync`/`fsPromises.flock` do not exist in Node 22 or 26; nodejs/node#49256 was closed not-planned), and `fs.openSync(path, 'wx')` is exclusive *creation*, not a lock, with nothing releasing it on process death. **Replacement:** an atomic `mkdir` lock directory beside the store (§4.3, §11) — the strategy `proper-lockfile` implements (atomic "on any kind of file system, even network based ones") and the one pi itself uses in `coding-agent/src/core/auth-storage.ts` with `stale: 30_000` and an `onCompromised` handler. `ELOCKED` → `ESPEC_RUNNING`; acquired before `Harness.open`, held past `harness.close()`, released in a `finally`; writable opens only. |
 | 11 | `settings.restartLimit` (default 5) ends a repeatedly crashing task as `faulted`/`interrupted` and reaches `onReport`. | **Verified in README** ("Failures and Recovery"). |
 
-Open questions, both resolvable at M0.1 without redesign: rows 9 and 10.
+Both previously assumed rows are now closed: row 9 survives with a corrected mechanism (host code in the editor's submit callback, not a pi hook), and row 10 is disproven and replaced by the `mkdir` heartbeat lock. One genuinely open item remains, resolvable at M0.1 without redesign: the chosen `stale`/`update` threshold, and whether a SIGKILL-then-restart inside the stale window is acceptable operator friction.
 
 ## 22. Session entry point (M0.1)
 
@@ -925,10 +930,10 @@ Each session starts fresh. Paste this as the task:
 
 - `espec.json` load and strict validation for the §12 key set (no `ui` section, no `promote.remote`, no queue-depth limit, no config hash; `checks` has exactly the `red` and `prove` lists).
 - `.espec/state.sqlite` via `@earendil-works/pi-durable` 1.8.0; one ownerless `espec.jobs` conversation; a task-scoped `espec.job-checkpoint` doc; a fake-stage `espec.feature-job` task kind behind a test-only factory; a slot check that reads `scanTasks`.
-- `src/app/open.ts` `OpenDurable()`: pid lock, `Harness.open`, registry, `resume()`; `ESPEC_RUNNING` on a second instance.
+- `src/app/open.ts` `OpenDurable()`: heartbeat lock directory (`.espec/state.sqlite.lock/` via `proper-lockfile`), `Harness.open`, registry, `resume()`; `ESPEC_RUNNING` on a second instance.
 - `src/app/view.ts` `DurableView`/`DurableController` with the plain-value rule; `src/app/dashboard.ts` reading the job list and notice ring with derived state.
 - CLI: `espec`, `espec init`, `espec status [--json]` (read-only open).
-- Tests: park-on-close resume, `ESPEC_RUNNING`, `espec status` read-only rejection of a write, dashboard renders a job created by a test-only entry point (slashes arrive at M0.2).
+- Tests: park-on-close resume, `ESPEC_RUNNING`, a second instance is refused `ELOCKED`→`ESPEC_RUNNING`, a lock left by a SIGKILLed process is reclaimed after `stale`, `espec status` read-only rejection of a write, dashboard renders a job created by a test-only entry point (slashes arrive at M0.2).
 
 **M0.1 explicitly out**
 
@@ -937,4 +942,4 @@ Each session starts fresh. Paste this as the task:
 - Any record beyond §10.
 - Any `sbx`, sandbox, bridge, container, or network code.
 
-**Setup facts, to verify rather than trust:** the root `package.json` declares `@earendil-works/pi-durable`, `@earendil-works/pi-ai`, and `@earendil-works/chord` at `^1.8.0`; `pnpm` is the package manager (`pnpm-workspace.yaml`, `devEngines.packageManager`); `@earendil-works/pi-tui` is **not** installed and must be added at the same line. Record the installed versions in the session notes before coding, and confirm the assumptions in §21 rows 9 and 10 (and re-confirm rows 3, 5, 6, 7 and 8 against the installed tree).
+**Setup facts, to verify rather than trust:** the root `package.json` declares `@earendil-works/pi-durable`, `@earendil-works/pi-ai`, and `@earendil-works/chord` at `^1.8.0`; `pnpm` is the package manager (`pnpm-workspace.yaml`, `devEngines.packageManager`); `@earendil-works/pi-tui` and `proper-lockfile` are **not** installed and must be added, pi-tui at the same `^1.8.0` line and `proper-lockfile` at whatever version pi already resolves. Record the installed versions in the session notes before coding. §21 rows 9 and 10 are established facts and must not be re-opened; re-confirm rows 3, 5, 6, 7 and 8 against the installed tree.
