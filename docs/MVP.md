@@ -8,30 +8,30 @@ A local, single-process, single-operator, single-writer app that hosts an execut
 
 Three human gates (plan, spec, promote), three host authorities (capture, prove, promote), one phase field, one error type. Everything pi-durable already provides — task input immutability, single-use signal keys, `allSettled` child waits, `resume()`, terminal task records — is used directly; nothing is mirrored, wrapped, or re-derived.
 
-Trust model: the repo, the operator, and the host are trusted. Agents run on the host with no sandbox; model output is untrusted for correctness claims only. The RED verify agent's output follows the same rule — it may only route the job toward a human (`needs_human`), never toward the next phase, and its positive claims are advisory to the operator at the spec gate. Spec *absence* in the GREEN workspace is an affordance, not a boundary — the agent could read the real repo with its shell; sandboxing is the lane that changes that, not prose.
+Trust model: the repo, the operator, and the host are trusted. Agents run on the host with no sandbox; model output is untrusted for correctness claims only. Spec *absence* in the GREEN workspace is an affordance, not a boundary — the agent could read the real repo with its shell; sandboxing is the lane that changes that, not prose.
 
-**Architecture rule: the workflow owns the lifecycle.** The workflow decides which stage or operation happens next, when a human decision is required, and which phase to persist. Stages, operations, Git helpers, check execution, and UI code perform narrower responsibilities on its behalf. They do not independently advance the job.
+**Architecture rule: the workflow owns the lifecycle and the plan commit.** The workflow decides which stage or operation happens next, when a human decision is required, which phase to persist, and when a plan becomes a durable record. Stages, operations, Git helpers, check execution, and UI code perform narrower responsibilities on its behalf. They do not independently advance the job, and no client writes a plan.
 
 ## 2. The loop
 
 ```text
-/commit plan (plan view)          writes the Plan record
+/commit plan (any client)         workflow commits the Plan record
 /start <planId>                   plan gate: creates the job task; input {planId, rev, baselineOid} is immutable
   RED child task (agent)          materialize baseline → run agent → settle
-  Validate RED                    one step, two sub-parts in order; either fails → needs_human, nothing captured
-    checks.red in the RED dir     host authority: any exit ≠ 0 → needs_human
-    RED verify child (agent)      fresh context reads the stage dir: coverage map (requirement → scenario → step → test) + failing-for-the-right-reason; verdict is untrusted — negative → needs_human (veto only), positive buys nothing; report persisted on the attempt
+  Validate RED                    one step: checks.red in the RED dir; any exit ≠ 0 → needs_human, nothing captured
   host capture                    tree → commit, retention ref; RED must change only specPaths; → phase awaiting_spec; sleep on the spec signal
 /approve                          spec gate: one signal (key = attempt taskId, payload {specCommitOid})
   GREEN child task (agent)        materialize baseline minus specPaths → run agent → settle
   Validate GREEN                  post-mvp: not in the MVP loop — capture follows directly
-    checks.green in the GREEN dir would run here, same shape as RED's host sub-part
+    checks.green in the GREEN dir would run here, same shape as `checks.red`
   host capture                    candidate commit
   PROVE (host code, no agent)     fresh dir = candidate + approved spec overlay; checks.prove; spec verify
   Proof written                    passed → phase proved; failed → needs_human
 /promote                          promotion gate: one single-use signal, keyed by proofId, payload {candidateOid}
   host promotion operation        workflow validates the signal against the passed proof → one CAS update-ref → phase done
 ```
+
+**post-mvp**: the RED verify child — a fresh-context agent producing a coverage map and a failing-for-the-right-reason analysis, advisory and veto-only, running between `checks.red` and capture — is deliberately absent from the MVP loop, alongside `checks.green`.
 
 **Phases** — one string on the job checkpoint, written by the workflow only:
 
@@ -45,7 +45,6 @@ That line is the whole state machine. There is no second state machine, no deriv
 - One job slot: `/start` refuses `SLOT_BUSY` if any `espec.job` task is non-terminal.
 - The baseline is resolved once at `/start` and fixed for the job's life. A moved branch after that means `/abort` and a new job — no re-baselining, no recovery loop.
 - RED capture fails (`CAPTURE_FAILED`) unless every changed path is under `specPaths`: the approval subject is exactly the approved spec bytes, so the full approved commit can be overlaid in PROVE without discarding anything.
-- The RED verify report is part of the approval subject: the operator reads it at the `awaiting_spec` gate before `/approve`. A negative verdict is a veto that escalates to `needs_human`; a positive verdict is never sufficient to advance.
 - A retry creates a new stage task (new attempt), a new directory, and — after a failed proof — a new PROVE run and a new `proofId`. Attempts are add-only. The operator is the retry limit; there is no `maxAttempts`.
 - `/promote` sends a single-use signal to the job task, keyed by `proofId`, with payload `{ candidateOid }`. A retry's new `proofId` gives a fresh single-use key for free — the same pattern as spec approval, where the retry's new attempt task id is a fresh key. The workflow validates the signal against the current passed proof before invoking promotion. The workflow, not the command handler, performs the transition to `done`. A stale or mismatched proof is rejected; it must never authorize a different candidate.
 - pi-durable keeps a signal value that arrives before the task sleeps on its key, and the sleep wakes at once: an operator may type `/promote` while PROVE is still running; the value persists and is validated against the proof when the workflow sleeps on it. Pre-authorization is accepted behavior, not a bug.
@@ -66,7 +65,6 @@ interface Attempt {
   stage: "red" | "green";
   dir;
   note?;
-  verifyReport?; // RED verify agent output: coverage map + right-reason analysis; persisted before capture so it rides with the approval subject
   capturedOid?;
   captureAt?; // fixed before capture so recovery can reproduce commit metadata
 }
@@ -117,7 +115,7 @@ One config file, loosely validated (types checked, unknown keys ignored):
   "specPaths": ["spec/"],
   "branch": "main",
   "model": "anthropic/claude-sonnet-4-5",
-  "prompts": { "red": "prompts/red.md", "redVerify": "prompts/red-verify.md", "green": "prompts/green.md", "plan": "prompts/plan.md" },
+  "prompts": { "red": "prompts/red.md", "green": "prompts/green.md", "plan": "prompts/plan.md" },
   "checks": {
     "red":   [["pnpm", "install"], ["pnpm", "test:red"]],
     "prove": [["pnpm", "install", "--frozen-lockfile"], ["pnpm", "test"], ["pnpm", "build"]]
@@ -128,7 +126,7 @@ One config file, loosely validated (types checked, unknown keys ignored):
 - `checks.red` in one sentence: commands must exit 0; `test:red` is a project script that succeeds iff the new spec tests fail. The harness is framework-blind: it spawns argv, records exit codes, parses nothing.
 - `checks.prove` runs in the PROVE dir, in order, stop at first failure.
 - `checks.green` is **post-mvp**: it would run in the GREEN stage dir *before* capture, with the same semantics as `checks.red` (argv arrays, exit 0, stop at first failure). It is deliberately absent from the MVP config above.
-- `prompts.redVerify` directs a fresh-context child, run in the RED stage dir after `checks.red`, to produce two artifacts: a coverage map (requirement → scenario → step → test) and a failing-for-the-right-reason analysis. Its verdict is advisory and veto-only per the trust rule (§1): negative → `needs_human`, positive advances nothing.
+- The RED verify child is **post-mvp**: it would run in the RED stage dir after `checks.red`, producing a coverage map (requirement → scenario → step → test) and a failing-for-the-right-reason analysis. Its verdict would be advisory and veto-only per the trust rule (§1) — negative → `needs_human`, positive advances nothing. It is deliberately absent from the MVP config above.
 - Env is inherited in full. Checks run with `cwd` = the stage dir. Argv arrays only, no shell.
 - Capture skips `.git`, `.espec`, and `node_modules`. No symlink detection, no env allowlist, no limits, no `ignore` config.
 
@@ -149,9 +147,8 @@ That is the whole taxonomy. No refusal matrices, no per-code dashboard rows.
 `src/app/` owns the editor's submit callback — the **only** path text reaches a model. `/start`, `/approve`, `/promote`, `/retry`, `/abort` are handled host-side and return before `conversation.submit()`.
 
 - `/approve` sends one signal with the attempt's `taskId` as key and `{ specCommitOid }` as payload. The signal commit is the approval, and a retry's new task id gives a fresh single-use key for free.
-- `/approve`'s approval subject includes the `verifyReport` persisted on the attempt: the operator, not the verify agent, is the authority on coverage and right-reason.
 - `/promote` sends one signal to the job task, keyed by `proofId`, with `{ candidateOid }`. The workflow validates it against the current passed proof before promotion.
-- Commands express operator intent. They do not write job phases, run Git operations, construct proofs, or move refs.
+- Commands express operator intent. They do not write job phases, write durable records, run Git operations, construct proofs, or move refs. `/commit plan` requests the workflow's plan-commit authority. One authority serves every client — the TUI today, a GUI and the main conversation later — so a view stays a translator of operator intent, never a writer.
 - The workflow is the only writer of job lifecycle state. Operations return results; the workflow decides what those results mean for the phase.
 
 One test asserts the structural property: no registry entry can approve, prove, or promote, and no other code path submits user text to a model. No prompt is a trust boundary; nothing substitutes for structure.
@@ -188,7 +185,7 @@ One process, one writer, one lock: a `proper-lockfile` mkdir lock taken before `
 
 - **Dashboard (alt screen)**: one row per job (`jobId · phase · attempts`), a detail pane (plan, baseline, dir, note, proof), and a one-line attention banner for phases `awaiting_spec`, `needs_human`, `proved` — "phase needs a human" is one predicate, not a conditions table. Bell on an attention transition, debounced in memory only.
 - **Job history**: active jobs are read from live job checkpoints. Terminal jobs are listed from `scanTasks` — job record `input` plus `outcome.status` and `startedAt/endedAt` — together with the `Proof` session docs keyed by `jobId`. The dashboard never depends on retired task documents, and `dir` is only meaningful while a job is live.
-- **Plan view (main screen)**: the planning conversation; `/commit plan` writes the `Plan` record, `/start` binds `(planId, latest rev)`.
+- **Plan view (main screen)**: the planning conversation; `/commit plan` requests the workflow to commit the `Plan` record, `/start` binds `(planId, latest rev)`.
 - **Read-only verbs beside the live writer** (`Harness.open(..., { readOnly: true })`, snapshot at open): `espec status [--json]`, `espec log <job>` (check logs, changed paths, proof), `espec export <job>` (renders `proof.json` + copies logs; derived, never read back).
 
 ## 10. Robustness — three facts
@@ -199,7 +196,7 @@ One process, one writer, one lock: a `proper-lockfile` mkdir lock taken before `
 
 The crash windows worth testing:
 
-- Killed mid-agent (RED, verify, or GREEN): no capture has happened; resume re-runs the attempt.
+- Killed mid-agent (RED or GREEN): no capture has happened; resume re-runs the attempt.
 - Killed during capture: stable metadata allows the same commit to be recomputed and the retention ref to be written.
 - Killed during promotion: the CAS ref either still points at the baseline or has moved to the candidate; recovery checks the postcondition and does not promote a different candidate.
 - Killed after `checks.red` but before capture: the checks ran idempotently on the stage dir, and capture is recomputed from stable metadata (`captureAt` is persisted before capture), so resume re-validates and re-captures safely.
@@ -216,11 +213,12 @@ src/
       plan.ts
 
   workflow/
+    plan.ts             plan-commit authority: ids, revisions, the durable write; only writer of the Plan doc family
     job.ts              sole job lifecycle coordinator: phases, waits, retries, abort; only writer of the Job checkpoint
     signals.ts          signal definitions and payload types
 
   operations/
-    red.ts              RED stage procedure: materialize, run agent, run verify child, settle
+    red.ts              RED stage procedure: materialize, run agent, settle
     green.ts            GREEN stage procedure
     prove.ts            complete host-only PROVE procedure; the only Proof writer
     promote.ts          validate promotion input, perform promotion procedure; the only ref mover
@@ -253,8 +251,9 @@ src/
 ### Responsibility boundaries
 
 - **`workflow/job.ts`** owns the lifecycle. It starts child tasks, waits for them, applies stage results, invokes PROVE and promotion, waits for human signals, handles retries and aborts, and writes the `Job` checkpoint. It is the only place that decides the next phase; operations, checks, Git, and app code perform narrower work on its behalf and never advance the job.
+- **`workflow/plan.ts`** owns the plan commit — identity/revision policy and the durable write. It takes goal and body from the client and knows nothing of conversations, views, or turns; body assembly stays a client concern.
 - **`operations/prove.ts`** performs the complete host-controlled PROVE procedure and returns a result; it does not choose the next phase. **`operations/promote.ts`** validates the requested proof/candidate pair and invokes the Git promotion helper; it does not decide the next phase either.
-- **`operations/red.ts`** and **`operations/green.ts`** run one stage — materialize, invoke the agent, settle — and do not advance phases or perform capture. RED's stage additionally invokes the verify child between `checks.red` and capture; that child holds no signal key and cannot approve, prove, or promote, so the §6 structural test covers it like any other child. **`execution/*`** never decide lifecycle transitions: `checks.ts` spawns argv and records logs and exit codes, `agent.ts` assembles prompts and runs the conversation without knowing the state machine. **`git/*`** know Git mechanics only — no jobs, phases, approval, or workflow imports; the RED `specPaths` restriction is passed in as a constraint (e.g. a `restrictTo` option), not hard-wired knowledge of jobs.
+- **`operations/red.ts`** and **`operations/green.ts`** run one stage — materialize, invoke the agent, settle — and do not advance phases or perform capture. **`execution/*`** never decide lifecycle transitions: `checks.ts` spawns argv and records logs and exit codes, `agent.ts` assembles prompts and runs the conversation without knowing the state machine. **`git/*`** know Git mechanics only — no jobs, phases, approval, or workflow imports; the RED `specPaths` restriction is passed in as a constraint (e.g. a `restrictTo` option), not hard-wired knowledge of jobs.
 - **`app/*`** handles operator interaction and presentation. It translates commands into workflow requests/signals; it never bypasses workflow authority.
 - **`domain/*`** is plain types and small pure policy. No rich DDD aggregates, no service framework.
 
@@ -264,7 +263,7 @@ Four, enforced by import structure, not by audit:
 
 1. `domain` imports nothing effectful — no app, workflow, execution, or git modules.
 2. `git` imports no workflow, operations, or app modules.
-3. `app` never bypasses workflow authority — only `workflow/job.ts` writes phase.
+3. `app` never bypasses workflow authority — only `workflow/job.ts` writes phase, and only `workflow/plan.ts` writes the `Plan` doc family.
 4. Only `operations/prove.ts` writes `Proof`, and only `git/promote.ts` moves a ref (invoked via `operations/promote.ts`).
 
 No `services/`, `repositories/`, generic ports framework, generic factories, DI framework, event sourcing, CQRS, or generic command bus. Use ordinary functions and explicit dependencies.
@@ -276,13 +275,13 @@ Seams: `git/*`, `execution/checks.ts`, `execution/agent.ts`, and `app/views/*` a
 | # | Demo |
 |---|---|
 | M0 | `espec` opens a dashboard over store + lock; a fake job via a test factory; second instance → `ESPEC_RUNNING`; close/reopen resumes; `status` reads beside the writer |
-| M1 | plan → `/commit plan` → `/start` → RED agent → Validate RED (checks.red + verify agent, report at the gate) → capture → `awaiting_spec` → `/approve` wakes it |
+| M1 | plan → `/commit plan` → `/start` → RED agent → Validate RED (checks.red) → capture → `awaiting_spec` → `/approve` wakes it |
 | M2 | GREEN (specs absent) → capture → PROVE → `Proof` → `export` bundle |
 | M3 | `/promote` signal keyed by `proofId` → workflow validates proof → CAS + `PROMOTE_STALE` on a moved branch; terminal job listed from `scanTasks` + `Proof`; the three crash tests |
 
 ## 13. Out of scope
 
-Sandbox (agents run on host — §1 says so honestly) · daemon/notify · queue/parallel jobs · `git push` · chat assistant · config migration · plan markdown export (the record is in the app).
+Sandbox (agents run on host — §1 says so honestly) · daemon/notify · queue/parallel jobs · `git push` · chat assistant · config migration · plan markdown export (the record is in the app) · RED verify child (post-mvp, alongside `checks.green`).
 
 ## 14. Verified facts this design rests on
 

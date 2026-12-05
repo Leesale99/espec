@@ -17,7 +17,6 @@ export interface Attempt {
   stage: "red" | "green";
   dir: string;
   note?: string;
-  verifyReport?: string;
   capturedOid?: string;
   captureAt?: string;
 }

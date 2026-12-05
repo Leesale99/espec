@@ -13,7 +13,6 @@ export const VALID_CONFIG: EspecConfig = {
   model: "anthropic/claude-sonnet-4-5",
   prompts: {
     red: "prompts/red.md",
-    redVerify: "prompts/red-verify.md",
     green: "prompts/green.md",
     plan: "prompts/plan.md",
   },

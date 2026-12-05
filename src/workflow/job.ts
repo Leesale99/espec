@@ -1,0 +1,733 @@
+/**
+ * The sole job lifecycle writer (MVP.md §1, §11). This module creates the job
+ * task, writes its `Job` checkpoint document, starts and waits for the RED stage
+ * child, performs the host capture, sleeps on the spec-approval signal, and
+ * writes the next phase.
+ *
+ * Everything durable is a small step derived from the checkpoint plus Git:
+ *
+ *   red/start   → create the attempt + `espec.red` child, wait
+ *   red/decide  → checks.red; persist captureAt
+ *   red/capture → capture (stable metadata); sleep on the spec signal
+ *   awaiting_spec/gate → match the signal against the captured OID
+ *
+ * A kill mid-agent leaves no capture. A kill after checks but before capture
+ * leaves `captureAt` committed; resume re-runs the capture step and
+ * `git/capture.ts` recomputes the same commit and rewrites the ref.
+ */
+import { spawn } from "node:child_process";
+import { join, resolve } from "node:path";
+
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { Context } from "@earendil-works/chord/context";
+import {
+  defineExtension,
+  defineTask,
+  type Extension,
+  type RunningTask,
+  type TaskId,
+  type TaskRuntime,
+  type Tx,
+} from "@earendil-works/pi-durable";
+
+import { CONFIG_FILE, loadConfig, type EspecConfig } from "../config.ts";
+import { ERROR_CODES, EspecError } from "../domain/errors.ts";
+import type { Attempt, Job, Plan } from "../domain/models.ts";
+import {
+  AgentTask,
+  buildRedPrompt,
+  loadPrompt,
+  parseModel,
+  type AgentModel,
+  type AgentRunContext,
+  type AgentRunner,
+  type AgentTaskRuntime,
+  type PromptContext,
+} from "../execution/agent.ts";
+import { capture } from "../git/capture.ts";
+import {
+  materializeRedStage,
+  runRedAgent,
+  runRedChecks,
+  type RedStageResult,
+} from "../operations/red.ts";
+import { JOB_TASK_KIND, JobDoc, PlanDoc, type Store } from "../runtime/store.ts";
+import { specApproval } from "./signals.ts";
+
+/** Task kinds installed by this module. The job kind is the one `/start` scans. */
+export const RED_STAGE_TASK_KIND = "espec.red";
+export const AGENT_TASK_KIND = "espec.agent";
+
+const JOB_TASK_NAME = "espec.job";
+// Under Node's 2^31-1 ms timer ceiling; a parked phase wakes and re-parks.
+const PARK_MS = 1000 * 60 * 60 * 24 * 20;
+
+/* -------------------------------------------------------------------------- */
+/* Workflow runtime (explicit dependencies, one writer per process)            */
+/* -------------------------------------------------------------------------- */
+
+export interface BeforeCaptureInfo {
+  readonly projectDir: string;
+  readonly job: Job;
+  readonly attempt: Attempt;
+}
+
+/** Test-only observation points; production passes nothing. */
+export interface WorkflowHooks {
+  beforeCapture?(info: BeforeCaptureInfo, signal: AbortSignal): void | Promise<void>;
+}
+
+export interface WorkflowConfiguration {
+  readonly projectDir: string;
+  readonly agents?: AgentRunner;
+  readonly hooks?: WorkflowHooks;
+  readonly config?: EspecConfig;
+}
+
+interface WorkflowRuntimeState {
+  readonly projectDir: string;
+  readonly agents?: AgentRunner;
+  readonly hooks?: WorkflowHooks;
+  readonly config?: EspecConfig;
+}
+
+let workflowRuntimeState: WorkflowRuntimeState | undefined;
+
+/**
+ * Install the process-wide workflow dependencies. `runtime/store.ts` calls this
+ * on every writer open with the default agent runner; tests call it again before
+ * `resume()` to inject fake agents and hooks.
+ */
+export function configureWorkflow(options: WorkflowConfiguration): void {
+  workflowRuntimeState = {
+    projectDir: resolve(options.projectDir),
+    agents: options.agents,
+    hooks: options.hooks,
+    config: options.config,
+  };
+}
+
+function workflowRuntime(): WorkflowRuntimeState {
+  if (workflowRuntimeState === undefined) {
+    throw new EspecError(ERROR_CODES.configInvalid, "workflow runtime is not configured");
+  }
+  return workflowRuntimeState;
+}
+
+function runtimeConfig(): EspecConfig {
+  const runtime = workflowRuntime();
+  return runtime.config ?? loadConfig(join(runtime.projectDir, CONFIG_FILE));
+}
+
+function runtimeAgents(): AgentRunner {
+  const agents = workflowRuntime().agents;
+  if (agents === undefined) {
+    throw new EspecError(ERROR_CODES.configInvalid, "no agent runner configured");
+  }
+  return agents;
+}
+
+/* -------------------------------------------------------------------------- */
+/* /start                                                                     */
+/* -------------------------------------------------------------------------- */
+
+export interface StartJobOptions {
+  readonly agents?: AgentRunner;
+  readonly hooks?: WorkflowHooks;
+  readonly config?: EspecConfig;
+}
+
+export interface StartedJob {
+  readonly jobId: string;
+  readonly taskId: TaskId<null>;
+  readonly job: Job;
+}
+
+/**
+ * Resolve the plan's latest revision, resolve the baseline once, refuse a second
+ * live job, then create the job task and its initial checkpoint atomically. The
+ * task input stays `{ planId, rev, baselineOid }` forever.
+ */
+export async function startJob(
+  store: Store,
+  planId: string,
+  options: StartJobOptions = {},
+): Promise<StartedJob> {
+  const previous = workflowRuntimeState?.projectDir === store.projectDir ? workflowRuntimeState : undefined;
+  configureWorkflow({
+    projectDir: store.projectDir,
+    agents: options.agents ?? previous?.agents,
+    hooks: options.hooks,
+    config: options.config ?? previous?.config,
+  });
+
+  const config = options.config ?? runtimeConfig();
+  // Fail before creating a task if a prompt the RED stage needs is unreadable.
+  loadPrompt(store.projectDir, config.prompts.red);
+
+  const plan = await store.harness.snapshot(PlanDoc, planId, BACKGROUND_CONTEXT);
+  if (plan === undefined) {
+    throw new EspecError(ERROR_CODES.notFound, `plan ${planId} does not exist`);
+  }
+  const resolvedPlan = plan as unknown as Plan;
+
+  await assertSlotFree(store);
+  const baselineOid = await resolveBaseline(store.projectDir, config.branch);
+
+  const root = await store.harness.root(BACKGROUND_CONTEXT);
+  const input: JobInput = { planId: resolvedPlan.planId, rev: resolvedPlan.rev, baselineOid };
+
+  const created = await root.commit(async (tx) => {
+    const taskId = await tx.createTask(JobTask, input, {
+      ownership: { kind: "conversation" },
+      conversationId: root.id,
+      // The plan view's conversation stays usable; the job is still scheduled and
+      // still survives a close/reopen.
+      background: true,
+    });
+
+    const job: Job = {
+      jobId: String(taskId),
+      planId: resolvedPlan.planId,
+      rev: resolvedPlan.rev,
+      baselineOid,
+      phase: "red",
+      attempts: [],
+    };
+    const draft = await tx.doc(JobDoc, taskId);
+    assignJson(draft, job);
+    return { taskId, job };
+  }, BACKGROUND_CONTEXT);
+
+  store.resume();
+  return { jobId: created.job.jobId, taskId: created.taskId as TaskId<null>, job: created.job };
+}
+
+async function assertSlotFree(store: Store): Promise<void> {
+  let cursor: Awaited<ReturnType<Store["storage"]["scanTasks"]>>["next"];
+  do {
+    const page = await store.storage.scanTasks({ kind: JOB_TASK_KIND }, 100, cursor, BACKGROUND_CONTEXT);
+    const live = page.items.find((task) => task.state.status !== "terminal");
+    if (live !== undefined) {
+      throw new EspecError(
+        ERROR_CODES.slotBusy,
+        `job ${String(live.id)} is still ${live.state.status}; only one job slot is available`,
+      );
+    }
+    cursor = page.next;
+  } while (cursor !== undefined);
+}
+
+function resolveBaseline(projectDir: string, branch: string): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn("git", ["rev-parse", `refs/heads/${branch}^{commit}`], {
+      cwd: projectDir,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    child.once("error", (error: Error) => {
+      reject(new EspecError(ERROR_CODES.notFound, `cannot run git to resolve the baseline: ${error.message}`, error));
+    });
+    child.once("close", (code: number | null) => {
+      if (code === 0 && stdout.trim().length > 0) {
+        resolvePromise(stdout.trim());
+        return;
+      }
+      reject(
+        new EspecError(
+          ERROR_CODES.notFound,
+          `cannot resolve refs/heads/${branch} in ${projectDir}: ${stderr.trim() || `exit ${String(code)}`}`,
+        ),
+      );
+    });
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Job task                                                                   */
+/* -------------------------------------------------------------------------- */
+
+interface JobInput {
+  readonly planId: string;
+  readonly rev: number;
+  readonly baselineOid: string;
+}
+
+type JobTaskPhase = "red" | "awaiting_spec" | "green" | "needs_human";
+type JobStep = "start" | "decide" | "capture" | "gate" | "parked";
+
+interface JobWork {
+  readonly step: JobStep;
+  readonly attemptIndex?: number;
+  readonly stageTaskId?: number;
+}
+
+type JobState =
+  | { phase: "red"; work: JobWork }
+  | { phase: "awaiting_spec"; work: JobWork }
+  | { phase: "green"; work: JobWork }
+  | { phase: "needs_human"; work: JobWork }
+  // Phase 1's fake-job fixture created `espec.job` task records with a `parked`
+  // checkpoint and no definition; keep those records parkable rather than
+  // faulting them when this definition is installed.
+  | { phase: "parked"; work?: JobWork };
+
+type JobRuntime = TaskRuntime<JobInput, JobState, null, object>;
+
+/** The job lifecycle. Only this task writes the `Job` document. */
+export const JobTask = defineTask<JobInput, JobState, null>({
+  name: JOB_TASK_NAME,
+  version: 1,
+  initial: () => ({ phase: "red", work: { step: "start" } }),
+  phases: {
+    red: async (task, runtime, context) => {
+      const work = task.state.checkpoint.work;
+      switch (work.step) {
+        case "start":
+          return startRed(task, runtime, context);
+        case "decide":
+          return decideRed(task, runtime, context, work);
+        case "capture":
+          return captureRed(task, runtime, context, work);
+        default:
+          throw new Error(`espec.job red step ${work.step} is not runnable`);
+      }
+    },
+    awaiting_spec: async (task, runtime, context) => {
+      const work = task.state.checkpoint.work;
+      return gate(task, runtime, context, work);
+    },
+    green: async (task, runtime, context) => park(task, runtime, context, task.state.checkpoint),
+    needs_human: async (task, runtime, context) => park(task, runtime, context, task.state.checkpoint),
+    parked: async (task, runtime, context) => park(task, runtime, context, task.state.checkpoint),
+  },
+  abort: (task, runtime, context) =>
+    runtime.commit(async (tx) => {
+      const job = await draftJob(tx, task.id);
+      job.phase = "aborted";
+      return { status: "terminal", outcome: { status: "aborted" } };
+    }, context),
+});
+
+async function startRed(task: RunningJob, runtime: JobRuntime, context: Context): Promise<void> {
+  const runtimeState = workflowRuntime();
+  const config = runtimeConfig();
+  const job = await readJob(runtime, task.id, context);
+  const plan = await runtime.snapshot(PlanDoc, job.planId, context);
+  if (plan === undefined) {
+    throw new EspecError(ERROR_CODES.notFound, `plan ${job.planId} disappeared`);
+  }
+
+  const attemptIndex = job.attempts.length;
+  const attemptOrdinal = attemptIndex + 1;
+  const stageDir = join(runtimeState.projectDir, ".espec", "work", job.jobId, `red-${attemptOrdinal}`);
+  const promptContext: PromptContext = {
+    planId: job.planId,
+    rev: job.rev,
+    goal: (plan as unknown as Plan).goal,
+    body: (plan as unknown as Plan).body,
+    baselineOid: job.baselineOid,
+    specPaths: config.specPaths,
+  };
+  const redPrompt = buildRedPrompt(loadPrompt(runtimeState.projectDir, config.prompts.red), promptContext, stageDir);
+  const input: RedStageInput = {
+    baselineOid: job.baselineOid,
+    projectDir: runtimeState.projectDir,
+    stageDir,
+    specPaths: [...config.specPaths],
+    checks: config.checks.red.map((argv) => [...argv]),
+    redPrompt,
+    model: parseModel(config.model),
+  };
+
+  await runtime.commit(async (tx) => {
+    const created = await tx.createTask(RedStageTask, input, {
+      ownership: { kind: "task", taskId: task.id },
+    });
+    const draft = await draftJob(tx, task.id);
+    const attempt: Attempt = {
+      taskId: String(created),
+      stage: "red",
+      dir: `.espec/work/${job.jobId}/red-${attemptOrdinal}`,
+    };
+    draft.attempts.push(attempt);
+    draft.phase = "red";
+    return {
+      status: "waiting",
+      checkpoint: { phase: "red", work: { step: "decide", attemptIndex, stageTaskId: created as number } },
+      on: [created],
+      policy: "allSettled",
+    };
+  }, context);
+}
+
+async function decideRed(
+  task: RunningJob,
+  runtime: JobRuntime,
+  context: Context,
+  work: JobWork,
+): Promise<void> {
+  const attemptIndex = requiredIndex(work);
+  const stageTaskId = work.stageTaskId;
+  if (stageTaskId === undefined) {
+    throw new Error("espec.job decide step has no stage task");
+  }
+
+  const outcomes = await runtime.outcomes([stageTaskId as TaskId<RedStageResult>], context);
+  const outcome = outcomes[0];
+  if (outcome === undefined) {
+    throw new Error("espec.job lost the RED stage outcome");
+  }
+
+  if (outcome.status !== "completed") {
+    const reason =
+      outcome.status === "failed"
+        ? outcome.error.message
+        : outcome.status === "aborted"
+          ? "RED stage was aborted"
+          : outcome.status === "faulted"
+            ? outcome.error.message
+            : outcome.reason;
+    await parkNeedsHuman(task, runtime, context, work, `RED stage ${outcome.status}: ${reason}`);
+    return;
+  }
+
+  const result = outcome.result;
+  const failedCheck = result.checks.find((check) => check.exitCode !== 0);
+  if (failedCheck !== undefined) {
+    await parkNeedsHuman(
+      task,
+      runtime,
+      context,
+      work,
+      `checks.red failed: ${failedCheck.argv.join(" ")} (exit ${failedCheck.exitCode})`,
+    );
+    return;
+  }
+
+  const job = await readJob(runtime, task.id, context);
+  const attempt = job.attempts[attemptIndex];
+  if (attempt === undefined) {
+    await parkNeedsHuman(task, runtime, context, work, "RED stage has no attempt to validate");
+    return;
+  }
+
+  await runtime.commit(async (tx) => {
+    const draft = await draftJob(tx, task.id);
+    const target = draft.attempts[attemptIndex];
+    if (target === undefined) throw new Error("espec.job attempt disappeared before capture");
+    // MVP.md §7: persisted before capture so recovery can reproduce commit metadata.
+    if (target.captureAt === undefined) target.captureAt = new Date().toISOString();
+    draft.phase = "red";
+    return { status: "running", checkpoint: { phase: "red", work: { step: "capture", attemptIndex } } };
+  }, context);
+}
+
+async function captureRed(
+  task: RunningJob,
+  runtime: JobRuntime,
+  context: Context,
+  work: JobWork,
+): Promise<void> {
+  const attemptIndex = requiredIndex(work);
+  const job = await readJob(runtime, task.id, context);
+  const attempt = job.attempts[attemptIndex];
+  if (attempt === undefined) {
+    throw new Error("espec.job capture step has no attempt");
+  }
+
+  if (attempt.captureAt === undefined) {
+    await runtime.commit(
+      async (tx) => {
+        const draft = await draftJob(tx, task.id);
+        const target = draft.attempts[attemptIndex];
+        if (target !== undefined && target.captureAt === undefined) {
+          target.captureAt = new Date().toISOString();
+        }
+        return {
+          status: "running",
+          checkpoint: { phase: "red", work: { step: "capture", attemptIndex } },
+        };
+      },
+      context,
+    );
+    return;
+  }
+
+  const runtimeState = workflowRuntime();
+  const config = runtimeConfig();
+  const hooks = runtimeState.hooks;
+  if (hooks?.beforeCapture !== undefined) {
+    await hooks.beforeCapture(
+      { projectDir: runtimeState.projectDir, job, attempt },
+      runtime.signal,
+    );
+  }
+
+  let oid: string;
+  try {
+    const captured = await capture(
+      resolve(runtimeState.projectDir, attempt.dir),
+      {
+        baselineOid: job.baselineOid,
+        taskId: attempt.taskId,
+        captureAt: attempt.captureAt,
+        message: `espec capture ${attempt.taskId}`,
+      },
+      { restrictTo: config.specPaths, repo: runtimeState.projectDir },
+    );
+    oid = captured.oid;
+  } catch (error) {
+    if (runtime.signal.aborted) throw error;
+    const reason =
+      error instanceof EspecError
+        ? `${error.code}: ${error.message}`
+        : error instanceof Error
+          ? error.message
+          : String(error);
+    await parkNeedsHuman(task, runtime, context, work, reason);
+    return;
+  }
+
+  await runtime.commit(async (tx) => {
+    const draft = await draftJob(tx, task.id);
+    const target = draft.attempts[attemptIndex];
+    if (target === undefined) throw new Error("espec.job attempt disappeared after capture");
+    target.capturedOid = oid;
+    draft.phase = "awaiting_spec";
+    draft.reason = undefined;
+    return {
+      status: "sleeping",
+      signals: [specApproval.key(target.taskId)],
+      checkpoint: {
+        phase: "awaiting_spec",
+        work: { step: "gate", attemptIndex },
+      },
+    };
+  }, context);
+}
+
+async function gate(
+  task: RunningJob,
+  runtime: JobRuntime,
+  context: Context,
+  work: JobWork,
+): Promise<void> {
+  const attemptIndex = requiredIndex(work);
+  const job = await readJob(runtime, task.id, context);
+  const attempt = job.attempts[attemptIndex];
+  if (attempt === undefined) {
+    await parkNeedsHuman(task, runtime, context, work, "spec gate has no attempt");
+    return;
+  }
+
+  const state = await runtime.readSignal(specApproval, attempt.taskId, context);
+  if (state === undefined || state.kind === "expired") {
+    // Nothing woke us (or the deadline model never set one): wait again on the
+    // same, still unconsumed key.
+    await runtime.commit(
+      () => ({
+        status: "sleeping",
+        signals: [specApproval.key(attempt.taskId)],
+        checkpoint: { phase: "awaiting_spec", work },
+      }),
+      context,
+    );
+    return;
+  }
+
+  if (state.value.specCommitOid !== attempt.capturedOid) {
+    await parkNeedsHuman(
+      task,
+      runtime,
+      context,
+      work,
+      `spec approval mismatch: approved ${state.value.specCommitOid}, captured ${attempt.capturedOid ?? "(none)"}`,
+    );
+    return;
+  }
+
+  await runtime.commit(async (tx) => {
+    const draft = await draftJob(tx, task.id);
+    draft.phase = "green";
+    draft.reason = undefined;
+    return {
+      status: "sleeping",
+      until: runtime.now() + PARK_MS,
+      checkpoint: { phase: "green", work: { step: "parked", attemptIndex } },
+    };
+  }, context);
+}
+
+async function park(
+  task: RunningJob,
+  runtime: JobRuntime,
+  context: Context,
+  checkpoint: JobState,
+): Promise<void> {
+  await runtime.commit(
+    () => ({
+      status: "sleeping",
+      until: runtime.now() + PARK_MS,
+      checkpoint,
+    }),
+    context,
+  );
+}
+
+async function parkNeedsHuman(
+  task: RunningJob,
+  runtime: JobRuntime,
+  context: Context,
+  work: JobWork,
+  reason: string,
+  mutate?: (job: Job) => void,
+): Promise<void> {
+  await runtime.commit(async (tx) => {
+    const draft = await draftJob(tx, task.id);
+    draft.phase = "needs_human";
+    draft.reason = oneLine(reason);
+    mutate?.(draft);
+    return {
+      status: "sleeping",
+      until: runtime.now() + PARK_MS,
+      checkpoint: {
+        phase: "needs_human",
+        work: {
+          step: "parked",
+          ...(work.attemptIndex === undefined ? {} : { attemptIndex: work.attemptIndex }),
+        },
+      },
+    };
+  }, context);
+}
+
+/* -------------------------------------------------------------------------- */
+/* RED stage child task                                                       */
+/* -------------------------------------------------------------------------- */
+
+interface RedStageInput {
+  readonly baselineOid: string;
+  readonly projectDir: string;
+  readonly stageDir: string;
+  readonly specPaths: string[];
+  readonly checks: string[][];
+  readonly redPrompt: string;
+  readonly model: AgentModel;
+}
+
+type RedStageState =
+  | { phase: "materialize" }
+  | { phase: "agent" }
+  | { phase: "checks"; agentOutput: string };
+
+type RedStageRuntime = TaskRuntime<RedStageInput, RedStageState, RedStageResult, object>;
+
+/** The RED stage itself; it never touches the Job document, phases, or signals. */
+export const RedStageTask = defineTask<RedStageInput, RedStageState, RedStageResult>({
+  name: RED_STAGE_TASK_KIND,
+  version: 1,
+  initial: () => ({ phase: "materialize" }),
+  phases: {
+    materialize: async (task, runtime, context) => {
+      await materializeRedStage({
+        projectDir: task.input.projectDir,
+        stageDir: task.input.stageDir,
+        baselineOid: task.input.baselineOid,
+      });
+      await runtime.commit(() => ({ status: "running", checkpoint: { phase: "agent" } }), context);
+    },
+    agent: async (task, runtime, context) => {
+      const agentOutput = await runRedAgent({
+        projectDir: task.input.projectDir,
+        stageDir: task.input.stageDir,
+        baselineOid: task.input.baselineOid,
+        agent: runtimeAgents(),
+        agentContext: agentContext(runtime, context),
+        prompt: task.input.redPrompt,
+        model: task.input.model,
+      });
+      await runtime.commit(
+        () => ({ status: "running", checkpoint: { phase: "checks", agentOutput } }),
+        context,
+      );
+    },
+    checks: async (task, runtime, context) => {
+      const checks = await runRedChecks({
+        stageDir: task.input.stageDir,
+        checks: task.input.checks,
+        logDir: join(task.input.projectDir, ".espec", "logs", String(task.id)),
+      });
+      await runtime.commit(
+        () => ({
+          status: "terminal",
+          outcome: {
+            status: "completed",
+            result: { agentOutput: task.state.checkpoint.agentOutput, checks },
+          },
+        }),
+        context,
+      );
+    },
+  },
+  abort: (_task, runtime, context) =>
+    runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
+});
+
+function agentContext(runtime: RedStageRuntime, context: Context): AgentRunContext {
+  return { runtime: runtime as unknown as AgentTaskRuntime, context };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Extension                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/** Install before the harness opens so resumed job/stage tasks can run. */
+export const especTasks: Extension = defineExtension({
+  name: "espec",
+  tasks: [JobTask, RedStageTask, AgentTask],
+});
+
+/* -------------------------------------------------------------------------- */
+/* Small helpers                                                              */
+/* -------------------------------------------------------------------------- */
+
+type RunningJob = RunningTask<JobInput, JobState, null>;
+
+async function readJob(runtime: JobRuntime, taskId: TaskId<null>, context: Context): Promise<Job> {
+  const job = await runtime.snapshot(JobDoc, taskId, context);
+  if (job === undefined) {
+    throw new EspecError(ERROR_CODES.notFound, `job checkpoint for task ${String(taskId)} is missing`);
+  }
+  return job as unknown as Job;
+}
+
+async function draftJob(tx: Tx, taskId: TaskId): Promise<Job> {
+  return (await tx.doc(JobDoc, taskId)) as unknown as Job;
+}
+
+function requiredIndex(work: JobWork): number {
+  if (work.attemptIndex === undefined) {
+    throw new Error(`espec.job ${work.step} step has no attempt index`);
+  }
+  return work.attemptIndex;
+}
+
+function oneLine(value: string): string {
+  const flattened = value.replace(/\s+/g, " ").trim();
+  return flattened.length <= 500 ? flattened : `${flattened.slice(0, 497)}...`;
+}
+
+function assignJson(target: object, value: object): void {
+  const record = target as Record<string, unknown>;
+  for (const [key, entry] of Object.entries(value)) {
+    record[key] = entry;
+  }
+}

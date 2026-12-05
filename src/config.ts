@@ -12,7 +12,6 @@ export const CONFIG_FILE = "espec.json";
 
 export interface PromptsConfig {
   red: string;
-  redVerify: string;
   green: string;
   plan: string;
 }
@@ -70,7 +69,6 @@ function validateConfig(value: unknown): EspecConfig {
     model: stringAt(root.model, "model"),
     prompts: {
       red: stringAt(prompts.red, "prompts.red"),
-      redVerify: stringAt(prompts.redVerify, "prompts.redVerify"),
       green: stringAt(prompts.green, "prompts.green"),
       plan: stringAt(prompts.plan, "prompts.plan"),
     },

@@ -14,7 +14,6 @@ const VALID: EspecConfig = {
   model: "anthropic/claude-sonnet-4-5",
   prompts: {
     red: "prompts/red.md",
-    redVerify: "prompts/red-verify.md",
     green: "prompts/green.md",
     plan: "prompts/plan.md",
   },
@@ -55,7 +54,19 @@ test("unknown keys are ignored", (t) => {
       ...VALID,
       checks: { ...VALID.checks, green: [["pnpm", "test"]] }, // post-MVP: `checks.green` is not part of the config type
       somethingElse: true,
-      prompts: { ...VALID.prompts, extra: "prompts/extra.md" },
+      prompts: { ...VALID.prompts, redVerify: "prompts/red-verify.md", extra: "prompts/extra.md" },
+    }),
+  );
+
+  assert.deepEqual(loadConfig(filePath), VALID);
+});
+
+test("a config still carrying the post-mvp prompts.redVerify loads fine", (t) => {
+  const filePath = writeConfig(
+    t,
+    JSON.stringify({
+      ...VALID,
+      prompts: { ...VALID.prompts, redVerify: "prompts/red-verify.md" },
     }),
   );
 

@@ -21,7 +21,8 @@
     "@earendil-works/pi-ai": "^1.8.0",
     "@earendil-works/pi-durable": "^1.8.0",
     "@earendil-works/pi-tui": "^1.8.0",
-    "proper-lockfile": "^4.1.2"
+    "proper-lockfile": "^4.1.2",
+    "@earendil-works/pi-schema": "^1.8.0"
   },
   "devDependencies": {
     "@types/node": "^24.19.4",

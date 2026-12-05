@@ -10,7 +10,7 @@ Phases expand the four milestones of `MVP.md` §12 (`M0`–`M3`) plus the pre-mi
 |---|---|---|
 | 0 — Scaffolding | pre-`M0` | `espec` boots and loads `espec.json`; bad config → `CONFIG_INVALID` |
 | 1 — Dashboard over store + lock | `M0` | dashboard rows over a fake job, second instance → `ESPEC_RUNNING`, close/reopen resumes, `status` beside the writer |
-| 2 — Plan gate → RED → spec gate | `M1` | `/commit plan` → `/start` → RED agent → checks.red + verify → capture → `awaiting_spec` → `/approve` wakes it |
+| 2 — Plan gate → RED → spec gate | `M1` | `/commit plan` → `/start` → RED agent → checks.red → capture → `awaiting_spec` → `/approve` wakes it |
 | 3 — GREEN → PROVE | `M2` | GREEN without specs on disk → capture → PROVE → `Proof` → `export` bundle |
 | 4 — Promote, history, robustness | `M3` | `/promote` keyed by `proofId` → CAS with `PROMOTE_STALE`; terminal jobs from `scanTasks` + `Proof`; three crash tests |
 | 5 — Release plumbing | none (`DISTRIBUTION.md` §10) | `npm i -g espec` installs and runs; `npm pack --dry-run` lists only `dist` + `prompts` |
@@ -19,7 +19,7 @@ Phases expand the four milestones of `MVP.md` §12 (`M0`–`M3`) plus the pre-mi
 
 Stated once; never restated per phase.
 
-**Architecture rule (`MVP.md` §1).** The workflow owns the lifecycle. `workflow/job.ts` is the only writer of the `Job` checkpoint and the only place that decides the next phase. Stages, operations, Git helpers, check execution, and UI perform narrower work and never advance a job. Every phase's work items are checked against this rule before merge.
+**Architecture rule (`MVP.md` §1).** The workflow owns the lifecycle and the plan commit. `workflow/job.ts` is the only writer of the `Job` checkpoint and the only place that decides the next phase; `workflow/plan.ts` is the only writer of the `Plan` doc family. Stages, operations, Git helpers, check execution, and UI perform narrower work and never advance a job, and no client writes a plan. Every phase's work items are checked against this rule before merge.
 
 **Dependency rules (`MVP.md` §11), four, enforced by import structure.**
 
@@ -30,7 +30,7 @@ Stated once; never restated per phase.
 
 **Error taxonomy (`MVP.md` §5).** One `EspecError` with a free-string `code`; the whole vocabulary is `ESPEC_RUNNING · SLOT_BUSY · CONFIG_INVALID · CAPTURE_FAILED · CHECK_FAILED · SPEC_MISMATCH · PROMOTE_STALE · PROMOTE_ALREADY · NOT_FOUND`. No new codes, no refusal matrices, no per-code rows. CLI prints and exits non-zero.
 
-**Trust rules (`MVP.md` §1, §6).** Repo, operator, host trusted; agents run unsandboxed. Model output is untrusted for correctness only. The RED verify child may route a job toward a human and nothing else: negative → `needs_human` (veto), positive advances nothing and is advisory at the spec gate. `src/app/` owns the only path text reaches a model; `/start`, `/approve`, `/promote`, `/retry`, `/abort` are host-side and return before `conversation.submit()`.
+**Trust rules (`MVP.md` §1, §6).** Repo, operator, host trusted; agents run unsandboxed. Model output is untrusted for correctness only. `src/app/` owns the only path text reaches a model; `/start`, `/approve`, `/promote`, `/retry`, `/abort` are host-side and return before `conversation.submit()`.
 
 ---
 
@@ -101,45 +101,48 @@ Stated once; never restated per phase.
 
 ## Phase 2 — `M1`: plan gate → RED → spec gate
 
-**Goal.** The first half of the loop: a plan record, an immutable start, a RED stage validated by host checks and a fresh-context verify child, a reproducible capture restricted to `specPaths`, and a human spec gate keyed by the attempt.
+**Goal.** The first half of the loop: a plan record, an immutable start, a RED stage validated by host checks, a reproducible capture restricted to `specPaths`, and a human spec gate keyed by the attempt.
 
-**Demo / acceptance.** `MVP.md` §12 `M1` row, verbatim: plan → `/commit plan` → `/start` → RED agent → Validate RED (checks.red + verify agent, report at the gate) → capture → `awaiting_spec` → `/approve` wakes it.
+**Demo / acceptance.** `MVP.md` §12 `M1` row, verbatim: plan → `/commit plan` → `/start` → RED agent → Validate RED (checks.red) → capture → `awaiting_spec` → `/approve` wakes it.
 
 **Work items** — walking-skeleton order: the gate first, then the stage, then capture.
 
 | # | File | Scope |
 |---|---|---|
-| 1 | `src/app/views/plan.ts` | Plan view (main screen): the planning conversation; renders the committed `Plan`; shows `verifyReport` at the gate. |
-| 2 | `src/app/commands.ts` | Parse/dispatch `/commit plan`, `/start`, `/approve`; return before `conversation.submit()`; no lifecycle mutation. |
+| 1 | `src/app/views/plan.ts` | Plan view (main screen): the planning conversation; renders the committed `Plan`. |
+| 2 | `src/app/commands.ts` | Parse/dispatch `/commit plan`, `/start`, `/approve`; `/commit plan` requests the workflow's plan commit; no durable writes; return before `conversation.submit()`; no lifecycle mutation. |
 | 3 | `src/workflow/signals.ts` | Signal definitions and payload types: spec approval keyed by attempt `taskId`, payload `{ specCommitOid }`. Promote's signal is added in Phase 4. |
-| 4 | `src/workflow/job.ts` | Sole lifecycle writer: `/commit plan` → `Plan`; `/start` creates the job task with immutable input `{planId, rev, baselineOid}`, baseline resolved once; one job slot → `SLOT_BUSY` when any `espec.job` task is non-terminal; writes phase; sleeps on the spec signal. |
-| 5 | `src/git/materialize.ts` | `materialize(oid, dir, { minus?: specPaths })` — `git archive | tar -x`, no worktrees, no `.git` (`MVP.md` §7). |
-| 6 | `src/execution/checks.ts` | Spawn argv arrays, one log file per check, record exit code; cwd = stage dir; env inherited; no shell, no parsing (`MVP.md` §4). |
-| 7 | `src/execution/agent.ts` | Prompt assembly from `prompts.red` and conversation wiring for the RED child; no knowledge of phases. |
-| 8 | `src/operations/red.ts` | RED stage procedure: materialize → run agent → settle → `checks.red`; no capture, no phase write. |
-| 9 | `src/workflow/job.ts` | Validate RED as one step, two sub-parts in order: `checks.red` non-zero → `needs_human`, nothing captured; then the verify child on a fresh context with its report persisted on the attempt **before** capture; negative verdict → `needs_human`, positive advances nothing (`MVP.md` §1, §2). |
-| 10 | `src/git/capture.ts` | Index build → `write-tree` → `commit-tree`; stable `captureAt` supplied by the workflow, identities and dates set explicitly, stable message; retention ref `refs/espec/<taskId>`; `restrictTo` constraint → `CAPTURE_FAILED` on any path outside it; host-only, after the stage task settles. |
-| 11 | `src/workflow/job.ts` | Capture call with `restrictTo: specPaths`; on success persist `capturedOid`, write phase `awaiting_spec`, sleep on the spec signal keyed by the attempt `taskId`. |
-| 12 | `src/workflow/job.ts` | On `/approve`: consume the single-use signal, match `{ specCommitOid }` against the current attempt, write phase `green` and stop — the GREEN stage body is Phase 3. |
+| 4 | `src/workflow/plan.ts` | Plan-commit authority: ids, revisions, the durable write; only writer of the `Plan` doc family. Takes goal and body from the client; no knowledge of conversations, views, or turns (`MVP.md` §11). |
+| 5 | `src/workflow/job.ts` | Sole lifecycle writer: `/start` creates the job task with immutable input `{planId, rev, baselineOid}`, baseline resolved once; one job slot → `SLOT_BUSY` when any `espec.job` task is non-terminal; writes phase; sleeps on the spec signal. |
+| 6 | `src/git/materialize.ts` | `materialize(oid, dir, { minus?: specPaths })` — `git archive | tar -x`, no worktrees, no `.git` (`MVP.md` §7). |
+| 7 | `src/execution/checks.ts` | Spawn argv arrays, one log file per check, record exit code; cwd = stage dir; env inherited; no shell, no parsing (`MVP.md` §4). |
+| 8 | `src/execution/agent.ts` | Prompt assembly from `prompts.red` and conversation wiring for the RED child; no knowledge of phases. |
+| 9 | `src/operations/red.ts` | RED stage procedure: materialize → run agent → settle → `checks.red`; no capture, no phase write. |
+| 10 | `src/workflow/job.ts` | Validate RED as one step: `checks.red` non-zero → `needs_human`, nothing captured (`MVP.md` §2). |
+| 11 | `src/git/capture.ts` | Index build → `write-tree` → `commit-tree`; stable `captureAt` supplied by the workflow, identities and dates set explicitly, stable message; retention ref `refs/espec/<taskId>`; `restrictTo` constraint → `CAPTURE_FAILED` on any path outside it; host-only, after the stage task settles. |
+| 12 | `src/workflow/job.ts` | Capture call with `restrictTo: specPaths`; on success persist `capturedOid`, write phase `awaiting_spec`, sleep on the spec signal keyed by the attempt `taskId`. |
+| 13 | `src/workflow/job.ts` | On `/approve`: consume the single-use signal, match `{ specCommitOid }` against the current attempt, write phase `green` and stop — the GREEN stage body is Phase 3. |
 
-**Dependencies / prerequisites.** Phase 1 store, lock, checkpoint reads and dashboard rows; Phase 0 config supplies `specPaths`, `branch`, `model`, `checks.red`, `prompts.red`, `prompts.redVerify`.
+**Dependencies / prerequisites.** Phase 1 store, lock, checkpoint reads and dashboard rows; Phase 0 config supplies `specPaths`, `branch`, `model`, `checks.red`, `prompts.red`.
 
 **Tests to write.**
 - `/start` input immutability: a second `/start` while a job is live → `SLOT_BUSY`; the accepted job's `input` is unchanged for the job's life (`MVP.md` §14 fact 1; §2 — a moved branch means `/abort`, never re-baselining).
 - `checks.red` non-zero → `needs_human`, no commit object created, no retention ref.
-- Verify child negative → `needs_human`; positive → job still waits for a human. Neither verdict advances the phase (`MVP.md` §6 structural intent, fully asserted in Phase 4).
-- `verifyReport` is persisted before capture and survives on the attempt at the gate.
 - `restrictTo`: a changed path outside `specPaths` → `CAPTURE_FAILED`, nothing captured; every changed path inside → capture succeeds.
 - Capture reproducibility: identical tree, parent, message, identity and `captureAt` yield the same OID; a commit object that exists without its retention ref is recomputed and the ref written (`MVP.md` §7).
 - One retention ref per capture, named `refs/espec/<taskId>`.
 - `/approve` is single-use per key: a second sleep on the same `taskId` is rejected (`MVP.md` §14 fact 2).
-- Crash window, killed mid-agent (RED or verify): no capture has happened, resume re-runs the attempt (`MVP.md` §10).
+- Crash window, killed mid-agent (RED): no capture has happened, resume re-runs the attempt (`MVP.md` §10).
 - Crash window, killed after `checks.red` but before capture: checks are idempotent on the stage dir, `captureAt` is already persisted, resume re-validates and re-captures (`MVP.md` §10).
 
 **Risks / open questions.**
 - `MVP.md` §9 heartbeat caveat now bites: archiving and hashing must stay async so the lock's `update` heartbeat is not starved.
 - OID stability depends on explicit author/committer identity and date inputs; any ambient `GIT_*` env or clock read inside `git/capture.ts` silently breaks recovery.
 - Phase 2 writes phase `green` on `/approve` with no stage attached. Accepted: the phase is legitimate (`MVP.md` §2) and only `workflow/job.ts` writes it; Phase 3 fills the stage in.
+
+**Amendment (post-implementation).** The plan write moved from the app to `src/workflow/plan.ts`: `/commit plan` now requests the workflow's plan-commit authority instead of constructing and saving the record itself. Work item 4 originally scoped `/commit plan` → `Plan` under `workflow/job.ts`, while `MVP.md` §2/§9 had the plan view writing the record; this resolves that disagreement in favor of the workflow. `MVP.md` §1, §2, §6, §9 and §11 are amended. Rationale: more than one client will commit plans — a GUI, the main conversation — and every client should share one plan-commit authority, so the UI stays a pure translator of operator intent.
+
+**Amendment (post-implementation).** The RED verify child moved to post-mvp after implementation: the owner judged it not good enough, so it is deferred to be re-planned and delivered alongside `checks.green`. `MVP.md` §1/§2/§3/§4/§6/§10/§11/§12/§13 are amended and `verifyReport` is removed from `Attempt`. Validate RED is one host sub-part, `checks.red`, and capture follows directly.
 
 ---
 
@@ -235,7 +238,7 @@ Stated once; never restated per phase.
 | 4 | `src/cli.ts` | `espec doctor`: resolved versions of `pi-ai`, `pi-durable`, `chord`, `pi-tui`, plus Node and git. |
 | 5 | `src/runtime/lock.ts` | `ESPEC_RUNNING` names the owner `{ pid, startedAt, version }` (`DISTRIBUTION.md` §4), reconciling `MVP.md` §9's mkdir lock with that metadata. |
 | 6 | `src/cli.ts` | Non-TTY detection: typed `EspecError`, no hang (D5). |
-| 7 | `prompts/` | Runtime assets, not documentation: `red.md`, `red-verify.md`, `green.md`, `plan.md` (`MVP.md` §4). |
+| 7 | `prompts/` | Runtime assets, not documentation: `red.md`, `green.md`, `plan.md` (`MVP.md` §4). |
 | 8 | `README.md` | `npm i -g espec`, one line, plus the git-dev-path notes (`--allow-git=all`, pnpm `approve-builds`) and the blocked `protobufjs` note (`--allow-scripts=protobufjs@7.6.6`). |
 | 9 | release | First publish (`DISTRIBUTION.md` §6): bump, `pnpm build && pnpm test`, `npm pack --dry-run`, `npm publish` under 2FA, then `npm i -g espec@<version>` in a clean prefix. |
 | 10 | optional | Attach the same tarball to a `v<version>` GitHub Release as the documented fallback. |

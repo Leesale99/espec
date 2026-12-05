@@ -20,3 +20,18 @@ export {
 export type { JobRow, OpenStoreOptions, ReadStore, Store } from "./runtime/store.ts";
 export { LOCK_FILE, LOCK_STALE_MS, acquireLock } from "./runtime/lock.ts";
 export type { LockOptions, StoreLock } from "./runtime/lock.ts";
+export {
+  AGENT_TASK_KIND,
+  RED_STAGE_TASK_KIND,
+  JobTask,
+  RedStageTask,
+  especTasks,
+  startJob,
+} from "./workflow/job.ts";
+export type { StartedJob, StartJobOptions } from "./workflow/job.ts";
+export { commitPlan, newPlanId } from "./workflow/plan.ts";
+export type { PlanCommitInput, PlanCommitOptions } from "./workflow/plan.ts";
+export { specApproval } from "./workflow/signals.ts";
+export type { SpecApprovalPayload } from "./workflow/signals.ts";
+export { AgentTask } from "./execution/agent.ts";
+export type { AgentRunner } from "./execution/agent.ts";

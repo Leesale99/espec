@@ -19,6 +19,8 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 
 import { ERROR_CODES, EspecError } from "../domain/errors.ts";
 import type { Job, Plan } from "../domain/models.ts";
+import { createDurableAgentRunner } from "../execution/agent.ts";
+import { configureWorkflow, especTasks } from "../workflow/job.ts";
 
 /** Disposable project state lives under this directory; only state.sqlite is not regenerable. */
 export const ESPEC_DIR = ".espec";
@@ -57,8 +59,9 @@ export const JobDoc = defineDoc<JsonDoc>({
 });
 
 /**
- * The session-scoped `Plan` record, keyed by `planId` (MVP.md §3). Phase 1 has
- * no writer; the dashboard only reads the goal of the plan a fake job points at.
+ * The session-scoped `Plan` record, keyed by `planId` (MVP.md §3). `workflow/plan.ts`
+ * is its only writer; this module reads it for the dashboard and the default
+ * `/start` subject.
  */
 export const PlanDoc = defineDocFamily<JsonDoc, string>({
   kind: PLAN_DOC_KIND,
@@ -81,6 +84,12 @@ export interface JobRow {
   readonly plan?: Plan;
 }
 
+/** A live job checkpoint with the task record id the signals are keyed against. */
+export interface JobEntry extends JobRow {
+  readonly taskId: TaskId<null>;
+  readonly status: string;
+}
+
 /** The read surface both open modes share. */
 export interface ReadStore {
   readonly projectDir: string;
@@ -90,6 +99,13 @@ export interface ReadStore {
   readonly storage: Storage;
   listJobs(): Promise<Job[]>;
   listJobRows(): Promise<JobRow[]>;
+  listJobEntries(): Promise<JobEntry[]>;
+  /** The most recent live job checkpoint, or undefined when no job is live. */
+  currentJob(): Promise<JobEntry | undefined>;
+  getPlan(planId: string): Promise<Plan | undefined>;
+  listPlans(): Promise<Plan[]>;
+  /** The most recently committed plan, the default subject of an argument-less `/start`. */
+  latestPlan(): Promise<Plan | undefined>;
   close(): Promise<void>;
 }
 
@@ -133,13 +149,21 @@ async function openAt(projectDir: string, dir: string, readOnly: boolean): Promi
   const statePath = join(dir, STATE_FILE);
   const storage = await openNodeSqliteStorage(statePath);
 
+  const registry = createRegistry();
+  registry.install(especTasks);
+  if (!readOnly) {
+    // The workflow extension must be installed before open/resume, and the
+    // default agent runner is the real durable conversation wiring.
+    configureWorkflow({ projectDir, agents: createDurableAgentRunner() });
+  }
+
   let harness: Harness;
   try {
     harness = await Harness.open(
       storage,
       {
         models: createModels(),
-        registry: createRegistry(),
+        registry,
         readOnly,
       },
       BACKGROUND_CONTEXT,
@@ -163,7 +187,24 @@ async function openAt(projectDir: string, dir: string, readOnly: boolean): Promi
       return (await store.listJobRows()).map((row) => row.job);
     },
     async listJobRows() {
-      return listJobRows(harness, storage);
+      return (await listJobEntries(harness, storage)).map(({ taskId: _taskId, status: _status, ...row }) => row);
+    },
+    async listJobEntries() {
+      return listJobEntries(harness, storage);
+    },
+    async currentJob() {
+      const entries = await listJobEntries(harness, storage);
+      return entries.at(-1);
+    },
+    async getPlan(planId: string) {
+      return readPlan(harness, planId);
+    },
+    async listPlans() {
+      return listPlans(harness, storage);
+    },
+    async latestPlan() {
+      const plans = await listPlans(harness, storage);
+      return plans.at(-1);
     },
     async close() {
       if (closed) return;
@@ -176,8 +217,8 @@ async function openAt(projectDir: string, dir: string, readOnly: boolean): Promi
   return store;
 }
 
-async function listJobRows(harness: Harness, storage: Storage): Promise<JobRow[]> {
-  const rows: JobRow[] = [];
+async function listJobEntries(harness: Harness, storage: Storage): Promise<JobEntry[]> {
+  const rows: JobEntry[] = [];
   let cursor: Awaited<ReturnType<Storage["scanTasks"]>>["next"];
 
   do {
@@ -188,7 +229,8 @@ async function listJobRows(harness: Harness, storage: Storage): Promise<JobRow[]
       if (job === undefined) continue;
 
       const plan = job.planId.length === 0 ? undefined : await readPlan(harness, job.planId);
-      rows.push(plan === undefined ? { job } : { job, plan });
+      const row = plan === undefined ? { job } : { job, plan };
+      rows.push({ ...row, taskId: task.id as TaskId<null>, status: task.state.status });
     }
 
     cursor = page.next;
@@ -205,4 +247,35 @@ async function readJob(harness: Harness, taskId: TaskId): Promise<Job | undefine
 async function readPlan(harness: Harness, planId: string): Promise<Plan | undefined> {
   const value = await harness.snapshot(PlanDoc, planId, BACKGROUND_CONTEXT);
   return value === undefined ? undefined : (value as unknown as Plan);
+}
+
+async function listPlans(harness: Harness, storage: Storage): Promise<Plan[]> {
+  const found: { readonly plan: Plan; readonly createdAt: number }[] = [];
+  let cursor: Awaited<ReturnType<Storage["scanDocuments"]>>["next"];
+
+  do {
+    const page = await storage.scanDocuments(
+      { scope: { kind: "session" }, at: "current", kind: PLAN_DOC_KIND },
+      100,
+      cursor,
+      BACKGROUND_CONTEXT,
+    );
+
+    for (const record of page.items) {
+      if (record.key === undefined) continue;
+      const plan = await readPlan(harness, record.key);
+      if (plan === undefined) continue;
+      found.push({ plan, createdAt: Number(record.createdAt) });
+    }
+
+    cursor = page.next;
+  } while (cursor !== undefined);
+
+  found.sort(
+    (left, right) =>
+      left.plan.createdAt.localeCompare(right.plan.createdAt) ||
+      left.createdAt - right.createdAt ||
+      left.plan.planId.localeCompare(right.plan.planId),
+  );
+  return found.map((entry) => entry.plan);
 }
