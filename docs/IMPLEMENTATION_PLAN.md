@@ -1,0 +1,259 @@
+# Implementation plan
+
+> **Status:** plan, not design. [`MVP.md`](MVP.md) is the design authority and [`DISTRIBUTION.md`](DISTRIBUTION.md) is the shipping decision; this document only decomposes them into ordered, demoable phases. Where this plan and `MVP.md` disagree — names, phases, error codes, module boundaries, milestone IDs — `MVP.md` wins and this plan is the thing that is wrong. No new abstractions are introduced here; every file named below is from `MVP.md` §11.
+
+Phases expand the four milestones of `MVP.md` §12 (`M0`–`M3`) plus the pre-milestone scaffolding needed to demo `M0`, and the release plumbing of `DISTRIBUTION.md` §10. Each phase is independently demoable and lands complete: no phase leaves the loop half-wired.
+
+## Phase overview
+
+| Phase | Milestone | Demo |
+|---|---|---|
+| 0 — Scaffolding | pre-`M0` | `espec` boots and loads `espec.json`; bad config → `CONFIG_INVALID` |
+| 1 — Dashboard over store + lock | `M0` | dashboard rows over a fake job, second instance → `ESPEC_RUNNING`, close/reopen resumes, `status` beside the writer |
+| 2 — Plan gate → RED → spec gate | `M1` | `/commit plan` → `/start` → RED agent → checks.red + verify → capture → `awaiting_spec` → `/approve` wakes it |
+| 3 — GREEN → PROVE | `M2` | GREEN without specs on disk → capture → PROVE → `Proof` → `export` bundle |
+| 4 — Promote, history, robustness | `M3` | `/promote` keyed by `proofId` → CAS with `PROMOTE_STALE`; terminal jobs from `scanTasks` + `Proof`; three crash tests |
+| 5 — Release plumbing | none (`DISTRIBUTION.md` §10) | `npm i -g espec` installs and runs; `npm pack --dry-run` lists only `dist` + `prompts` |
+
+## Conventions that hold across all phases
+
+Stated once; never restated per phase.
+
+**Architecture rule (`MVP.md` §1).** The workflow owns the lifecycle. `workflow/job.ts` is the only writer of the `Job` checkpoint and the only place that decides the next phase. Stages, operations, Git helpers, check execution, and UI perform narrower work and never advance a job. Every phase's work items are checked against this rule before merge.
+
+**Dependency rules (`MVP.md` §11), four, enforced by import structure.**
+
+1. `domain` imports nothing effectful.
+2. `git` imports no `workflow`, `operations`, or `app` module.
+3. `app` never bypasses workflow authority — only `workflow/job.ts` writes phase.
+4. Only `operations/prove.ts` writes `Proof`; only `git/promote.ts` moves a ref, invoked via `operations/promote.ts`.
+
+**Error taxonomy (`MVP.md` §5).** One `EspecError` with a free-string `code`; the whole vocabulary is `ESPEC_RUNNING · SLOT_BUSY · CONFIG_INVALID · CAPTURE_FAILED · CHECK_FAILED · SPEC_MISMATCH · PROMOTE_STALE · PROMOTE_ALREADY · NOT_FOUND`. No new codes, no refusal matrices, no per-code rows. CLI prints and exits non-zero.
+
+**Trust rules (`MVP.md` §1, §6).** Repo, operator, host trusted; agents run unsandboxed. Model output is untrusted for correctness only. The RED verify child may route a job toward a human and nothing else: negative → `needs_human` (veto), positive advances nothing and is advisory at the spec gate. `src/app/` owns the only path text reaches a model; `/start`, `/approve`, `/promote`, `/retry`, `/abort` are host-side and return before `conversation.submit()`.
+
+---
+
+## Phase 0 — Scaffolding
+
+**Goal.** Stand up the repo so that the module map of `MVP.md` §11 exists, the domain shapes and error type are in place, and the CLI boots with a loaded, loosely validated config. No store, no lock, no view.
+
+**Demo / acceptance.** `espec` (dev build) starts, loads `espec.json`, and exits 0; a malformed config exits non-zero with `CONFIG_INVALID`. Pre-`M0`: `M0`'s demo row is Phase 1.
+
+**Work items** — walking-skeleton order.
+
+| # | File | Scope |
+|---|---|---|
+| 1 | `package.json` | Add `@earendil-works/pi-tui` at `^1.8.0` and `proper-lockfile` (`MVP.md` §14 Setup); add `build`, `typecheck`, `test` scripts. Leave `bin`/`files`/`engines`/pins for Phase 5 (`DISTRIBUTION.md` §3). |
+| 2 | `tsconfig.json` | `"type": "module"`-compatible ESM output to `dist/`, strict, Node 24 target; `src/` only. |
+| 3 | `src/domain/errors.ts` | `EspecError extends Error { code: string }`, `MVP.md` §5. |
+| 4 | `src/domain/phase.ts` | `Phase` union from `MVP.md` §2 and small pure policy (is-attention, is-terminal). No I/O, no transitions. |
+| 5 | `src/domain/models.ts` | `Plan`, `Attempt`, `Job`, `Proof` exactly as `MVP.md` §3. Types only. |
+| 6 | `src/config.ts` | Load one flat file, check types, ignore unknown keys (`MVP.md` §4). No defaults invented beyond the shape in §4. |
+| 7 | `src/index.ts` | Package entry point; exports what later phases need, nothing speculative. |
+| 8 | `src/cli.ts` | Entry point, argv dispatch skeleton, exit codes via `EspecError`. |
+| 9 | `src/` skeleton | Create the `app/`, `workflow/`, `operations/`, `execution/`, `git/`, `runtime/` directories; files land with their phase, not as empty stubs. |
+
+**Dependencies / prerequisites.** None. `pi-durable`, `pi-ai`, `chord` already installed at `^1.8.0`.
+
+**Tests to write.**
+- Config: types checked, unknown keys ignored, absent file and malformed JSON both → `CONFIG_INVALID` and non-zero exit.
+- Domain: `phase.ts` policy is pure — attention set is exactly `awaiting_spec`, `needs_human`, `proved` (`MVP.md` §9's single predicate).
+- Import guard test that keeps `domain/` effect-free (dependency rule 1); extended in later phases.
+
+**Risks / open questions.**
+- Test runner is not named by `MVP.md` or `DISTRIBUTION.md`. Default: `node:test` via `pnpm test` — no new dependency, matches the Node ≥ 24.15.0 floor. Confirm before the suite grows.
+- Phase 0 deliberately does not add `bin`; the dev loop runs the built `dist/cli.js`. The release `bin` target and its shebang are Phase 5 (`DISTRIBUTION.md` §3).
+
+---
+
+## Phase 1 — `M0`: dashboard over store + lock
+
+**Goal.** One process, one writer, one lock: open the store, take the lock, render a dashboard, and let read-only readers open beside the writer.
+
+**Demo / acceptance.** `MVP.md` §12 `M0` row, verbatim: `espec` opens a dashboard over store + lock; a fake job via a test factory; second instance → `ESPEC_RUNNING`; close/reopen resumes; `status` reads beside the writer.
+
+**Work items.**
+
+| # | File | Scope |
+|---|---|---|
+| 1 | `src/runtime/store.ts` | `Harness.open` in `rw` and `readOnly` modes; the only storage opener in the tree. |
+| 2 | `src/runtime/lock.ts` | `proper-lockfile` mkdir lock taken before `Harness.open`, released in `finally`, defaults (30 s stale); second instance → `ESPEC_RUNNING` (`MVP.md` §9). |
+| 3 | `src/app/app.ts` | Open app: lock → store → view loop → alt screen; editor submit hook stubbed to the plan view only; bell slot reserved. |
+| 4 | `src/app/views/dashboard.ts` | One row per job (`jobId · phase · attempts`), detail pane (plan, baseline, dir, note, proof), one-line attention banner for the attention phases, debounced bell. |
+| 5 | `src/cli.ts` | `espec` boots the app; `espec status [--json]` opens `readOnly` and prints a snapshot taken at open. |
+| 6 | `tests/` (factory) | Fake job factory that writes a plain `Job` checkpoint — the only place a fake job is produced, and a test-only module. |
+
+**Dependencies / prerequisites.** Phase 0 config, domain shapes, CLI.
+
+**Tests to write.**
+- Second instance on the same project exits non-zero with `ESPEC_RUNNING` (`MVP.md` §14 fact 8: no cross-process locking in the store, so the host takes its own lock).
+- `status --json` opens beside a live writer, prints valid JSON, exits 0 (`MVP.md` §9's read-only verbs rely on this).
+- Close/reopen resumes: a pending or sleeping task survives and the dashboard redraws from the checkpoint (`MVP.md` §14 facts 3, 6; §10 fact 3 — a close is not a crash).
+- Lock released on every exit path, including a thrown `EspecError`; a subsequent start acquires it.
+- `runtime/store.ts` is the only module importing the harness's open function.
+
+**Risks / open questions.**
+- `MVP.md` §9 caveat, recorded once: keep the lock's `update` heartbeat alive by keeping long work async. Phase 1 has no long work; Phase 2 inherits the constraint.
+- Lock identity metadata: `DISTRIBUTION.md` §4 wants `{ pid, startedAt, version }` reachable from the refusal, while `MVP.md` §9 specifies a `proper-lockfile` mkdir lock. Reconcile in Phase 5; nothing in Phase 1 depends on the payload.
+
+---
+
+## Phase 2 — `M1`: plan gate → RED → spec gate
+
+**Goal.** The first half of the loop: a plan record, an immutable start, a RED stage validated by host checks and a fresh-context verify child, a reproducible capture restricted to `specPaths`, and a human spec gate keyed by the attempt.
+
+**Demo / acceptance.** `MVP.md` §12 `M1` row, verbatim: plan → `/commit plan` → `/start` → RED agent → Validate RED (checks.red + verify agent, report at the gate) → capture → `awaiting_spec` → `/approve` wakes it.
+
+**Work items** — walking-skeleton order: the gate first, then the stage, then capture.
+
+| # | File | Scope |
+|---|---|---|
+| 1 | `src/app/views/plan.ts` | Plan view (main screen): the planning conversation; renders the committed `Plan`; shows `verifyReport` at the gate. |
+| 2 | `src/app/commands.ts` | Parse/dispatch `/commit plan`, `/start`, `/approve`; return before `conversation.submit()`; no lifecycle mutation. |
+| 3 | `src/workflow/signals.ts` | Signal definitions and payload types: spec approval keyed by attempt `taskId`, payload `{ specCommitOid }`. Promote's signal is added in Phase 4. |
+| 4 | `src/workflow/job.ts` | Sole lifecycle writer: `/commit plan` → `Plan`; `/start` creates the job task with immutable input `{planId, rev, baselineOid}`, baseline resolved once; one job slot → `SLOT_BUSY` when any `espec.job` task is non-terminal; writes phase; sleeps on the spec signal. |
+| 5 | `src/git/materialize.ts` | `materialize(oid, dir, { minus?: specPaths })` — `git archive | tar -x`, no worktrees, no `.git` (`MVP.md` §7). |
+| 6 | `src/execution/checks.ts` | Spawn argv arrays, one log file per check, record exit code; cwd = stage dir; env inherited; no shell, no parsing (`MVP.md` §4). |
+| 7 | `src/execution/agent.ts` | Prompt assembly from `prompts.red` and conversation wiring for the RED child; no knowledge of phases. |
+| 8 | `src/operations/red.ts` | RED stage procedure: materialize → run agent → settle → `checksRed`; no capture, no phase write. |
+| 9 | `src/workflow/job.ts` | Validate RED as one step, two sub-parts in order: `checks.red` non-zero → `needs_human`, nothing captured; then the verify child on a fresh context with its report persisted on the attempt **before** capture; negative verdict → `needs_human`, positive advances nothing (`MVP.md` §1, §2). |
+| 10 | `src/git/capture.ts` | Index build → `write-tree` → `commit-tree`; stable `captureAt` supplied by the workflow, identities and dates set explicitly, stable message; retention ref `refs/espec/<taskId>`; `restrictTo` constraint → `CAPTURE_FAILED` on any path outside it; host-only, after the stage task settles. |
+| 11 | `src/workflow/job.ts` | Capture call with `restrictTo: specPaths`; on success persist `capturedOid`, write phase `awaiting_spec`, sleep on the spec signal keyed by the attempt `taskId`. |
+| 12 | `src/workflow/job.ts` | On `/approve`: consume the single-use signal, match `{ specCommitOid }` against the current attempt, write phase `green` and stop — the GREEN stage body is Phase 3. |
+
+**Dependencies / prerequisites.** Phase 1 store, lock, checkpoint reads and dashboard rows; Phase 0 config supplies `specPaths`, `branch`, `model`, `checksRed`, `prompts.red`, `prompts.redVerify`.
+
+**Tests to write.**
+- `/start` input immutability: a second `/start` while a job is live → `SLOT_BUSY`; the accepted job's `input` is unchanged for the job's life (`MVP.md` §14 fact 1; §2 — a moved branch means `/abort`, never re-baselining).
+- `checks.red` non-zero → `needs_human`, no commit object created, no retention ref.
+- Verify child negative → `needs_human`; positive → job still waits for a human. Neither verdict advances the phase (`MVP.md` §6 structural intent, fully asserted in Phase 4).
+- `verifyReport` is persisted before capture and survives on the attempt at the gate.
+- `restrictTo`: a changed path outside `specPaths` → `CAPTURE_FAILED`, nothing captured; every changed path inside → capture succeeds.
+- Capture reproducibility: identical tree, parent, message, identity and `captureAt` yield the same OID; a commit object that exists without its retention ref is recomputed and the ref written (`MVP.md` §7).
+- One retention ref per capture, named `refs/espec/<taskId>`.
+- `/approve` is single-use per key: a second sleep on the same `taskId` is rejected (`MVP.md` §14 fact 2).
+- Crash window, killed mid-agent (RED or verify): no capture has happened, resume re-runs the attempt (`MVP.md` §10).
+- Crash window, killed after `checks.red` but before capture: checks are idempotent on the stage dir, `captureAt` is already persisted, resume re-validates and re-captures (`MVP.md` §10).
+
+**Risks / open questions.**
+- `MVP.md` §9 heartbeat caveat now bites: archiving and hashing must stay async so the lock's `update` heartbeat is not starved.
+- OID stability depends on explicit author/committer identity and date inputs; any ambient `GIT_*` env or clock read inside `git/capture.ts` silently breaks recovery.
+- Phase 2 writes phase `green` on `/approve` with no stage attached. Accepted: the phase is legitimate (`MVP.md` §2) and only `workflow/job.ts` writes it; Phase 3 fills the stage in.
+
+---
+
+## Phase 3 — `M2`: GREEN → PROVE
+
+**Goal.** Close the loop's host half: GREEN implements without the specs on disk, PROVE materializes candidate plus the approved spec overlay, and a `Proof` document is written by host code alone.
+
+**Demo / acceptance.** `MVP.md` §12 `M2` row, verbatim: GREEN (specs absent) → capture → PROVE → `Proof` → `export` bundle.
+
+**Work items.**
+
+| # | File | Scope |
+|---|---|---|
+| 1 | `src/operations/green.ts` | GREEN stage procedure: materialize baseline with `minus: specPaths` → agent → settle. No `checksGreen` — deliberately absent, post-mvp (`MVP.md` §4). |
+| 2 | `src/git/capture.ts` | Candidate capture after the GREEN task settles: same stable metadata, no `restrictTo`. |
+| 3 | `src/workflow/job.ts` | Drive `green` → capture → phase `proving`; apply the stage result, never the stage itself. |
+| 4 | `src/git/verify.ts` | `verifySpecs(dir, specCommitOid, specPaths)`: `ls-tree` pairs vs `hash-object` over the PROVE dir, run once after the checks; mismatch → `SPEC_MISMATCH`. |
+| 5 | `src/operations/prove.ts` | Complete host-controlled PROVE (`MVP.md` §8): materialize `candidateOid` fresh → overlay spec paths from `specCommitOid` → `checksProve` in order, stop at first failure → `verifySpecs` → return result. The only constructor of `Proof`. |
+| 6 | `src/workflow/job.ts` | Persist `Proof` into the session doc family keyed by `jobId`; `passed` → phase `proved`; anything else → `needs_human` with a one-line reason. Workflow writes the phase, not the operation. |
+| 7 | `src/export.ts` | `proof.json` bundle: render the `Proof`, copy check logs; derived output, never read back. |
+| 8 | `src/cli.ts` | `espec export <job>` opens `readOnly`; `NOT_FOUND` for an unknown job. |
+
+**Dependencies / prerequisites.** Phase 2 RED capture (the approved subject), the spec signal, `execution/checks.ts`, `git/materialize.ts`, the checkpoint.
+
+**Tests to write.**
+- GREEN stage dir contains none of `specPaths` — asserted on disk (an affordance, not a boundary; `MVP.md` §1).
+- `checksProve` stops at the first non-zero exit and the log per check is retained.
+- A failing check → verdict `failed`, phase `needs_human`, reason is one line (`MVP.md` §8).
+- `SPEC_MISMATCH`: candidate code mutating spec files mid-run → checks fail the verdict, `Proof.verdict` is `failed`.
+- `Proof` lives in the session doc family: readable via its `jobId` after a task-scoped doc for the same task returns `undefined` from `snapshot()` (`MVP.md` §14 fact 4).
+- `operations/prove.ts` is the only module constructing `Proof` (dependency rule 4).
+- `export` bundle: `proof.json` matches the `Proof`, logs are copied, no read-back path exists; unknown job → `NOT_FOUND`.
+
+**Risks / open questions.**
+- Order inside PROVE is load-bearing: `verifySpecs` runs *after* `checksProve` (`MVP.md` §8 step 4), otherwise mid-run mutation is invisible.
+- `checksGreen` must not leak in: it is post-mvp and absent from the config (`MVP.md` §4). Adding it is a design change, not a plan item.
+- Overlay source is `specCommitOid`, never the working tree or the branch tip — anything else breaks the approval subject.
+
+---
+
+## Phase 4 — `M3`: promote, history, robustness
+
+**Goal.** Move the ref once, under human signal, validated against the current passed proof; keep terminal history queryable without retired task docs; prove the crash windows and the structural property.
+
+**Demo / acceptance.** `MVP.md` §12 `M3` row, verbatim: `/promote` signal keyed by `proofId` → workflow validates proof → CAS + `PROMOTE_STALE` on a moved branch; terminal job listed from `scanTasks` + `Proof`; the three crash tests.
+
+**Work items.**
+
+| # | File | Scope |
+|---|---|---|
+| 1 | `src/git/promote.ts` | `promote(branch, candidateOid, baselineOid)`: one `update-ref refs/heads/<branch> <candidateOid> <baselineOid>`; stale → `PROMOTE_STALE` carrying git's own message; already at target → `PROMOTE_ALREADY`. Git mechanics only. |
+| 2 | `src/operations/promote.ts` | Validate the requested proof/candidate pair against the current passed `Proof`, then invoke the Git helper. Does not decide the phase. |
+| 3 | `src/workflow/signals.ts` | Promote signal: keyed by `proofId`, payload `{ candidateOid }`. |
+| 4 | `src/workflow/job.ts` | Sleep on the promote signal in `proved`; validate against the current passed proof before invoking promotion; write phase `done` itself. Stale or mismatched proof never authorizes a different candidate. |
+| 5 | `src/workflow/job.ts` | `/retry red|green [--note]` creates a new stage task (new attempt, new dir, and after a failed proof a new PROVE run and new `proofId`); `/abort` ends the job `aborted`. Attempts are add-only, no `maxAttempts`. |
+| 6 | `src/app/commands.ts` | Route `/retry`, `/abort` host-side, keyed and single-use where a signal is involved; still returns before `conversation.submit()`. |
+| 7 | `src/app/views/dashboard.ts` | Terminal job history from `scanTasks` + `Proof` keyed by `jobId`; active rows from live checkpoints; `dir` shown only while live (`MVP.md` §3, §9). |
+| 8 | `src/cli.ts` | `espec log <job>`: check logs, changed paths, proof — read-only beside the writer. |
+
+**Dependencies / prerequisites.** Phase 3 `Proof` (the promotion subject) and `proved` phase; Phase 1 read-only open for `log`.
+
+**Tests to write.**
+- CAS happy path moves the target ref baseline → candidate, once; a moved branch → `PROMOTE_STALE`; already at target → `PROMOTE_ALREADY`.
+- Promote signal is single-use per `proofId` (`MVP.md` §14 fact 2); a retry's new `proofId` yields a fresh key; a stale `proofId` is rejected and cannot authorize a different candidate.
+- Pre-authorized signal: `/promote` typed while PROVE is still running is kept and validated at the sleep — accepted behavior, not a bug (`MVP.md` §2).
+- Crash window, killed mid-agent: covered in Phase 2, re-asserted across retry.
+- Crash window, killed during capture: the same commit is recomputed from stable metadata and the retention ref written; the commit is not retained until the ref exists (`MVP.md` §7, §10).
+- Crash window, killed during promotion: the CAS ref points at baseline or candidate and nothing else; recovery checks the postcondition and does not promote a different candidate (`MVP.md` §10 fact 1).
+- Terminal job faulting past `restartLimit` is terminal, frees the job slot, and is still listed `faulted` by `scanTasks` — no summary written (`MVP.md` §10 fact 3, §14 fact 9).
+- Checkpoint contents are not retained past terminal: no dashboard read depends on a retired task doc (`MVP.md` §3).
+- §6 structural test (`MVP.md` §6): no command registry entry can approve, prove, or promote; no other code path submits user text to a model — every host command returns before `conversation.submit()`.
+
+**Risks / open questions.**
+- Pre-authorization is a documented behavior, not a defect; do not "fix" it by rejecting early signals.
+- No journal, postcondition only (`MVP.md` §10 fact 1): recovery must be derived from Git objects, the one CAS ref, and idempotent file writes. Any temptation to add an operation journal is out of scope.
+- Retry keeps the baseline fixed for the job's life; a moved branch during a job is `/abort` plus a new job, never a re-baseline (`MVP.md` §2).
+
+---
+
+## Phase 5 — Release plumbing
+
+**Goal.** Make `espec` installable with `npm i -g espec` on a clean macOS or Linux machine running Node ≥ 24.15.0. No milestone ID (`DISTRIBUTION.md` §10) — this blocks the first teammate install, not the proof loop.
+
+**Demo / acceptance.** `npm i -g espec` with no flags, `espec --version` printing its three lines, `npm pack --dry-run` listing only `dist` and `prompts`, a simulated old Node exiting non-zero, a newer store refused with no writes, `espec doctor` identifying the tree, a non-TTY start failing typed instead of hanging, and a newcomer installing from the README without asking.
+
+**Work items.**
+
+| # | File | Scope |
+|---|---|---|
+| 1 | `package.json` | Release manifest per `DISTRIBUTION.md` §3: `name`, `type: module`, `bin { espec: ./dist/cli.js }`, `files ["dist","prompts"]`, `engines.node >=24.15.0`, exact pins, `main` dropped, `private` absent. `bundleDependencies` never committed — pack-time only, if a bundled asset is ever attached. |
+| 2 | `src/cli.ts` | `ESPEC_NODE_TOO_OLD` before config or store open; `espec --version` prints espec, Node, store `schemaVersion`, `store: not initialised` outside a project. Shebang in the built entry. |
+| 3 | `src/runtime/store.ts` | `schemaVersion` check on `Harness.open`: newer store → `STORE_TOO_NEW`, both versions plus the CLI's named; refuse, write nothing. |
+| 4 | `src/cli.ts` | `espec doctor`: resolved versions of `pi-ai`, `pi-durable`, `chord`, `pi-tui`, plus Node and git. |
+| 5 | `src/runtime/lock.ts` | `ESPEC_RUNNING` names the owner `{ pid, startedAt, version }` (`DISTRIBUTION.md` §4), reconciling `MVP.md` §9's mkdir lock with that metadata. |
+| 6 | `src/cli.ts` | Non-TTY detection: typed `EspecError`, no hang (D5). |
+| 7 | `prompts/` | Runtime assets, not documentation: `red.md`, `red-verify.md`, `green.md`, `plan.md` (`MVP.md` §4). |
+| 8 | `README.md` | `npm i -g espec`, one line, plus the git-dev-path notes (`--allow-git=all`, pnpm `approve-builds`) and the blocked `protobufjs` note (`--allow-scripts=protobufjs@7.6.6`). |
+| 9 | release | First publish (`DISTRIBUTION.md` §6): bump, `pnpm build && pnpm test`, `npm pack --dry-run`, `npm publish` under 2FA, then `npm i -g espec@<version>` in a clean prefix. |
+| 10 | optional | Attach the same tarball to a `v<version>` GitHub Release as the documented fallback. |
+
+**Deferred with the CI workflow.** `install.sh`, `.github/workflows/release.yml`, `.github/check-pins.mjs`, `.github/smoke.sh`, `SHA256SUMS`, the bundled-asset job and the two-OS cold-cache matrix arrive together, when CI does: trusted publishing (OIDC, provenance, no token), the pin check and the smoke matrix are one change, and none of them alters a consumer's install. That cold-cache smoke was the old gate; it returns with CI, not before.
+
+**Dependencies / prerequisites.** Phases 1–4 for the behaviour the guards wrap: `store.ts` open and schema, `lock.ts` refusal, `cli.ts` dispatch and non-TTY handling, `init`, `status --json`.
+
+**Tests to write.**
+- Simulated old Node → `ESPEC_NODE_TOO_OLD` with detected and required versions, non-zero, before config or store touch.
+- Newer store → `STORE_TOO_NEW`, both versions named, zero writes.
+- `espec --version` outside a project (`store: not initialised`) and inside one; `espec doctor` identifies the tree.
+- `npm pack --dry-run` lists only `dist` and `prompts` plus npm's mandatory files; exact pins asserted locally against the packed `package.json`.
+- README install line run by hand on macOS and Linux before the first publish.
+
+**Risks / open questions.**
+- Lean installs can drift: exact top-level pins do not pin transitive ranges (measured at 1.7.0, not re-measured at 1.8.0); `espec doctor` makes it observable.
+- Bundled gzipped size is unmeasured and irrelevant until an asset is attached (`DISTRIBUTION.md` §9 assumption 2).
+- Lock shape: `MVP.md` §9 specifies a `proper-lockfile` mkdir lock, `DISTRIBUTION.md` §4 wants `{ pid, startedAt, version }` in `.espec/app.lock`. One decision, made once, in work item 5.
+- The first real `npm publish` is the only proof of the manifest (`DISTRIBUTION.md` §9 assumption 1); `npm pack --dry-run` proves the listing, not the install.
+- `ESPEC_NODE_TOO_OLD` and `STORE_TOO_NEW` sit outside `MVP.md` §5's nine-code list, as `DISTRIBUTION.md` §4 records: they are install-time guards, not lifecycle refusals, and the design authority should absorb them rather than this plan inventing a second taxonomy.
