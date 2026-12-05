@@ -1,8 +1,9 @@
 /**
- * CLI entry point and exit codes (MVP.md §5, §11). Phase 1: no arguments boots
- * the app, `espec status [--json]` takes a read-only snapshot beside the writer,
- * and anything else stays an unknown command. `reportError` prints typed and
- * untyped failures alike as `espec: ...` with a non-zero exit.
+ * CLI entry point and exit codes (MVP.md §5, §9, §11). Phase 1: no arguments
+ * boots the app, `espec status [--json]` takes a read-only snapshot beside the
+ * writer, and anything else stays an unknown command. `espec export <job>`
+ * renders the proof bundle read-only beside the writer. `reportError` prints
+ * typed and untyped failures alike as `espec: ...` with a non-zero exit.
  */
 import { pathToFileURL } from "node:url";
 
@@ -23,6 +24,10 @@ export interface CliOptions {
 
 export interface StatusOptions extends CliOptions {
   readonly json?: boolean;
+}
+
+export interface ExportCommandOptions extends CliOptions {
+  readonly jobId: string;
 }
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
@@ -51,6 +56,15 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
     return unknownCommand(argv.join(" "), options.stderr);
   }
 
+  if (command === "export") {
+    const jobId = rest[0];
+    if (rest.length === 1 && jobId !== undefined) {
+      await exportCommand({ ...options, jobId });
+      return 0;
+    }
+    return usageError("espec export <job>", options.stderr);
+  }
+
   return unknownCommand(command, options.stderr);
 }
 
@@ -72,8 +86,28 @@ export async function statusCommand(options: StatusOptions = {}): Promise<void> 
   }
 }
 
+/** Open the store read-only, write one proof bundle, print its dir, and close. */
+export async function exportCommand(options: ExportCommandOptions): Promise<void> {
+  const { openStoreReadOnly } = await import("./runtime/store.ts");
+  const { exportProofBundle } = await import("./export.ts");
+  const store = await openStoreReadOnly({ projectDir: options.projectDir });
+  const stdout = options.stdout ?? process.stdout;
+
+  try {
+    const bundle = await exportProofBundle(store, options.jobId);
+    stdout.write(`exported ${bundle.dir}\n`);
+  } finally {
+    await store.close();
+  }
+}
+
 function unknownCommand(name: string, stderr: Output = process.stderr): number {
   stderr.write(`espec: unknown command "${name}"\n`);
+  return 1;
+}
+
+function usageError(usage: string, stderr: Output = process.stderr): number {
+  stderr.write(`espec: usage: ${usage}\n`);
   return 1;
 }
 

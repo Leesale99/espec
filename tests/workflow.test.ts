@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -13,11 +15,12 @@ import {
 
 import { EspecError } from "../src/domain/errors.ts";
 import type { Job } from "../src/domain/models.ts";
+import { exportProofBundle } from "../src/export.ts";
 import { capture } from "../src/git/capture.ts";
-import { openStore, type Store } from "../src/runtime/store.ts";
+import { PROOF_DOC_KIND, openStore, type Store } from "../src/runtime/store.ts";
 import { configureWorkflow, startJob } from "../src/workflow/job.ts";
 import { specApproval } from "../src/workflow/signals.ts";
-import type { AgentRunner } from "../src/execution/agent.ts";
+import type { AgentRequest, AgentRunner } from "../src/execution/agent.ts";
 import {
   defaultWorkflowConfig,
   deleteRef,
@@ -27,8 +30,10 @@ import {
   readJob,
   refOid,
   seedPlan,
+  sendSpecApproval,
   unreachableCommits,
   waitForJobPhase,
+  waitForProof,
   writeInStage,
   type GitProject,
 } from "./helpers/workflow.ts";
@@ -451,4 +456,210 @@ test("pi-durable rejects a second sleep on a consumed signal key", async () => {
   } finally {
     await harness.close(BACKGROUND_CONTEXT);
   }
+});
+
+/* -------------------------------------------------------------------------- */
+/* M2: GREEN → capture → PROVE → Proof                                        */
+/* -------------------------------------------------------------------------- */
+
+type AgentHandler = (request: AgentRequest) => string | Promise<string>;
+
+function m2Agent(): AgentHandler {
+  return (request) => {
+    if (request.role === "red") {
+      writeInStage(request, "spec/new-spec.md", "new spec\n");
+      return "RED wrote the spec";
+    }
+    writeInStage(request, "src/impl.ts", "export const impl = 1;\n");
+    return "GREEN implemented it";
+  };
+}
+
+async function startApproved(
+  t: TestContext,
+  handler: AgentHandler,
+  config: EspecConfig = defaultWorkflowConfig(),
+): Promise<{
+  project: GitProject;
+  store: Store;
+  started: Awaited<ReturnType<typeof startJob>>;
+  agents: ReturnType<typeof fakeAgent>;
+  redAttempt: Record<string, unknown>;
+}> {
+  const { project, store, planId } = await openWorkflow(t, config);
+  const agents = fakeAgent(handler);
+  const started = await startJob(store, planId, { agents });
+  const waiting = (await waitForJobPhase(store, started.taskId, "awaiting_spec")) as unknown as Job;
+  const redAttempt = attemptOf(waiting as unknown as Record<string, unknown>);
+  await sendSpecApproval(store, started.taskId, {
+    taskId: String(redAttempt.taskId),
+    capturedOid: String(redAttempt.capturedOid),
+  });
+  return { project, store, started, agents, redAttempt };
+}
+
+function filesUnder(dir: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    files.push(relative(dir, join(entry.parentPath, entry.name)));
+  }
+  return files;
+}
+
+test("M2 demo: RED spec → approve → GREEN (specs absent) → capture → PROVE → proved", async (t) => {
+  const { project, store, started, agents, redAttempt } = await startApproved(t, m2Agent());
+  const job = (await waitForJobPhase(store, started.taskId, "proved")) as unknown as Job;
+
+  assert.equal(job.phase, "proved");
+  assert.equal(job.reason, undefined, "a passed proof clears the reason");
+  assert.deepEqual(
+    job.attempts.map((attempt) => attempt.stage),
+    ["red", "green"],
+  );
+  assert.equal(job.attempts.length, 2, "attempts are add-only: one RED, one GREEN");
+  for (const attempt of job.attempts) {
+    assert.equal(typeof attempt.capturedOid, "string", `${attempt.stage} was captured`);
+    assert.equal(typeof attempt.captureAt, "string", `${attempt.stage} has a stable captureAt`);
+  }
+
+  const red = job.attempts[0];
+  const green = job.attempts[1];
+  assert.ok(red !== undefined && green !== undefined);
+  assert.equal(red.capturedOid, String(redAttempt.capturedOid), "the approved subject is the RED capture");
+  assert.equal(refOid(project.dir, `refs/espec/${green.taskId}`), green.capturedOid);
+
+  assert.deepEqual(
+    agents.calls.map((call) => call.role),
+    ["red", "green"],
+    "GREEN is one model turn after the approval",
+  );
+  const greenCall = agents.calls[1];
+  assert.ok(greenCall !== undefined);
+  assert.equal(greenCall.cwd, join(project.dir, ".espec", "work", job.jobId, "green-1"));
+
+  const proof = await waitForProof(store, job.jobId);
+  assert.equal(proof.proofId, `${job.jobId}-green-1`);
+  assert.equal(proof.jobId, job.jobId);
+  assert.equal(proof.verdict, "passed");
+  assert.equal(proof.specCommitOid, red.capturedOid);
+  assert.equal(proof.candidateOid, green.capturedOid);
+  assert.equal(proof.baselineOid, job.baselineOid);
+  assert.ok(proof.checks.length > 0, "PROVE records at least one check");
+  for (const check of proof.checks) {
+    assert.ok(existsSync(check.logPath), `check log ${check.logPath} exists on disk`);
+  }
+
+  // The proof satisfies the export bundle, which renders exactly the stored record.
+  const bundle = await exportProofBundle(store, job.jobId);
+  const rendered: unknown = JSON.parse(readFileSync(join(bundle.dir, "proof.json"), "utf8"));
+  assert.deepEqual(rendered, proof);
+  assert.deepEqual(bundle.proof, proof);
+});
+
+test("GREEN sees no specs and its prompt does not carry the approved spec body", async (t) => {
+  const { project, store, started, agents } = await startApproved(t, m2Agent());
+  const job = (await waitForJobPhase(store, started.taskId, "proved")) as unknown as Job;
+
+  const greenDir = join(project.dir, ".espec", "work", job.jobId, "green-1");
+  assert.equal(existsSync(join(greenDir, "spec")), false, "the spec path itself is gone");
+  const files = filesUnder(greenDir);
+  for (const file of files) {
+    assert.ok(!file.startsWith("spec/"), `${file} must not survive under a specPath prefix`);
+  }
+  assert.ok(files.includes("README.md"), "non-spec baseline files survive");
+  assert.ok(files.includes("src/impl.ts"), "the GREEN agent wrote its implementation");
+
+  const greenCall = agents.calls.find((call) => call.role === "green");
+  assert.ok(greenCall !== undefined);
+  assert.ok(!greenCall.prompt.includes("new spec"), "the approved spec body is not in the GREEN prompt");
+});
+
+test("a failing checks.prove persists a failed Proof and parks needs_human with one reason line", async (t) => {
+  const failing = [process.execPath, "-e", "process.exit(1)"];
+  const config = defaultWorkflowConfig({
+    checks: {
+      red: [[process.execPath, "-e", "process.exit(0)"]],
+      prove: [failing],
+    },
+  });
+  const { store, started } = await startApproved(t, m2Agent(), config);
+  const job = (await waitForJobPhase(store, started.taskId, "needs_human")) as unknown as Job;
+
+  assert.match(String(job.reason), /checks\.prove failed/);
+  assert.ok(String(job.reason).includes(failing.join(" ")), "the reason names the failing argv");
+  assert.ok(String(job.reason).includes("(exit 1)"));
+  assert.ok(!String(job.reason).includes("\n"), "the reason is one line");
+
+  const proof = await store.getProof(job.jobId);
+  assert.ok(proof !== undefined, "the failed Proof is persisted too");
+  assert.equal(proof.verdict, "failed");
+  assert.deepEqual(
+    proof.checks.map((check) => check.exitCode),
+    [1],
+  );
+});
+
+test("SPEC_MISMATCH mid-run is a failed verdict and needs_human starting with SPEC_MISMATCH", async (t) => {
+  const mutate = [
+    process.execPath,
+    "-e",
+    "require('node:fs').appendFileSync('spec/new-spec.md', 'mutated in a check\\n')",
+  ];
+  const config = defaultWorkflowConfig({
+    checks: {
+      red: [[process.execPath, "-e", "process.exit(0)"]],
+      prove: [mutate],
+    },
+  });
+  const { store, started } = await startApproved(t, m2Agent(), config);
+  const job = (await waitForJobPhase(store, started.taskId, "needs_human")) as unknown as Job;
+
+  assert.ok(String(job.reason).startsWith("SPEC_MISMATCH"), `reason was ${String(job.reason)}`);
+  assert.ok(!String(job.reason).includes("\n"), "the reason is one line");
+
+  const proof = await store.getProof(job.jobId);
+  assert.ok(proof !== undefined);
+  assert.equal(proof.verdict, "failed");
+  assert.equal(proof.checks[0]?.exitCode, 0, "the mutating check itself exited 0");
+});
+
+test("Proof lives in the session doc family keyed by jobId, never on the job task", async (t) => {
+  const { store, started } = await startApproved(t, m2Agent());
+  const job = (await waitForJobPhase(store, started.taskId, "proved")) as unknown as Job;
+  const proof = await waitForProof(store, job.jobId);
+
+  let sessionKey: string | undefined;
+  let cursor: Awaited<ReturnType<Store["storage"]["scanDocuments"]>>["next"];
+  do {
+    const page = await store.storage.scanDocuments(
+      { scope: { kind: "session" }, at: "current", kind: PROOF_DOC_KIND },
+      100,
+      cursor,
+      BACKGROUND_CONTEXT,
+    );
+    for (const record of page.items) {
+      if (record.key === job.jobId) sessionKey = record.key;
+    }
+    cursor = page.next;
+  } while (cursor !== undefined);
+  assert.equal(sessionKey, job.jobId, "the session record is keyed by jobId");
+
+  let taskProof: unknown;
+  cursor = undefined;
+  do {
+    const page = await store.storage.scanDocuments(
+      { scope: { kind: "task", taskId: started.taskId }, at: "current" },
+      100,
+      cursor,
+      BACKGROUND_CONTEXT,
+    );
+    for (const record of page.items) {
+      if (record.kind === PROOF_DOC_KIND) taskProof = record;
+    }
+    cursor = page.next;
+  } while (cursor !== undefined);
+  assert.equal(taskProof, undefined, "no task-scoped Proof exists on the job task");
+
+  assert.deepEqual(proof, await store.getProof(job.jobId));
 });

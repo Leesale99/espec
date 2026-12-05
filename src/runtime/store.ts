@@ -18,7 +18,7 @@ import { createRegistry, defineDoc, defineDocFamily, Harness } from "@earendil-w
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 
 import { ERROR_CODES, EspecError } from "../domain/errors.ts";
-import type { Job, Plan } from "../domain/models.ts";
+import type { Job, Plan, Proof } from "../domain/models.ts";
 import { createDurableAgentRunner } from "../execution/agent.ts";
 import { configureWorkflow, especTasks } from "../workflow/job.ts";
 
@@ -30,6 +30,7 @@ export const STATE_FILE = "state.sqlite";
 export const JOB_TASK_KIND = "espec.job";
 export const JOB_DOC_KIND = "espec.job";
 export const PLAN_DOC_KIND = "espec.plan";
+export const PROOF_DOC_KIND = "espec.proof";
 
 /**
  * pi-durable document tokens require a `JsonObject` (an implicit index
@@ -78,6 +79,30 @@ export const PlanDoc = defineDocFamily<JsonDoc, string>({
   checkpointWhen: () => true,
 });
 
+/**
+ * The session-scoped `Proof` record, keyed by `jobId` (MVP.md §3). It must not
+ * live on the job task, because task-scoped documents retire when the task turns
+ * terminal (§14 fact 4). `operations/prove.ts` is its only writer; the workflow
+ * persists it as `tx.doc(ProofDoc, jobId, jobId)`, exactly as `workflow/plan.ts`
+ * does for `PlanDoc`.
+ */
+export const ProofDoc = defineDocFamily<JsonDoc, string>({
+  kind: PROOF_DOC_KIND,
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: (jobId) => ({
+    proofId: "",
+    jobId,
+    specCommitOid: "",
+    candidateOid: "",
+    baselineOid: "",
+    checks: [],
+    verdict: "failed",
+  }),
+  checkpointWhen: () => true,
+});
+
 /** One dashboard row: the live checkpoint plus the plan it references, when present. */
 export interface JobRow {
   readonly job: Job;
@@ -103,6 +128,8 @@ export interface ReadStore {
   /** The most recent live job checkpoint, or undefined when no job is live. */
   currentJob(): Promise<JobEntry | undefined>;
   getPlan(planId: string): Promise<Plan | undefined>;
+  /** The `Proof` session record for a job, or undefined when no proof was written. */
+  getProof(jobId: string): Promise<Proof | undefined>;
   listPlans(): Promise<Plan[]>;
   /** The most recently committed plan, the default subject of an argument-less `/start`. */
   latestPlan(): Promise<Plan | undefined>;
@@ -199,6 +226,9 @@ async function openAt(projectDir: string, dir: string, readOnly: boolean): Promi
     async getPlan(planId: string) {
       return readPlan(harness, planId);
     },
+    async getProof(jobId: string) {
+      return readProof(harness, jobId);
+    },
     async listPlans() {
       return listPlans(harness, storage);
     },
@@ -247,6 +277,11 @@ async function readJob(harness: Harness, taskId: TaskId): Promise<Job | undefine
 async function readPlan(harness: Harness, planId: string): Promise<Plan | undefined> {
   const value = await harness.snapshot(PlanDoc, planId, BACKGROUND_CONTEXT);
   return value === undefined ? undefined : (value as unknown as Plan);
+}
+
+async function readProof(harness: Harness, jobId: string): Promise<Proof | undefined> {
+  const value = await harness.snapshot(ProofDoc, jobId, BACKGROUND_CONTEXT);
+  return value === undefined ? undefined : (value as unknown as Proof);
 }
 
 async function listPlans(harness: Harness, storage: Storage): Promise<Plan[]> {

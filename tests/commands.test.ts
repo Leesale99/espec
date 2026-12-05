@@ -274,7 +274,7 @@ test("the editor route never submits command text to a model", async () => {
   assert.equal(planDispatches, 0);
 });
 
-test("M1 demo: plan → /start → RED → checks.red → capture → awaiting_spec → /approve → green", async (t) => {
+test("M1 demo: plan → /start → RED → checks.red → capture → awaiting_spec → /approve → GREEN → proved", async (t) => {
   const project = prepareProject(t);
   writeFileSync(join(project.dir, "prompts", "plan.md"), "Conversation:\n{{transcript}}\nOperator: {{message}}\n");
   const planCalls: string[] = [];
@@ -285,8 +285,11 @@ test("M1 demo: plan → /start → RED → checks.red → capture → awaiting_s
   const stageCalls: string[] = [];
   const agents = fakeAgent((request) => {
     stageCalls.push(request.role);
-    writeInStage(request, "spec/new-spec.md", "approved spec\n");
-    return "RED wrote the spec";
+    if (request.role === "red") {
+      writeInStage(request, "spec/new-spec.md", "approved spec\n");
+      return "RED wrote the spec";
+    }
+    return "GREEN implemented the goal";
   });
 
   let startedTaskId = 0;
@@ -358,11 +361,11 @@ test("M1 demo: plan → /start → RED → checks.red → capture → awaiting_s
       assert.equal(approved.kind, "command");
       assert.match(approved.kind === "command" ? approved.result.notice : "", /delivered/);
 
-      await waitForJobPhase(session.store, job.taskId, "green");
+      await waitForJobPhase(session.store, job.taskId, "proved");
     },
   });
 
-  assert.deepEqual(stageCalls, ["red"]);
+  assert.deepEqual(stageCalls, ["red", "green"], "the M2 loop runs GREEN after /approve");
   assert.ok(startedTaskId > 0);
   assert.equal(liveEntry?.job.phase, "awaiting_spec");
 });

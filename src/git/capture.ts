@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { ERROR_CODES, EspecError } from "../domain/errors.ts";
+import { cleanGitEnv } from "./env.ts";
 
 export interface CaptureSpec {
   /** Commit the stage dir was materialized from; the new commit's only parent. */
@@ -75,7 +76,7 @@ export async function capture(
 
   try {
     const gitDir = (
-      await runGit(["rev-parse", "--absolute-git-dir"], { cwd: repo, env: cleanEnv() })
+      await runGit(["rev-parse", "--absolute-git-dir"], { cwd: repo, env: cleanGitEnv() })
     ).trim();
     if (gitDir.length === 0) {
       throw new EspecError(ERROR_CODES.captureFailed, `${repo} is not a git repository`);
@@ -85,7 +86,7 @@ export async function capture(
     // store, and the index is ours alone. Paths in the resulting tree are
     // relative to the stage dir, wherever it happens to live.
     const indexEnv: NodeJS.ProcessEnv = {
-      ...cleanEnv(),
+      ...cleanGitEnv(),
       GIT_DIR: gitDir,
       GIT_WORK_TREE: stage,
       GIT_INDEX_FILE: indexPath,
@@ -104,7 +105,7 @@ export async function capture(
     assertRestricted(changed, opts.restrictTo);
 
     const identityEnv: NodeJS.ProcessEnv = {
-      ...cleanEnv(),
+      ...cleanGitEnv(),
       GIT_AUTHOR_NAME: CAPTURE_NAME,
       GIT_AUTHOR_EMAIL: CAPTURE_EMAIL,
       GIT_AUTHOR_DATE: spec.captureAt,
@@ -136,7 +137,7 @@ export async function capture(
 async function changedPaths(repo: string, baselineOid: string, tree: string): Promise<string[]> {
   const out = await runGit(
     ["diff", "--name-only", "--no-renames", "-z", baselineOid, tree],
-    { cwd: repo, env: cleanEnv() },
+    { cwd: repo, env: cleanGitEnv() },
   );
   return out.split("\0").filter((path) => path.length > 0);
 }
@@ -164,19 +165,6 @@ function under(path: string, prefix: string): boolean {
 
 function formatPrefixes(prefixes: readonly string[]): string {
   return prefixes.map((prefix) => JSON.stringify(prefix)).join(", ");
-}
-
-/**
- * The spawn environment with every ambient `GIT_*` var removed (MVP.md §7): only
- * the values this module sets explicitly may influence the commit OID.
- */
-function cleanEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (key.startsWith("GIT_")) continue;
-    env[key] = value;
-  }
-  return env;
 }
 
 interface GitRunOptions {

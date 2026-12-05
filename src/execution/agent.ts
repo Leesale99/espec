@@ -32,8 +32,8 @@ import {
 
 import { ERROR_CODES, EspecError } from "../domain/errors.ts";
 
-/** RED and the plan conversation are the M1 roles. */
-export type AgentRole = "red" | "plan";
+/** The two stage roles plus the plan conversation (MVP.md §2: RED, GREEN, plan). */
+export type AgentRole = "red" | "green" | "plan";
 
 export interface AgentModel {
   readonly provider: string;
@@ -118,6 +118,11 @@ function promptValues(context: PromptContext, extra: Readonly<Record<string, str
 }
 
 export function buildRedPrompt(template: string, context: PromptContext, stageDir?: string): string {
+  return renderPrompt(template, promptValues(context, stageDir === undefined ? {} : { stageDir }));
+}
+
+/** The GREEN template renders from the same values; the stage holds no spec files. */
+export function buildGreenPrompt(template: string, context: PromptContext, stageDir?: string): string {
   return renderPrompt(template, promptValues(context, stageDir === undefined ? {} : { stageDir }));
 }
 

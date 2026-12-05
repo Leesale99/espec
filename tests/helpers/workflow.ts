@@ -11,9 +11,10 @@ import type { TestContext } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 
 import type { EspecConfig } from "../../src/config.ts";
-import type { Plan } from "../../src/domain/models.ts";
+import type { Plan, Proof } from "../../src/domain/models.ts";
 import type { AgentRequest, AgentResult, AgentRunner } from "../../src/execution/agent.ts";
 import { JobDoc, PlanDoc, type Store } from "../../src/runtime/store.ts";
+import { specApproval } from "../../src/workflow/signals.ts";
 import { tempProject, writeConfig } from "./project.ts";
 
 export interface GitProject {
@@ -191,6 +192,39 @@ export async function readJob(store: Store, taskId: number): Promise<Record<stri
   const value = await store.harness.snapshot(JobDoc, taskId as never, BACKGROUND_CONTEXT);
   if (value === undefined) throw new Error(`job checkpoint for ${taskId} is missing`);
   return value as Record<string, unknown>;
+}
+
+/** Deliver `/approve` with the RED attempt's task id and captured OID. */
+export async function sendSpecApproval(
+  store: Store,
+  jobTaskId: number,
+  attempt: { readonly taskId: string; readonly capturedOid?: string },
+): Promise<void> {
+  const delivered = await store.harness.signal(
+    jobTaskId as never,
+    specApproval,
+    attempt.taskId,
+    { specCommitOid: String(attempt.capturedOid) },
+    BACKGROUND_CONTEXT,
+  );
+  if (delivered !== "delivered") {
+    throw new Error(`spec approval for attempt ${attempt.taskId} was ${delivered}`);
+  }
+}
+
+/** Wait for the `Proof` session document a job writes once PROVE runs. */
+export async function waitForProof(
+  store: Store,
+  jobId: string,
+  timeoutMs = 10_000,
+): Promise<Proof> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const proof = await store.getProof(jobId);
+    if (proof !== undefined) return proof;
+    await delay(20);
+  }
+  throw new Error(`no proof for job ${jobId}`);
 }
 
 function assign(target: object, value: object): void {

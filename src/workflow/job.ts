@@ -9,11 +9,17 @@
  *   red/start   → create the attempt + `espec.red` child, wait
  *   red/decide  → checks.red; persist captureAt
  *   red/capture → capture (stable metadata); sleep on the spec signal
- *   awaiting_spec/gate → match the signal against the captured OID
+ *   awaiting_spec/gate → match the signal; remember the approved OID
+ *   green/start → create the attempt + `espec.green` child, wait
+ *   green/decide → persist captureAt (no checks.green: post-mvp)
+ *   green/capture → candidate capture (no restrictTo); phase proving
+ *   proving/prove → runProve; persist the Proof; phase proved | needs_human
  *
  * A kill mid-agent leaves no capture. A kill after checks but before capture
  * leaves `captureAt` committed; resume re-runs the capture step and
- * `git/capture.ts` recomputes the same commit and rewrites the ref.
+ * `git/capture.ts` recomputes the same commit and rewrites the ref. The
+ * approval subject is persisted on the checkpoint at the spec gate, never
+ * re-derived, because retries add attempts later.
  */
 import { spawn } from "node:child_process";
 import { join, resolve } from "node:path";
@@ -35,6 +41,7 @@ import { ERROR_CODES, EspecError } from "../domain/errors.ts";
 import type { Attempt, Job, Plan } from "../domain/models.ts";
 import {
   AgentTask,
+  buildGreenPrompt,
   buildRedPrompt,
   loadPrompt,
   parseModel,
@@ -46,6 +53,12 @@ import {
 } from "../execution/agent.ts";
 import { capture } from "../git/capture.ts";
 import {
+  materializeGreenStage,
+  runGreenAgent,
+  type GreenStageResult,
+} from "../operations/green.ts";
+import { runProve, writeProof } from "../operations/prove.ts";
+import {
   materializeRedStage,
   runRedAgent,
   runRedChecks,
@@ -56,6 +69,7 @@ import { specApproval } from "./signals.ts";
 
 /** Task kinds installed by this module. The job kind is the one `/start` scans. */
 export const RED_STAGE_TASK_KIND = "espec.red";
+export const GREEN_STAGE_TASK_KIND = "espec.green";
 export const AGENT_TASK_KIND = "espec.agent";
 
 const JOB_TASK_NAME = "espec.job";
@@ -162,8 +176,9 @@ export async function startJob(
   });
 
   const config = options.config ?? runtimeConfig();
-  // Fail before creating a task if a prompt the RED stage needs is unreadable.
+  // Fail before creating a task if a prompt a stage needs is unreadable.
   loadPrompt(store.projectDir, config.prompts.red);
+  loadPrompt(store.projectDir, config.prompts.green);
 
   const plan = await store.harness.snapshot(PlanDoc, planId, BACKGROUND_CONTEXT);
   if (plan === undefined) {
@@ -260,19 +275,23 @@ interface JobInput {
   readonly baselineOid: string;
 }
 
-type JobTaskPhase = "red" | "awaiting_spec" | "green" | "needs_human";
-type JobStep = "start" | "decide" | "capture" | "gate" | "parked";
+type JobTaskPhase = "red" | "awaiting_spec" | "green" | "proving" | "proved" | "needs_human";
+type JobStep = "start" | "decide" | "capture" | "gate" | "prove" | "parked";
 
 interface JobWork {
   readonly step: JobStep;
   readonly attemptIndex?: number;
   readonly stageTaskId?: number;
+  /** Persisted at the spec gate: the approval subject is never re-derived. */
+  readonly specCommitOid?: string;
 }
 
 type JobState =
   | { phase: "red"; work: JobWork }
   | { phase: "awaiting_spec"; work: JobWork }
   | { phase: "green"; work: JobWork }
+  | { phase: "proving"; work: JobWork }
+  | { phase: "proved"; work: JobWork }
   | { phase: "needs_human"; work: JobWork }
   // Phase 1's fake-job fixture created `espec.job` task records with a `parked`
   // checkpoint and no definition; keep those records parkable rather than
@@ -304,7 +323,27 @@ export const JobTask = defineTask<JobInput, JobState, null>({
       const work = task.state.checkpoint.work;
       return gate(task, runtime, context, work);
     },
-    green: async (task, runtime, context) => park(task, runtime, context, task.state.checkpoint),
+    green: async (task, runtime, context) => {
+      const work = task.state.checkpoint.work;
+      switch (work.step) {
+        case "start":
+          return startGreen(task, runtime, context, work);
+        case "decide":
+          return decideGreen(task, runtime, context, work);
+        case "capture":
+          return captureGreen(task, runtime, context, work);
+        default:
+          throw new Error(`espec.job green step ${work.step} is not runnable`);
+      }
+    },
+    proving: async (task, runtime, context) => {
+      const work = task.state.checkpoint.work;
+      if (work.step !== "prove") {
+        throw new Error(`espec.job proving step ${work.step} is not runnable`);
+      }
+      return proveJob(task, runtime, context, work);
+    },
+    proved: async (task, runtime, context) => park(task, runtime, context, task.state.checkpoint),
     needs_human: async (task, runtime, context) => park(task, runtime, context, task.state.checkpoint),
     parked: async (task, runtime, context) => park(task, runtime, context, task.state.checkpoint),
   },
@@ -559,9 +598,278 @@ async function gate(
     draft.phase = "green";
     draft.reason = undefined;
     return {
+      status: "running",
+      checkpoint: {
+        phase: "green",
+        work: {
+          step: "start",
+          attemptIndex: job.attempts.length,
+          specCommitOid: attempt.capturedOid,
+        },
+      },
+    };
+  }, context);
+}
+
+async function startGreen(
+  task: RunningJob,
+  runtime: JobRuntime,
+  context: Context,
+  work: JobWork,
+): Promise<void> {
+  const runtimeState = workflowRuntime();
+  const config = runtimeConfig();
+  const job = await readJob(runtime, task.id, context);
+  const plan = await runtime.snapshot(PlanDoc, job.planId, context);
+  if (plan === undefined) {
+    throw new EspecError(ERROR_CODES.notFound, `plan ${job.planId} disappeared`);
+  }
+
+  const attemptIndex = job.attempts.length;
+  const greenOrdinal = job.attempts.filter((attempt) => attempt.stage === "green").length + 1;
+  const stageDir = join(runtimeState.projectDir, ".espec", "work", job.jobId, `green-${greenOrdinal}`);
+  const promptContext: PromptContext = {
+    planId: job.planId,
+    rev: job.rev,
+    goal: (plan as unknown as Plan).goal,
+    body: (plan as unknown as Plan).body,
+    baselineOid: job.baselineOid,
+    specPaths: config.specPaths,
+  };
+  const greenPrompt = buildGreenPrompt(
+    loadPrompt(runtimeState.projectDir, config.prompts.green),
+    promptContext,
+    stageDir,
+  );
+  const input: GreenStageInput = {
+    baselineOid: job.baselineOid,
+    projectDir: runtimeState.projectDir,
+    stageDir,
+    specPaths: [...config.specPaths],
+    greenPrompt,
+    model: parseModel(config.model),
+  };
+
+  await runtime.commit(async (tx) => {
+    const created = await tx.createTask(GreenStageTask, input, {
+      ownership: { kind: "task", taskId: task.id },
+    });
+    const draft = await draftJob(tx, task.id);
+    const attempt: Attempt = {
+      taskId: String(created),
+      stage: "green",
+      dir: `.espec/work/${job.jobId}/green-${greenOrdinal}`,
+    };
+    draft.attempts.push(attempt);
+    draft.phase = "green";
+    return {
+      status: "waiting",
+      checkpoint: {
+        phase: "green",
+        work: { step: "decide", attemptIndex, stageTaskId: created as number, specCommitOid: work.specCommitOid },
+      },
+      on: [created],
+      policy: "allSettled",
+    };
+  }, context);
+}
+
+async function decideGreen(
+  task: RunningJob,
+  runtime: JobRuntime,
+  context: Context,
+  work: JobWork,
+): Promise<void> {
+  const attemptIndex = requiredIndex(work);
+  const stageTaskId = work.stageTaskId;
+  if (stageTaskId === undefined) {
+    throw new Error("espec.job green decide step has no stage task");
+  }
+
+  const outcomes = await runtime.outcomes([stageTaskId as TaskId<GreenStageResult>], context);
+  const outcome = outcomes[0];
+  if (outcome === undefined) {
+    throw new Error("espec.job lost the GREEN stage outcome");
+  }
+
+  if (outcome.status !== "completed") {
+    const reason =
+      outcome.status === "failed"
+        ? outcome.error.message
+        : outcome.status === "aborted"
+          ? "GREEN stage was aborted"
+          : outcome.status === "faulted"
+            ? outcome.error.message
+            : outcome.reason;
+    await parkNeedsHuman(task, runtime, context, work, `GREEN stage ${outcome.status}: ${reason}`);
+    return;
+  }
+
+  const job = await readJob(runtime, task.id, context);
+  const attempt = job.attempts[attemptIndex];
+  if (attempt === undefined) {
+    await parkNeedsHuman(task, runtime, context, work, "GREEN stage has no attempt to capture");
+    return;
+  }
+
+  await runtime.commit(async (tx) => {
+    const draft = await draftJob(tx, task.id);
+    const target = draft.attempts[attemptIndex];
+    if (target === undefined) throw new Error("espec.job attempt disappeared before capture");
+    // MVP.md §7: persisted before capture so recovery can reproduce commit metadata.
+    if (target.captureAt === undefined) target.captureAt = new Date().toISOString();
+    draft.phase = "green";
+    return {
+      status: "running",
+      checkpoint: {
+        phase: "green",
+        work: { step: "capture", attemptIndex, specCommitOid: work.specCommitOid },
+      },
+    };
+  }, context);
+}
+
+async function captureGreen(
+  task: RunningJob,
+  runtime: JobRuntime,
+  context: Context,
+  work: JobWork,
+): Promise<void> {
+  const attemptIndex = requiredIndex(work);
+  const job = await readJob(runtime, task.id, context);
+  const attempt = job.attempts[attemptIndex];
+  if (attempt === undefined) {
+    throw new Error("espec.job green capture step has no attempt");
+  }
+
+  if (attempt.captureAt === undefined) {
+    await runtime.commit(
+      async (tx) => {
+        const draft = await draftJob(tx, task.id);
+        const target = draft.attempts[attemptIndex];
+        if (target !== undefined && target.captureAt === undefined) {
+          target.captureAt = new Date().toISOString();
+        }
+        return {
+          status: "running",
+          checkpoint: {
+            phase: "green",
+            work: { step: "capture", attemptIndex, specCommitOid: work.specCommitOid },
+          },
+        };
+      },
+      context,
+    );
+    return;
+  }
+
+  const runtimeState = workflowRuntime();
+
+  let oid: string;
+  try {
+    // No `restrictTo`: the candidate may touch anything (MVP.md §2, §7).
+    const captured = await capture(
+      resolve(runtimeState.projectDir, attempt.dir),
+      {
+        baselineOid: job.baselineOid,
+        taskId: attempt.taskId,
+        captureAt: attempt.captureAt,
+        message: `espec capture ${attempt.taskId}`,
+      },
+      { repo: runtimeState.projectDir },
+    );
+    oid = captured.oid;
+  } catch (error) {
+    if (runtime.signal.aborted) throw error;
+    const reason =
+      error instanceof EspecError
+        ? `${error.code}: ${error.message}`
+        : error instanceof Error
+          ? error.message
+          : String(error);
+    await parkNeedsHuman(task, runtime, context, work, reason);
+    return;
+  }
+
+  await runtime.commit(async (tx) => {
+    const draft = await draftJob(tx, task.id);
+    const target = draft.attempts[attemptIndex];
+    if (target === undefined) throw new Error("espec.job attempt disappeared after capture");
+    target.capturedOid = oid;
+    draft.phase = "proving";
+    draft.reason = undefined;
+    return {
+      status: "running",
+      checkpoint: {
+        phase: "proving",
+        work: { step: "prove", attemptIndex, specCommitOid: work.specCommitOid },
+      },
+    };
+  }, context);
+}
+
+async function proveJob(
+  task: RunningJob,
+  runtime: JobRuntime,
+  context: Context,
+  work: JobWork,
+): Promise<void> {
+  const attemptIndex = requiredIndex(work);
+  const job = await readJob(runtime, task.id, context);
+  const attempt = job.attempts[attemptIndex];
+  if (attempt === undefined) {
+    await parkNeedsHuman(task, runtime, context, work, "proving step has no attempt");
+    return;
+  }
+  if (attempt.capturedOid === undefined || work.specCommitOid === undefined) {
+    await parkNeedsHuman(
+      task,
+      runtime,
+      context,
+      work,
+      "proving step has no captured candidate or approved spec commit",
+    );
+    return;
+  }
+
+  const runtimeState = workflowRuntime();
+  const config = runtimeConfig();
+  // Deterministic from the checkpoint: never a clock, never a random id.
+  const greenOrdinal = job.attempts
+    .slice(0, attemptIndex + 1)
+    .filter((entry) => entry.stage === "green").length;
+  const proofId = `${job.jobId}-green-${greenOrdinal}`;
+  const workDir = resolve(runtimeState.projectDir, ".espec", "work", job.jobId, `prove-${greenOrdinal}`);
+  const logDir = resolve(runtimeState.projectDir, ".espec", "logs", `prove-${proofId}`);
+
+  const result = await runProve({
+    projectDir: runtimeState.projectDir,
+    jobId: job.jobId,
+    proofId,
+    workDir,
+    logDir,
+    candidateOid: attempt.capturedOid,
+    specCommitOid: work.specCommitOid,
+    baselineOid: job.baselineOid,
+    specPaths: config.specPaths,
+    checks: config.checks.prove,
+  });
+
+  const passed = result.proof.verdict === "passed";
+  // The Proof is persisted for both verdicts (MVP.md §8); only this file writes the phase.
+  const checkpoint: JobState = passed
+    ? { phase: "proved", work: { step: "parked", attemptIndex } }
+    : { phase: "needs_human", work: { step: "parked", attemptIndex } };
+
+  await runtime.commit(async (tx) => {
+    await writeProof(tx, result.proof);
+    const draft = await draftJob(tx, task.id);
+    draft.phase = passed ? "proved" : "needs_human";
+    draft.reason = passed ? undefined : oneLine(result.reason ?? "PROVE failed");
+    return {
       status: "sleeping",
       until: runtime.now() + PARK_MS,
-      checkpoint: { phase: "green", work: { step: "parked", attemptIndex } },
+      checkpoint,
     };
   }, context);
 }
@@ -681,7 +989,78 @@ export const RedStageTask = defineTask<RedStageInput, RedStageState, RedStageRes
     runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
 });
 
-function agentContext(runtime: RedStageRuntime, context: Context): AgentRunContext {
+/* -------------------------------------------------------------------------- */
+/* GREEN stage child task                                                     */
+/* -------------------------------------------------------------------------- */
+
+interface GreenStageInput {
+  readonly baselineOid: string;
+  readonly projectDir: string;
+  readonly stageDir: string;
+  readonly specPaths: string[];
+  readonly greenPrompt: string;
+  readonly model: AgentModel;
+}
+
+type GreenStageState =
+  | { phase: "materialize" }
+  | { phase: "agent" }
+  | { phase: "completed"; agentOutput: string };
+
+type GreenStageRuntime = TaskRuntime<GreenStageInput, GreenStageState, GreenStageResult, object>;
+
+/**
+ * The GREEN stage itself: materialize without the specs, run the agent, settle.
+ * No `checks.green` (post-mvp), no capture, no phase, no Job document.
+ */
+export const GreenStageTask = defineTask<GreenStageInput, GreenStageState, GreenStageResult>({
+  name: GREEN_STAGE_TASK_KIND,
+  version: 1,
+  initial: () => ({ phase: "materialize" }),
+  phases: {
+    materialize: async (task, runtime, context) => {
+      await materializeGreenStage({
+        projectDir: task.input.projectDir,
+        stageDir: task.input.stageDir,
+        baselineOid: task.input.baselineOid,
+        specPaths: task.input.specPaths,
+      });
+      await runtime.commit(() => ({ status: "running", checkpoint: { phase: "agent" } }), context);
+    },
+    agent: async (task, runtime, context) => {
+      const agentOutput = await runGreenAgent({
+        projectDir: task.input.projectDir,
+        stageDir: task.input.stageDir,
+        baselineOid: task.input.baselineOid,
+        specPaths: task.input.specPaths,
+        agent: runtimeAgents(),
+        agentContext: agentContext(runtime, context),
+        prompt: task.input.greenPrompt,
+        model: task.input.model,
+      });
+      await runtime.commit(
+        () => ({ status: "running", checkpoint: { phase: "completed", agentOutput } }),
+        context,
+      );
+    },
+    completed: async (task, runtime, context) => {
+      await runtime.commit(
+        () => ({
+          status: "terminal",
+          outcome: {
+            status: "completed",
+            result: { agentOutput: task.state.checkpoint.agentOutput },
+          },
+        }),
+        context,
+      );
+    },
+  },
+  abort: (_task, runtime, context) =>
+    runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
+});
+
+function agentContext(runtime: RedStageRuntime | GreenStageRuntime, context: Context): AgentRunContext {
   return { runtime: runtime as unknown as AgentTaskRuntime, context };
 }
 
@@ -692,7 +1071,7 @@ function agentContext(runtime: RedStageRuntime, context: Context): AgentRunConte
 /** Install before the harness opens so resumed job/stage tasks can run. */
 export const especTasks: Extension = defineExtension({
   name: "espec",
-  tasks: [JobTask, RedStageTask, AgentTask],
+  tasks: [JobTask, RedStageTask, GreenStageTask, AgentTask],
 });
 
 /* -------------------------------------------------------------------------- */

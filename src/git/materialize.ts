@@ -3,6 +3,9 @@
  * piped into `tar -x`. No worktrees and no `.git` in the stage dir. The optional
  * `minus` list (RED/GREEN pass `specPaths`) is deleted after extraction.
  *
+ * `overlay` shares the same plumbing for PROVE (MVP.md §8 step 2): one path at a
+ * time from the approved spec commit, extracted over an existing candidate dir.
+ *
  * Everything here is async so the writer lock's `update` heartbeat is never
  * starved by archiving (MVP.md §9). Git mechanics only: no workflow, operations
  * or app imports (dependency rule 2).
@@ -16,6 +19,11 @@ export interface MaterializeOptions {
   /** Paths (files or directories) to delete after extraction, e.g. `specPaths`. */
   readonly minus?: readonly string[];
   /** Repository to archive from; defaults to the process cwd. */
+  readonly repo?: string;
+}
+
+export interface OverlayOptions {
+  /** Repository holding the overlay commit; defaults to the process cwd. */
   readonly repo?: string;
 }
 
@@ -38,6 +46,27 @@ export async function materialize(
 }
 
 /**
+ * Extract `paths` from `oid` over an already materialized `dir`, overwriting the
+ * bytes the candidate tree put there. A path the commit does not contain fails
+ * with git's own stderr.
+ */
+export async function overlay(
+  oid: string,
+  dir: string,
+  paths: readonly string[],
+  opts: OverlayOptions = {},
+): Promise<void> {
+  const repo = opts.repo ?? process.cwd();
+  const target = resolve(dir);
+
+  for (const path of paths) {
+    const trimmed = path.replace(/^\.\/+/, "").replace(/\/+$/, "");
+    if (trimmed.length === 0) continue;
+    await archiveInto(oid, repo, target, [trimmed]);
+  }
+}
+
+/**
  * Resolve a config-supplied relative path against the stage dir, refusing paths
  * that escape it (`specPaths` comes from the operator's config, so a `../` is a
  * config mistake, not a traversal vector).
@@ -56,9 +85,16 @@ interface SpawnOutcome {
   readonly stderr: string;
 }
 
-/** Wire `git archive <oid>` straight into `tar -x -C <dir>`; no shell, no temp file. */
-async function archiveInto(oid: string, repo: string, dir: string): Promise<void> {
-  const producer = spawn("git", ["archive", "--format=tar", oid], {
+/** Wire `git archive <oid> [-- <paths>]` straight into `tar -x -C <dir>`; no shell, no temp file. */
+async function archiveInto(
+  oid: string,
+  repo: string,
+  dir: string,
+  paths: readonly string[] = [],
+): Promise<void> {
+  const request = paths.length === 0 ? oid : `${oid} -- ${paths.join(" ")}`;
+  const pathspec = paths.length === 0 ? [] : ["--", ...paths];
+  const producer = spawn("git", ["archive", "--format=tar", oid, ...pathspec], {
     cwd: repo,
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -80,7 +116,7 @@ async function archiveInto(oid: string, repo: string, dir: string): Promise<void
     throw new Error(`tar extraction failed in ${dir}${describe(fromTar)}`);
   }
   if (fromGit.code !== 0) {
-    throw new Error(`git archive ${oid} failed in ${repo}${describe(fromGit)}`);
+    throw new Error(`git archive ${request} failed in ${repo}${describe(fromGit)}`);
   }
 }
 

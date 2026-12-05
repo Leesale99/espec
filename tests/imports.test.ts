@@ -28,6 +28,11 @@ function importSpecifiers(source: string): string[] {
   return [...found];
 }
 
+/** Source with comments removed, so prose citing a rule never trips the guard enforcing it. */
+function withoutComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+}
+
 function sourcesUnder(dir: string): { file: string; source: string }[] {
   const found: { file: string; source: string }[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -103,11 +108,12 @@ test("execution agent and checks import no workflow, operations, or app module",
   }
 });
 
-test("operations/red.ts imports no app or workflow module and writes no phase", () => {
-  const file = join("operations", "red.ts");
-  const source = readFileSync(join(SRC_DIR, file), "utf8");
-  assertNoImportsInto(file, source, ["app", "workflow"]);
-  assert.ok(!/\.phase\s*=/.test(source), `${file} must not assign a phase`);
+test("operations import no app or workflow module and write no phase", () => {
+  for (const file of [join("operations", "red.ts"), join("operations", "green.ts"), join("operations", "prove.ts")]) {
+    const source = readFileSync(join(SRC_DIR, file), "utf8");
+    assertNoImportsInto(file, source, ["app", "workflow"]);
+    assert.ok(!/\.phase\s*=/.test(source), `${file} must not assign a phase`);
+  }
 });
 
 test("workflow/job.ts is the only module assigning a phase field", () => {
@@ -123,6 +129,41 @@ test("workflow/plan.ts is the only module that writes plans (MVP.md §11, depend
   for (const { file, source } of sourcesUnder(SRC_DIR)) {
     if (!/\bdoc\s*\(\s*PlanDoc\b/.test(source) && !/\bsavePlan\b/.test(source)) continue;
     assert.equal(file, allowed, `${file} writes a Plan; only workflow/plan.ts may`);
+  }
+});
+
+test("operations/prove.ts is the only module that writes a Proof (MVP.md §11, dependency rule 4)", () => {
+  const allowed = join("operations", "prove.ts");
+  for (const { file, source } of sourcesUnder(SRC_DIR)) {
+    if (!/\bdoc\s*\(\s*ProofDoc\b/.test(withoutComments(source))) continue;
+    assert.equal(file, allowed, `${file} writes a Proof; only operations/prove.ts may (dependency rule 4)`);
+  }
+});
+
+// operations/prove.ts is the only writer; runtime/store.ts declares the empty `verdict` in `ProofDoc.initial`.
+const PROOF_VERDICT_FILES = [join("operations", "prove.ts"), join("runtime", "store.ts")] as const;
+
+test("only operations/prove.ts and runtime/store.ts assign a verdict field (MVP.md §11, dependency rule 4)", () => {
+  for (const { file, source } of sourcesUnder(SRC_DIR)) {
+    // Value-bearing fields only: a bare type declaration such as domain/models.ts's `verdict: "passed" | "failed";` is not a write.
+    if (!/\bverdict\s*:[^;\n]*[,}]/.test(withoutComments(source))) continue;
+    assert.ok(
+      (PROOF_VERDICT_FILES as readonly string[]).includes(file),
+      `${file} assigns a verdict; only operations/prove.ts may write a Proof (dependency rule 4)`,
+    );
+  }
+});
+
+test("operations/prove.ts is the only module that imports git/verify.ts (MVP.md §11, dependency rule 4)", () => {
+  const allowed = join("operations", "prove.ts");
+  const verify = join("git", "verify.ts");
+  for (const { file, source } of sourcesUnder(SRC_DIR)) {
+    const fromDir = join(SRC_DIR, dirname(file));
+    for (const specifier of importSpecifiers(source)) {
+      if (!specifier.startsWith(".")) continue;
+      if (relative(SRC_DIR, resolve(fromDir, specifier)) !== verify) continue;
+      assert.equal(file, allowed, `${file} imports git/verify.ts; only operations/prove.ts may verify specs (dependency rule 4)`);
+    }
   }
 });
 

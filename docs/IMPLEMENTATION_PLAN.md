@@ -181,6 +181,12 @@ Stated once; never restated per phase.
 - `checks.green` must not leak in: it is post-mvp and absent from the config (`MVP.md` §4). Adding it is a design change, not a plan item.
 - Overlay source is `specCommitOid`, never the working tree or the branch tip — anything else breaks the approval subject.
 
+**Amendment (post-implementation).** The `Proof` write lives in `src/operations/prove.ts` as `writeProof(tx, proof)`, invoked by the workflow inside its own commit. Work item 6 said "the workflow persists the `Proof`"; that wording is corrected here because `MVP.md` §11 dependency rule 4 says only `operations/prove.ts` writes `Proof`. The workflow still owns the commit and the phase — it passes its transaction to the only writer.
+
+The spec gate persists `specCommitOid` into the green/proving checkpoints (`JobWork`), so PROVE never re-derives the approval subject; `proofId` is `<jobId>-green-<n>`, and the `proving` work dir and log dir derive from the checkpoint, never a clock or a random id, so a resume recomputes the same PROVE run.
+
+`tests/commands.test.ts`'s M1 demo assertion changed deliberately: after Phase 3, `/approve` launches GREEN, so the demo now waits for `proved` and expects `["red", "green"]`. One deviation from "no test edits outside `workflow.test.ts`", recorded so it is not mistaken for scope creep.
+
 ---
 
 ## Phase 4 — `M3`: promote, history, robustness
