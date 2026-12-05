@@ -1,5 +1,5 @@
 /**
- * One flat `espec.json`, loosely validated (MVP.md §4): types are checked,
+ * One `espec.json`, loosely validated (MVP.md §4): types are checked,
  * unknown keys are ignored, and no defaults are invented beyond the documented
  * shape. `checks.green` is deliberately absent — it is post-MVP.
  */

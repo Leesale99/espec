@@ -25,7 +25,7 @@ Trust model: the repo, the operator, and the host are trusted. Agents run on the
 /approve                          spec gate: one signal (key = attempt taskId, payload {specCommitOid})
   GREEN child task (agent)        materialize baseline minus specPaths → run agent → settle
   Validate GREEN                  post-mvp: not in the MVP loop — capture follows directly
-    checks.green in the GREEN dir would run here (checks.green), same shape as RED's host sub-part
+    checks.green in the GREEN dir would run here, same shape as RED's host sub-part
   host capture                    candidate commit
   PROVE (host code, no agent)     fresh dir = candidate + approved spec overlay; checks.prove; spec verify
   Proof written                    passed → phase proved; failed → needs_human
@@ -109,7 +109,7 @@ Terminal jobs stay queryable without a summary. `scanTasks` returns terminal job
 
 ## 4. Configuration
 
-One flat file, loosely validated (types checked, unknown keys ignored):
+One config file, loosely validated (types checked, unknown keys ignored):
 
 ```json
 {

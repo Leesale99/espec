@@ -49,7 +49,7 @@ Stated once; never restated per phase.
 | 3 | `src/domain/errors.ts` | `EspecError extends Error { code: string }`, `MVP.md` §5. |
 | 4 | `src/domain/phase.ts` | `Phase` union from `MVP.md` §2 and small pure policy (is-attention, is-terminal). No I/O, no transitions. |
 | 5 | `src/domain/models.ts` | `Plan`, `Attempt`, `Job`, `Proof` exactly as `MVP.md` §3. Types only. |
-| 6 | `src/config.ts` | Load one flat file, check types, ignore unknown keys (`MVP.md` §4). No defaults invented beyond the shape in §4. |
+| 6 | `src/config.ts` | Load one config file, check types, ignore unknown keys (`MVP.md` §4). No defaults invented beyond the shape in §4. |
 | 7 | `src/index.ts` | Package entry point; exports what later phases need, nothing speculative. |
 | 8 | `src/cli.ts` | Entry point, argv dispatch skeleton, exit codes via `EspecError`. |
 | 9 | `src/` skeleton | Create the `app/`, `workflow/`, `operations/`, `execution/`, `git/`, `runtime/` directories; files land with their phase, not as empty stubs. |
