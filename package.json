@@ -1,12 +1,11 @@
 {
   "name": "espec",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test"
   },
-  "keywords": [],
   "author": "",
   "license": "ISC",
   "devEngines": {
@@ -20,6 +19,12 @@
   "dependencies": {
     "@earendil-works/chord": "^1.8.0",
     "@earendil-works/pi-ai": "^1.8.0",
-    "@earendil-works/pi-durable": "^1.8.0"
+    "@earendil-works/pi-durable": "^1.8.0",
+    "@earendil-works/pi-tui": "^1.8.0",
+    "proper-lockfile": "^4.1.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "typescript": "^7.0.2"
   }
 }
