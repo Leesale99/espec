@@ -1,6 +1,6 @@
 # espec — lean design
 
-> Status: accepted design (consolidated — supersedes the earlier MVP and MVP-v2 drafts); nothing is implemented yet. This document is intentionally short: the loop is the product, everything else is a client of it.
+> Status: accepted design (consolidated — supersedes the earlier MVP and MVP-v2 drafts). This document is intentionally short: the loop is the product, everything else is a client of it.
 
 ## 1. Stance
 

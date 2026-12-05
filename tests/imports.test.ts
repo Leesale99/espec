@@ -1,7 +1,10 @@
 /**
  * Dependency rule 1 (MVP.md §11): `domain` imports nothing effectful. Enforced
  * by reading the source and checking every import specifier stays inside
- * `src/domain/`. Later phases extend this guard.
+ * `src/domain/`.
+ *
+ * Phase 1 adds the storage-opener guard: `runtime/store.ts` is the only module
+ * under `src/` that imports pi-durable's storage adapter or calls `Harness.open`.
  */
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
@@ -9,13 +12,9 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-const DOMAIN_DIR = fileURLToPath(new URL("../src/domain/", import.meta.url));
-
-function domainSources(): { file: string; source: string }[] {
-  return readdirSync(DOMAIN_DIR)
-    .filter((entry) => entry.endsWith(".ts"))
-    .map((file) => ({ file, source: readFileSync(join(DOMAIN_DIR, file), "utf8") }));
-}
+const SRC_DIR = fileURLToPath(new URL("../src/", import.meta.url));
+const DOMAIN_DIR = join(SRC_DIR, "domain");
+const STORE_FILE = join("runtime", "store.ts");
 
 function importSpecifiers(source: string): string[] {
   const patterns = [/\bfrom\s*["']([^"']+)["']/g, /\bimport\s*\(\s*["']([^"']+)["']/g, /^\s*import\s*["']([^"']+)["']/gm];
@@ -29,8 +28,21 @@ function importSpecifiers(source: string): string[] {
   return [...found];
 }
 
+function sourcesUnder(dir: string): { file: string; source: string }[] {
+  const found: { file: string; source: string }[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      found.push(...sourcesUnder(full));
+    } else if (entry.name.endsWith(".ts")) {
+      found.push({ file: relative(SRC_DIR, full), source: readFileSync(full, "utf8") });
+    }
+  }
+  return found;
+}
+
 test("domain imports nothing outside domain/", () => {
-  const sources = domainSources();
+  const sources = sourcesUnder(DOMAIN_DIR);
   assert.ok(sources.length > 0, "expected domain sources");
 
   for (const { file, source } of sources) {
@@ -44,5 +56,34 @@ test("domain imports nothing outside domain/", () => {
       );
     }
     assert.ok(!/\brequire\s*\(/.test(source), `${file} must not use require()`);
+  }
+});
+
+test("runtime/store.ts is the only module that opens the harness storage", () => {
+  const sources = sourcesUnder(SRC_DIR);
+  assert.ok(sources.length > 0, "expected sources");
+
+  for (const { file, source } of sources) {
+    const specifiers = importSpecifiers(source);
+    for (const specifier of specifiers) {
+      if (specifier.startsWith("@earendil-works/pi-durable/storage")) {
+        assert.equal(file, STORE_FILE, `${file} must not import "${specifier}"; use runtime/store.ts`);
+      }
+    }
+    if (/\bHarness\s*\.\s*open\s*\(/.test(source)) {
+      assert.equal(file, STORE_FILE, `${file} must not call Harness.open(); use runtime/store.ts`);
+    }
+  }
+});
+
+test("app and cli reach pi-durable through store.ts, not directly", () => {
+  for (const file of [join("app", "app.ts"), join("app", "views", "dashboard.ts"), "cli.ts"]) {
+    const source = readFileSync(join(SRC_DIR, file), "utf8");
+    for (const specifier of importSpecifiers(source)) {
+      assert.ok(
+        !specifier.startsWith("@earendil-works/pi-durable"),
+        `${file} must not import "${specifier}"; use runtime/store.ts`,
+      );
+    }
   }
 });

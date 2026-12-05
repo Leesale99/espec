@@ -1,29 +1,89 @@
 /**
- * CLI entry point and exit codes (MVP.md §5, §11). Phase 0 only boots: load the
- * config and exit 0. Commands are added by later phases.
+ * CLI entry point and exit codes (MVP.md §5, §11). Phase 1: no arguments boots
+ * the app, `espec status [--json]` takes a read-only snapshot beside the writer,
+ * and anything else stays an unknown command. `reportError` prints typed and
+ * untyped failures alike as `espec: ...` with a non-zero exit.
  */
 import { pathToFileURL } from "node:url";
 
-import { loadConfig } from "./config.ts";
+import { formatJobRow } from "./app/views/dashboard.ts";
 import { EspecError } from "./domain/errors.ts";
 
-export function main(argv: readonly string[] = process.argv.slice(2)): number {
-  if (argv.length === 0) {
-    loadConfig();
+/** Minimal writer so tests can capture output without touching the process streams. */
+export interface Output {
+  write(text: string): unknown;
+}
+
+export interface CliOptions {
+  /** Project root containing `espec.json` and `.espec/`; defaults to the process cwd. */
+  readonly projectDir?: string;
+  readonly stdout?: Output;
+  readonly stderr?: Output;
+}
+
+export interface StatusOptions extends CliOptions {
+  readonly json?: boolean;
+}
+
+export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
+  return runCli(argv);
+}
+
+export async function runCli(argv: readonly string[], options: CliOptions = {}): Promise<number> {
+  const [command, ...rest] = argv;
+
+  if (command === undefined) {
+    // Load the store (and SQLite) only when the app actually opens it.
+    const { runApp } = await import("./app/app.ts");
+    await runApp({ projectDir: options.projectDir });
     return 0;
   }
 
-  process.stderr.write(`espec: unknown command "${argv[0]}"\n`);
+  if (command === "status") {
+    if (rest.length === 0) {
+      await statusCommand({ ...options });
+      return 0;
+    }
+    if (rest.length === 1 && rest[0] === "--json") {
+      await statusCommand({ ...options, json: true });
+      return 0;
+    }
+    return unknownCommand(argv.join(" "), options.stderr);
+  }
+
+  return unknownCommand(command, options.stderr);
+}
+
+/** Open the store read-only, take one snapshot at open, print it, and close. */
+export async function statusCommand(options: StatusOptions = {}): Promise<void> {
+  const { openStoreReadOnly } = await import("./runtime/store.ts");
+  const store = await openStoreReadOnly({ projectDir: options.projectDir });
+  const stdout = options.stdout ?? process.stdout;
+
+  try {
+    const jobs = await store.listJobs();
+    if (options.json === true) {
+      stdout.write(`${JSON.stringify(jobs, null, 2)}\n`);
+    } else {
+      for (const job of jobs) stdout.write(`${formatJobRow(job)}\n`);
+    }
+  } finally {
+    await store.close();
+  }
+}
+
+function unknownCommand(name: string, stderr: Output = process.stderr): number {
+  stderr.write(`espec: unknown command "${name}"\n`);
   return 1;
 }
 
-function reportError(error: unknown): number {
+export function reportError(error: unknown, stderr: Output = process.stderr): number {
   if (error instanceof EspecError) {
-    process.stderr.write(`espec: ${error.code}: ${error.message}\n`);
+    stderr.write(`espec: ${error.code}: ${error.message}\n`);
   } else if (error instanceof Error) {
-    process.stderr.write(`espec: ${error.message}\n`);
+    stderr.write(`espec: ${error.message}\n`);
   } else {
-    process.stderr.write(`espec: ${String(error)}\n`);
+    stderr.write(`espec: ${String(error)}\n`);
   }
   return 1;
 }
@@ -35,7 +95,7 @@ function isDirectRun(): boolean {
 
 if (isDirectRun()) {
   try {
-    process.exitCode = main();
+    process.exitCode = await main();
   } catch (error) {
     process.exitCode = reportError(error);
   }
