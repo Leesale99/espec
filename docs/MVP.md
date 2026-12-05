@@ -25,7 +25,7 @@ Trust model: the repo, the operator, and the host are trusted. Agents run on the
 /approve                          spec gate: one signal (key = attempt taskId, payload {specCommitOid})
   GREEN child task (agent)        materialize baseline minus specPaths → run agent → settle
   Validate GREEN                  post-mvp: not in the MVP loop — capture follows directly
-    checks.green in the GREEN dir would run here (checksGreen), same shape as RED's host sub-part
+    checks.green in the GREEN dir would run here (checks.green), same shape as RED's host sub-part
   host capture                    candidate commit
   PROVE (host code, no agent)     fresh dir = candidate + approved spec overlay; checks.prove; spec verify
   Proof written                    passed → phase proved; failed → needs_human
@@ -118,14 +118,16 @@ One flat file, loosely validated (types checked, unknown keys ignored):
   "branch": "main",
   "model": "anthropic/claude-sonnet-4-5",
   "prompts": { "red": "prompts/red.md", "redVerify": "prompts/red-verify.md", "green": "prompts/green.md", "plan": "prompts/plan.md" },
-  "checksRed":   [["pnpm", "install"], ["pnpm", "test:red"]],
-  "checksProve": [["pnpm", "install", "--frozen-lockfile"], ["pnpm", "test"], ["pnpm", "build"]]
+  "checks": {
+    "red":   [["pnpm", "install"], ["pnpm", "test:red"]],
+    "prove": [["pnpm", "install", "--frozen-lockfile"], ["pnpm", "test"], ["pnpm", "build"]]
+  }
 }
 ```
 
-- `checksRed` in one sentence: commands must exit 0; `test:red` is a project script that succeeds iff the new spec tests fail. The harness is framework-blind: it spawns argv, records exit codes, parses nothing.
-- `checksProve` runs in the PROVE dir, in order, stop at first failure.
-- `checksGreen` is **post-mvp**: it would run in the GREEN stage dir *before* capture, with the same semantics as `checksRed` (argv arrays, exit 0, stop at first failure). It is deliberately absent from the MVP config above.
+- `checks.red` in one sentence: commands must exit 0; `test:red` is a project script that succeeds iff the new spec tests fail. The harness is framework-blind: it spawns argv, records exit codes, parses nothing.
+- `checks.prove` runs in the PROVE dir, in order, stop at first failure.
+- `checks.green` is **post-mvp**: it would run in the GREEN stage dir *before* capture, with the same semantics as `checks.red` (argv arrays, exit 0, stop at first failure). It is deliberately absent from the MVP config above.
 - `prompts.redVerify` directs a fresh-context child, run in the RED stage dir after `checks.red`, to produce two artifacts: a coverage map (requirement → scenario → step → test) and a failing-for-the-right-reason analysis. Its verdict is advisory and veto-only per the trust rule (§1): negative → `needs_human`, positive advances nothing.
 - Env is inherited in full. Checks run with `cwd` = the stage dir. Argv arrays only, no shell.
 - Capture skips `.git`, `.espec`, and `node_modules`. No symlink detection, no env allowlist, no limits, no `ignore` config.
@@ -174,7 +176,7 @@ Host code only — no agent, no prompt, the only writer of `Proof` (no construct
 
 1. Materialize `candidateOid` into a fresh dir.
 2. Overlay spec paths from `specCommitOid` (`git archive <oid> -- <path>` per spec path).
-3. Run `checksProve`; a check passes iff it exits 0.
+3. Run `checks.prove`; a check passes iff it exits 0.
 4. `verifySpecs` after the checks; mismatch → verdict failed.
 5. All checks exit 0 and specs verify → verdict `passed`, phase `proved`; anything else → `needs_human` with a one-line reason.
 

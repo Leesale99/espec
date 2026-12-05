@@ -5,4 +5,4 @@ export { PHASES, isTerminal, needsHuman } from "./domain/phase.ts";
 export type { Phase } from "./domain/phase.ts";
 export type { Attempt, Job, Plan, Proof } from "./domain/models.ts";
 export { CONFIG_FILE, loadConfig } from "./config.ts";
-export type { EspecConfig, PromptsConfig } from "./config.ts";
+export type { ChecksConfig, EspecConfig, PromptsConfig } from "./config.ts";

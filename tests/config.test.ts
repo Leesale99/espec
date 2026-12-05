@@ -18,15 +18,17 @@ const VALID: EspecConfig = {
     green: "prompts/green.md",
     plan: "prompts/plan.md",
   },
-  checksRed: [
-    ["pnpm", "install"],
-    ["pnpm", "test:red"],
-  ],
-  checksProve: [
-    ["pnpm", "install", "--frozen-lockfile"],
-    ["pnpm", "test"],
-    ["pnpm", "build"],
-  ],
+  checks: {
+    red: [
+      ["pnpm", "install"],
+      ["pnpm", "test:red"],
+    ],
+    prove: [
+      ["pnpm", "install", "--frozen-lockfile"],
+      ["pnpm", "test"],
+      ["pnpm", "build"],
+    ],
+  },
 };
 
 function writeConfig(t: TestContext, contents: string): string {
@@ -51,7 +53,7 @@ test("unknown keys are ignored", (t) => {
     t,
     JSON.stringify({
       ...VALID,
-      checksGreen: [["pnpm", "test"]], // post-MVP: not part of the config type
+      checks: { ...VALID.checks, green: [["pnpm", "test"]] }, // post-MVP: `checks.green` is not part of the config type
       somethingElse: true,
       prompts: { ...VALID.prompts, extra: "prompts/extra.md" },
     }),
@@ -81,9 +83,17 @@ test("wrong-typed fields are CONFIG_INVALID", async (t) => {
     "version is not 1": { ...VALID, version: 2 },
     "prompts is not an object": { ...VALID, prompts: "prompts/" },
     "prompts is missing a key": { ...VALID, prompts: { red: "prompts/red.md" } },
-    "checksRed is not an array": { ...VALID, checksRed: "pnpm test" },
-    "checksRed has a non-argv entry": { ...VALID, checksRed: [["pnpm", "install"], "pnpm test:red"] },
-    "checksProve has an argv with a non-string": { ...VALID, checksProve: [["pnpm", 1]] },
+    "checks is not an object": { ...VALID, checks: "pnpm test" },
+    "checks is missing prove": { ...VALID, checks: { red: VALID.checks.red } },
+    "checks.red is not an array": { ...VALID, checks: { ...VALID.checks, red: "pnpm test" } },
+    "checks.red has a non-argv entry": {
+      ...VALID,
+      checks: { ...VALID.checks, red: [["pnpm", "install"], "pnpm test:red"] },
+    },
+    "checks.prove has an argv with a non-string": {
+      ...VALID,
+      checks: { ...VALID.checks, prove: [["pnpm", 1]] },
+    },
   };
 
   for (const [name, config] of Object.entries(cases)) {

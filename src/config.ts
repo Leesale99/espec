@@ -1,7 +1,7 @@
 /**
  * One flat `espec.json`, loosely validated (MVP.md §4): types are checked,
  * unknown keys are ignored, and no defaults are invented beyond the documented
- * shape. `checksGreen` is deliberately absent — it is post-MVP.
+ * shape. `checks.green` is deliberately absent — it is post-MVP.
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -17,14 +17,18 @@ export interface PromptsConfig {
   plan: string;
 }
 
+export interface ChecksConfig {
+  red: string[][];
+  prove: string[][];
+}
+
 export interface EspecConfig {
   version: 1;
   specPaths: string[];
   branch: string;
   model: string;
   prompts: PromptsConfig;
-  checksRed: string[][];
-  checksProve: string[][];
+  checks: ChecksConfig;
 }
 
 /**
@@ -57,6 +61,7 @@ function validateConfig(value: unknown): EspecConfig {
   }
 
   const prompts = objectAt(root.prompts, "prompts");
+  const checks = objectAt(root.checks, "checks");
 
   return {
     version: 1,
@@ -69,8 +74,10 @@ function validateConfig(value: unknown): EspecConfig {
       green: stringAt(prompts.green, "prompts.green"),
       plan: stringAt(prompts.plan, "prompts.plan"),
     },
-    checksRed: argvListAt(root.checksRed, "checksRed"),
-    checksProve: argvListAt(root.checksProve, "checksProve"),
+    checks: {
+      red: argvListAt(checks.red, "checks.red"),
+      prove: argvListAt(checks.prove, "checks.prove"),
+    },
   };
 }
 

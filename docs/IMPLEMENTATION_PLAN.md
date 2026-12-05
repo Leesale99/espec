@@ -116,13 +116,13 @@ Stated once; never restated per phase.
 | 5 | `src/git/materialize.ts` | `materialize(oid, dir, { minus?: specPaths })` — `git archive | tar -x`, no worktrees, no `.git` (`MVP.md` §7). |
 | 6 | `src/execution/checks.ts` | Spawn argv arrays, one log file per check, record exit code; cwd = stage dir; env inherited; no shell, no parsing (`MVP.md` §4). |
 | 7 | `src/execution/agent.ts` | Prompt assembly from `prompts.red` and conversation wiring for the RED child; no knowledge of phases. |
-| 8 | `src/operations/red.ts` | RED stage procedure: materialize → run agent → settle → `checksRed`; no capture, no phase write. |
+| 8 | `src/operations/red.ts` | RED stage procedure: materialize → run agent → settle → `checks.red`; no capture, no phase write. |
 | 9 | `src/workflow/job.ts` | Validate RED as one step, two sub-parts in order: `checks.red` non-zero → `needs_human`, nothing captured; then the verify child on a fresh context with its report persisted on the attempt **before** capture; negative verdict → `needs_human`, positive advances nothing (`MVP.md` §1, §2). |
 | 10 | `src/git/capture.ts` | Index build → `write-tree` → `commit-tree`; stable `captureAt` supplied by the workflow, identities and dates set explicitly, stable message; retention ref `refs/espec/<taskId>`; `restrictTo` constraint → `CAPTURE_FAILED` on any path outside it; host-only, after the stage task settles. |
 | 11 | `src/workflow/job.ts` | Capture call with `restrictTo: specPaths`; on success persist `capturedOid`, write phase `awaiting_spec`, sleep on the spec signal keyed by the attempt `taskId`. |
 | 12 | `src/workflow/job.ts` | On `/approve`: consume the single-use signal, match `{ specCommitOid }` against the current attempt, write phase `green` and stop — the GREEN stage body is Phase 3. |
 
-**Dependencies / prerequisites.** Phase 1 store, lock, checkpoint reads and dashboard rows; Phase 0 config supplies `specPaths`, `branch`, `model`, `checksRed`, `prompts.red`, `prompts.redVerify`.
+**Dependencies / prerequisites.** Phase 1 store, lock, checkpoint reads and dashboard rows; Phase 0 config supplies `specPaths`, `branch`, `model`, `checks.red`, `prompts.red`, `prompts.redVerify`.
 
 **Tests to write.**
 - `/start` input immutability: a second `/start` while a job is live → `SLOT_BUSY`; the accepted job's `input` is unchanged for the job's life (`MVP.md` §14 fact 1; §2 — a moved branch means `/abort`, never re-baselining).
@@ -153,11 +153,11 @@ Stated once; never restated per phase.
 
 | # | File | Scope |
 |---|---|---|
-| 1 | `src/operations/green.ts` | GREEN stage procedure: materialize baseline with `minus: specPaths` → agent → settle. No `checksGreen` — deliberately absent, post-mvp (`MVP.md` §4). |
+| 1 | `src/operations/green.ts` | GREEN stage procedure: materialize baseline with `minus: specPaths` → agent → settle. No `checks.green` — deliberately absent, post-mvp (`MVP.md` §4). |
 | 2 | `src/git/capture.ts` | Candidate capture after the GREEN task settles: same stable metadata, no `restrictTo`. |
 | 3 | `src/workflow/job.ts` | Drive `green` → capture → phase `proving`; apply the stage result, never the stage itself. |
 | 4 | `src/git/verify.ts` | `verifySpecs(dir, specCommitOid, specPaths)`: `ls-tree` pairs vs `hash-object` over the PROVE dir, run once after the checks; mismatch → `SPEC_MISMATCH`. |
-| 5 | `src/operations/prove.ts` | Complete host-controlled PROVE (`MVP.md` §8): materialize `candidateOid` fresh → overlay spec paths from `specCommitOid` → `checksProve` in order, stop at first failure → `verifySpecs` → return result. The only constructor of `Proof`. |
+| 5 | `src/operations/prove.ts` | Complete host-controlled PROVE (`MVP.md` §8): materialize `candidateOid` fresh → overlay spec paths from `specCommitOid` → `checks.prove` in order, stop at first failure → `verifySpecs` → return result. The only constructor of `Proof`. |
 | 6 | `src/workflow/job.ts` | Persist `Proof` into the session doc family keyed by `jobId`; `passed` → phase `proved`; anything else → `needs_human` with a one-line reason. Workflow writes the phase, not the operation. |
 | 7 | `src/export.ts` | `proof.json` bundle: render the `Proof`, copy check logs; derived output, never read back. |
 | 8 | `src/cli.ts` | `espec export <job>` opens `readOnly`; `NOT_FOUND` for an unknown job. |
@@ -166,7 +166,7 @@ Stated once; never restated per phase.
 
 **Tests to write.**
 - GREEN stage dir contains none of `specPaths` — asserted on disk (an affordance, not a boundary; `MVP.md` §1).
-- `checksProve` stops at the first non-zero exit and the log per check is retained.
+- `checks.prove` stops at the first non-zero exit and the log per check is retained.
 - A failing check → verdict `failed`, phase `needs_human`, reason is one line (`MVP.md` §8).
 - `SPEC_MISMATCH`: candidate code mutating spec files mid-run → checks fail the verdict, `Proof.verdict` is `failed`.
 - `Proof` lives in the session doc family: readable via its `jobId` after a task-scoped doc for the same task returns `undefined` from `snapshot()` (`MVP.md` §14 fact 4).
@@ -174,8 +174,8 @@ Stated once; never restated per phase.
 - `export` bundle: `proof.json` matches the `Proof`, logs are copied, no read-back path exists; unknown job → `NOT_FOUND`.
 
 **Risks / open questions.**
-- Order inside PROVE is load-bearing: `verifySpecs` runs *after* `checksProve` (`MVP.md` §8 step 4), otherwise mid-run mutation is invisible.
-- `checksGreen` must not leak in: it is post-mvp and absent from the config (`MVP.md` §4). Adding it is a design change, not a plan item.
+- Order inside PROVE is load-bearing: `verifySpecs` runs *after* `checks.prove` (`MVP.md` §8 step 4), otherwise mid-run mutation is invisible.
+- `checks.green` must not leak in: it is post-mvp and absent from the config (`MVP.md` §4). Adding it is a design change, not a plan item.
 - Overlay source is `specCommitOid`, never the working tree or the branch tip — anything else breaks the approval subject.
 
 ---
