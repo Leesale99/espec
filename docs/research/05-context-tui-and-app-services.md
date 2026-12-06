@@ -6,7 +6,7 @@ Sources:
 - `@earendil-works/pi-tui` 1.7.0 [`README.md`](/Users/aleksrdvn/.pi/agent/install/releases/1.7.0/node_modules/@earendil-works/pi-tui/README.md)
 - `@earendil-works/chord` 1.7.0 [`README.md`](../../node_modules/@earendil-works/chord/README.md)
 - Pi coding agent docs: `tui.md`, `tmux.md`, `containerization.md`, `rpc.md`
-- [`../MVP.md`](../MVP.md) §4 (process and views), §6 (dashboard), §7 (planning view), §8 (Main), §15 (promotion)
+- [`../MVP.md`](../MVP.md) §9 (process, views, verbs — dashboard, plan view, read-only verbs), §6 (human authority), §2 and §7 (promotion)
 
 ## 1. Context management in Pi Durable
 

@@ -1,7 +1,8 @@
 # espec — lean design
 
 > Status: accepted design (consolidated — supersedes the earlier MVP and MVP-v2 drafts). This document is intentionally short: the loop is the product, everything else is a client of it.
-> Stage: the MVP is concluded — M0–M3 (plan Phases 0–4) are implemented and tested, and the CLI runs locally via `pnpm add -g .`. Packaging and registry distribution are deliberately deferred (`DISTRIBUTION.md`, plan Phase 5); this document remains the design authority, unchanged.
+> Stage: the MVP is concluded — M0–M3 (plan Phases 0–4) are implemented and tested, and the CLI runs locally via `pnpm add -g .`. Packaging and registry distribution are deliberately deferred (`DISTRIBUTION.md`, plan Phase 5); this document remains the design authority.
+> Amended: a post-review fix wave tightened the behaviour recorded here — check and agent deadlines with the optional `timeouts` config, branch validation at load, graceful SIGINT/SIGTERM shutdown, serialized editor submissions, the spec gate's RED-attempt key, promote's clean-worktree sync, job-id and spec-path hardening in export and verify, and `STATE_INVALID` for malformed stored documents. The sections below state the amended behaviour; `IMPLEMENTATION_PLAN.md` records the wave.
 
 ## 1. Stance
 
@@ -21,7 +22,7 @@ Trust model: the repo, the operator, and the host are trusted. Agents run on the
   RED child task (agent)          materialize baseline → run agent → settle
   Validate RED                    one step: checks.red in the RED dir; any exit ≠ 0 → needs_human, nothing captured
   host capture                    tree → commit, retention ref; RED must change only specPaths; → phase awaiting_spec; sleep on the spec signal
-/approve                          spec gate: one signal (key = attempt taskId, payload {specCommitOid})
+/approve                          spec gate: one signal (key = RED attempt taskId, payload {specCommitOid})
   GREEN child task (agent)        materialize baseline minus specPaths → run agent → settle
   Validate GREEN                  post-mvp: not in the MVP loop — capture follows directly
     checks.green in the GREEN dir would run here, same shape as `checks.red`
@@ -48,6 +49,7 @@ That line is the whole state machine. There is no second state machine, no deriv
 - RED capture fails (`CAPTURE_FAILED`) unless every changed path is under `specPaths`: the approval subject is exactly the approved spec bytes, so the full approved commit can be overlaid in PROVE without discarding anything.
 - A retry creates a new stage task (new attempt), a new directory, and — after a failed proof — a new PROVE run and a new `proofId`. Attempts are add-only. The operator is the retry limit; there is no `maxAttempts`.
 - `/promote` sends a single-use signal to the job task, keyed by `proofId`, with payload `{ candidateOid }`. A retry's new `proofId` gives a fresh single-use key for free — the same pattern as spec approval, where the retry's new attempt task id is a fresh key. The workflow validates the signal against the current passed proof before invoking promotion. The workflow, not the command handler, performs the transition to `done`. A stale or mismatched proof is rejected; it must never authorize a different candidate.
+- Parks carry their own recovery where the workflow knows it: a gate mismatch, a refused promotion, and a failed proof end the one-line `reason` with the operator's next move (`recovery: /retry red`, `recovery: /retry green or /abort`), the plan view renders that line, and a command refusal adds a phase-appropriate hint (`/approve`, `/retry …`, `/promote`, or `/abort`) when the reason carries none.
 - pi-durable keeps a signal value that arrives before the task sleeps on its key, and the sleep wakes at once: an operator may type `/promote` while PROVE is still running; the value persists and is validated against the proof when the workflow sleeps on it. Pre-authorization is accepted behavior, not a bug.
 
 ## 3. Domain model — four shapes
@@ -117,6 +119,7 @@ One config file, loosely validated (types checked, unknown keys ignored):
   "branch": "main",
   "model": "anthropic/claude-sonnet-4-5",
   "prompts": { "red": "prompts/red.md", "green": "prompts/green.md", "plan": "prompts/plan.md" },
+  "timeouts": { "checks": 600000, "agent": 1800000 },
   "checks": {
     "red":   [["pnpm", "install"], ["pnpm", "test:red"]],
     "prove": [["pnpm", "install", "--frozen-lockfile"], ["pnpm", "test"], ["pnpm", "build"]]
@@ -128,8 +131,10 @@ One config file, loosely validated (types checked, unknown keys ignored):
 - `checks.prove` runs in the PROVE dir, in order, stop at first failure.
 - `checks.green` is **post-mvp**: it would run in the GREEN stage dir *before* capture, with the same semantics as `checks.red` (argv arrays, exit 0, stop at first failure). It is deliberately absent from the MVP config above.
 - The RED verify child is **post-mvp**: it would run in the RED stage dir after `checks.red`, producing a coverage map (requirement → scenario → step → test) and a failing-for-the-right-reason analysis. Its verdict would be advisory and veto-only per the trust rule (§1) — negative → `needs_human`, positive advances nothing. It is deliberately absent from the MVP config above.
-- Env is inherited in full. Checks run with `cwd` = the stage dir. Argv arrays only, no shell.
-- Capture skips `.git`, `.espec`, and `node_modules`. No symlink detection, no env allowlist, no limits, no `ignore` config.
+- `timeouts` is optional; when present, `checks` and `agent` are positive integers in milliseconds and any other key is ignored. They bound the two waits that could otherwise hang: one check argv (default `CHECK_TIMEOUT_MS`, 10 min) and one agent turn (default `AGENT_TIMEOUT_MS`, 30 min), both exported from `src/config.ts` so the caller resolves the deadline explicitly. A check deadline kills the child (SIGTERM, then SIGKILL five seconds later); an agent deadline fails the turn. Either way the stage fails instead of parking the job forever.
+- `branch` is validated at load: a leading `-`, whitespace, or a control character is `CONFIG_INVALID` before any child process sees the name. `model` must be `provider/modelId` (validated when the agent is configured, same code).
+- Env is inherited in full (the Git helpers strip ambient `GIT_*` for themselves, §7). Checks run with `cwd` = the stage dir. Argv arrays only, no shell.
+- Capture skips `.git`, `.espec`, and `node_modules`. No symlink detection at capture, no env allowlist, no limits, no `ignore` config.
 
 ## 5. Errors
 
@@ -141,32 +146,36 @@ class EspecError extends Error { code: string }  // CLI: print, exit non-zero
 
 `ESPEC_RUNNING · SLOT_BUSY · CONFIG_INVALID · CAPTURE_FAILED · CHECK_FAILED · SPEC_MISMATCH · PROMOTE_STALE · PROMOTE_ALREADY · NOT_FOUND`
 
-That is the whole taxonomy. No refusal matrices, no per-code dashboard rows.
+That is the whole lifecycle taxonomy — every refusal that decides a job's next move. Because the type is a free string, a few operational failures ride outside that list and are named where they occur: `STATE_INVALID` (a stored document that does not match its shape), `MATERIALIZE_FAILED` (a baseline could not be extracted), and `GIT_SPAWN_FAILED` (git itself could not be started, as distinct from a branch that does not exist). No refusal matrices, no per-code dashboard rows.
 
 ## 6. Human authority
 
 `src/app/` owns the editor's submit callback — the **only** path text reaches a model. `/start`, `/approve`, `/promote`, `/retry`, `/abort` are handled host-side and return before `conversation.submit()`.
 
-- `/approve` sends one signal with the attempt's `taskId` as key and `{ specCommitOid }` as payload. The signal commit is the approval, and a retry's new task id gives a fresh single-use key for free.
-- `/promote` sends one signal to the job task, keyed by `proofId`, with `{ candidateOid }`. The workflow validates it against the current passed proof before promotion.
+- `/approve` requires phase `awaiting_spec` and sends one signal with the **latest RED attempt's** `taskId` as key and `{ specCommitOid }` as payload. The signal commit is the approval, and a retry's new task id gives a fresh single-use key for free. A later GREEN attempt after a failed GREEN never becomes the key: only a RED capture is an approval subject. Every other phase is a refusal that names the phase and its recovery. A mistyped OID is refused before the key is spent, so the gate survives the typo.
+- `/promote` sends one signal to the job task, keyed by `proofId`, with `{ candidateOid }`. The workflow validates it against the current passed proof before promotion; a candidate that is not the proven one is refused command-side so the single-use key survives, and a refusal from the workflow parks `needs_human` with its recovery hint.
+- Editor submissions are serialized through one queue. The TUI callback is synchronous, so without it two quick `/start` or `/approve` turns could race their slot check and their signal delivery; every submission now waits for the previous one, including after a failure.
 - Commands express operator intent. They do not write job phases, write durable records, run Git operations, construct proofs, or move refs. `/commit plan` requests the workflow's plan-commit authority. One authority serves every client — the TUI today, a GUI and the main conversation later — so a view stays a translator of operator intent, never a writer.
 - The workflow is the only writer of job lifecycle state. Operations return results; the workflow decides what those results mean for the phase.
 
-One test asserts the structural property: no registry entry can approve, prove, or promote, and no other code path submits user text to a model. No prompt is a trust boundary; nothing substitutes for structure.
+Two test files assert the structural property, and they check routing and imports rather than a registry. `tests/commands.test.ts` pushes every host command through `routeEditorText` and asserts that the dispatcher ran while the plan submitter was never called — plus, for the signal-only commands, that exactly one signal (or one `abortTask`) is delivered and the checkpoint, the `Proof`, and the branch are unchanged after the command returns. `tests/imports.test.ts` reads the sources and guards the call sites: `git/` and `execution/` import no `workflow/`, `operations/`, or `app/` module; `operations/` imports neither `app/` nor `workflow/` and assigns no phase; only `workflow/job.ts` assigns `phase`; only `workflow/plan.ts` writes the `Plan` doc family; only `operations/prove.ts` writes `Proof`; only `git/promote.ts` moves `refs/heads/`; `app/` imports no operation or Git module; and `runtime/store.ts` is the only opener of the harness storage. That is the structure: the single `switch` in `dispatchCommand` is the only command routing, every branch returns before a submit, and a new path that broke the rule would have to break an import guard to exist. No prompt is a trust boundary; nothing substitutes for structure.
 
 ## 7. Git surface
 
 Git helpers know Git mechanics. They do not know about jobs, phases, human approval, or workflow transitions.
 
-- `materialize(oid, dir, { minus?: specPaths })` — `git archive | tar -x`, optional spec-path deletion. No worktrees, no `.git` in stage dirs.
+- `materialize(oid, dir, { minus?: specPaths })` — `git archive | tar -x`, optional spec-path deletion. No worktrees, no `.git` in stage dirs. A failed extraction is `MATERIALIZE_FAILED`, and both children run with ambient `GIT_*` stripped (`git/env.ts`) so a repo or config already exported in the operator's shell cannot change what is extracted.
+  - Argument hygiene is part of the mechanics: the OID is validated as full hexadecimal and the operand lists are `--`-delimited, so neither an object id nor a configured path can be read as an option. `capture.ts`, `verify.ts`, and `promote.ts` follow the same rule, with the values `update-ref` takes positionally validated instead.
 - `capture(dir, baselineOid, metadata, { restrictTo? })` — index build → `write-tree` → `commit-tree`. Host-only; agents never run capture, and it runs after the stage task settles.
   - `restrictTo` is a plain path constraint (RED passes `specPaths`): the helper enforces the mechanism and fails `CAPTURE_FAILED` on a diff outside it, but it does not know what a job is.
   - Every capture writes a retention ref `refs/espec/<taskId>` so `git gc` cannot prune a captured commit.
   - Git commit OIDs include author and committer metadata, including timestamps. Therefore, the same tree, parent, and message are **not** sufficient to guarantee the same OID.
   - To make capture reproducible, the workflow persists a stable `captureAt` on the attempt before capture. The Git helper sets author/committer identity and date explicitly from stable inputs, and uses a stable commit message. Given the same tree, parent, message, identities, and dates, recovery can recreate the same commit OID.
   - If the process dies after creating the commit object but before writing the retention ref, recovery recomputes the same commit and writes the ref. The commit is not considered retained until the ref exists.
-- `verifySpecs(dir, specCommitOid, specPaths)` — run once, after the checks: compare `ls-tree` pairs vs `hash-object` over the PROVE dir. Catches candidate code that mutates spec files mid-run. Mismatch → `SPEC_MISMATCH`, verdict failed.
+- `verifySpecs(dir, specCommitOid, specPaths)` — run once, after the checks: compare `ls-tree` pairs vs `hash-object --no-filters` over the PROVE dir. Catches candidate code that mutates spec files mid-run. Mismatch → `SPEC_MISMATCH`, verdict failed.
+  - The on-disk walk is hostile-proof enough to be honest: it uses `lstat`, so a symlink under a spec path is a mismatch rather than a redirect outside the PROVE dir, a realpath-visited set refuses a symlink cycle, and a depth cap refuses a pathological tree. Each of those is a mismatch, not a crash.
 - `promote(branch, candidateOid, baselineOid)` — `git update-ref refs/heads/<branch> <candidateOid> <baselineOid>`. One atomic CAS; a stale refusal is `PROMOTE_STALE` with git's own message; already-at-target is `PROMOTE_ALREADY`.
+  - After the CAS succeeds, and only then, the checked-out worktree is synced: when HEAD is a symref to that branch and both the index and the worktree are clean against the baseline, `git read-tree -u --reset <candidateOid>` points the tracked files at the promoted tree. A detached HEAD, another branch, or operator edits make it a no-op — nothing is discarded — and the sync is best-effort, because the ref move is the contract and a stale worktree is repaired by `git reset --hard`.
 
 ## 8. PROVE
 
@@ -174,7 +183,7 @@ Host code only — no agent, no prompt, the only writer of `Proof` (no construct
 
 1. Materialize `candidateOid` into a fresh dir.
 2. Overlay spec paths from `specCommitOid` (`git archive <oid> -- <path>` per spec path).
-3. Run `checks.prove`; a check passes iff it exits 0.
+3. Run `checks.prove`; a check passes iff it exits 0. The same per-check deadline as `checks.red` applies (`timeouts.checks`, default 10 min), and an abort kills the running child.
 4. `verifySpecs` after the checks; mismatch → verdict failed.
 5. All checks exit 0 and specs verify → verdict `passed`, phase `proved`; anything else → `needs_human` with a one-line reason.
 
@@ -182,18 +191,22 @@ Host code only — no agent, no prompt, the only writer of `Proof` (no construct
 
 ## 9. Process, views, verbs
 
-One process, one writer, one lock: a `proper-lockfile` mkdir lock taken before `Harness.open`, released in `finally`, defaults (30 s stale). Second instance → `ESPEC_RUNNING`. One recorded caveat: keep the lock's `update` heartbeat alive by keeping long work (archiving, hashing) async.
+One process, one writer, one lock: a `proper-lockfile` mkdir lock taken before `Harness.open`, released in `finally`, defaults (30 s stale). Second instance → `ESPEC_RUNNING`. The project root is canonicalized with `realpath` before the lock path is built, so an alias path cannot take a second lock on the same project, and a lock lost mid-run (`onCompromised`) is reported as `ESPEC_RUNNING` rather than as a library error. One recorded caveat: keep the lock's `update` heartbeat alive by keeping long work (archiving, hashing) async.
 
-- **Dashboard (alt screen)**: one row per job (`jobId · phase · attempts`), a detail pane (plan, baseline, dir, note, proof), and a one-line attention banner for phases `awaiting_spec`, `needs_human`, `proved` — "phase needs a human" is one predicate, not a conditions table. Bell on an attention transition, debounced in memory only.
+- **Shutdown and process signals**: ctrl+c, ctrl+d, SIGINT, and SIGTERM all take the same graceful path — stop the TUI, close the harness, release the lock. `Harness.close` aborts every live task's signal, stage operations forward it to `runChecks`, and the checks kill their children (TERM, then KILL after five seconds), so no orphan keeps writing. A second signal — or a signal after the UI already finished — exits hard with 130 (SIGINT) or 143 (SIGTERM).
+- **Dashboard (alt screen)**: one row per job (`jobId · phase · attempts`), a detail pane (plan, baseline, dir, note, proof), and a one-line attention banner for phases `awaiting_spec`, `needs_human`, `proved` — "phase needs a human" is one predicate, not a conditions table. Bell on an attention transition, debounced in memory only. `ctrl+n`/`ctrl+p` move the selection, so every row's detail pane is reachable from the keyboard.
 - **Job history**: active jobs are read from live job checkpoints. Terminal jobs are listed from `scanTasks` — job record `input` plus `outcome.status` and `startedAt/endedAt` — together with the `Proof` session docs keyed by `jobId`. The dashboard never depends on retired task documents, and `dir` is only meaningful while a job is live.
-- **Plan view (main screen)**: the planning conversation; `/commit plan` requests the workflow to commit the `Plan` record, `/start` binds `(planId, latest rev)`.
-- **Read-only verbs beside the live writer** (`Harness.open(..., { readOnly: true })`, snapshot at open): `espec status [--json]`, `espec log <job>` (check logs, changed paths, proof), `espec export <job>` (renders `proof.json` + copies logs; derived, never read back).
+- **Plan view (main screen)**: the planning conversation; `/commit plan` requests the workflow to commit the `Plan` record, `/start` binds `(planId, latest rev)`. While a job waits at `awaiting_spec` the view shows the spec gate — captured commit, the attempt task id `/approve` will key on, and the spec paths — and for a parked job it shows the one-line recovery hint from `reason` instead of re-deriving advice.
+- **Read-only verbs beside the live writer** (`Harness.open(..., { readOnly: true })`, snapshot at open; the SQLite file itself is opened read-only, and a project with no store is `NOT_FOUND` rather than a created one): `espec status [--json]`, `espec log <job>` (check logs, changed paths, proof), `espec export <job>` (renders `proof.json` + copies logs; derived, never read back). A job id is validated before it reaches the store — a simple identifier, contained under `.espec/export/` — because the bundle is rewritten with a recursive remove; anything else is `NOT_FOUND`.
+- **CLI surface**: `espec --help`/`-h` and `espec --version`/`-v` are answered before any store is opened; an unknown command or argument is a one-line error with a non-zero exit. `main()` never rejects: a failure is printed as one `ESPEC_<CODE>: message` line (`formatEspecError`) and returned as the exit code, and a driver-level SQLite failure adds a hint naming `.espec/state.sqlite` as the project state.
 
 ## 10. Robustness — three facts
 
 1. **No journal, postcondition only.** The only external effects are Git objects and refs, one CAS ref, disposable dirs, and idempotent file writes. Capture recovery recomputes from stable metadata; promotion recovery checks the ref postcondition. There is no separate operation journal.
 2. **Authority survives repo hygiene.** Retention refs keep captured commits alive past `git gc`. `state.sqlite` is the one non-regenerable file, stated once in §3.
 3. **A close is not a crash.** pi-durable resume handles pending and sleeping tasks; a killed agent turn never captured. A stage child that exhausts `restartLimit` (default 5) ends as `faulted` → `needs_human`. A *job* task that faults past `restartLimit` is terminal: it frees the job slot, its checkpoint retires, and `scanTasks` still lists it as `faulted` — no summary is written and none is needed.
+
+Nothing waits forever. One check argv and one agent turn each carry a deadline (§4, §8); a check deadline kills the child instead of leaving a live job parked on a hung process, and an agent deadline fails the turn. A stored document that no longer matches its shape is `STATE_INVALID`, naming the document and the field, rather than an untyped failure deep in a renderer.
 
 The crash windows worth testing:
 
@@ -225,28 +238,29 @@ src/
     promote.ts          validate promotion input, perform promotion procedure; the only ref mover
 
   execution/
-    agent.ts            prompt assembly and agent conversation wiring
-    checks.ts           spawn argv, one log file per check, exit codes
+    agent.ts            prompt assembly, agent conversation wiring, the per-turn deadline
+    checks.ts           spawn argv, one log file per check, exit codes; per-check deadline and abort kill the child
 
   git/
-    materialize.ts
+    env.ts              the spawn environment for every Git helper: ambient GIT_* stripped
+    materialize.ts      git archive | tar -x; MATERIALIZE_FAILED on a failed extraction
     capture.ts          Git index/tree/commit mechanics + retention ref; accepts an optional restrict-to-paths constraint for RED's specPaths policy
-    verify.ts
-    promote.ts          update-ref CAS mechanics
+    verify.ts           spec byte comparison; a symlink, a cycle, or a depth cap is SPEC_MISMATCH
+    promote.ts          update-ref CAS mechanics + the best-effort clean-worktree sync
 
   domain/
     models.ts           Plan, Job, Attempt, Proof
     phase.ts            Phase type and small pure phase policy
-    errors.ts           EspecError
+    errors.ts           EspecError + the shared formatEspecError helper every surface prints
 
   runtime/
     store.ts            Harness.open (rw | readOnly); only storage opener
     lock.ts             process lock
 
-  config.ts             load + validate config
-  export.ts             proof.json bundle
-  index.ts              package entry point
-  cli.ts                CLI entry point and exit codes
+  config.ts             load + validate config; the CHECK_TIMEOUT_MS / AGENT_TIMEOUT_MS defaults
+  export.ts             proof.json bundle; validates the job id before it names a path
+  index.ts              package entry point: the complete intentional public API
+  cli.ts                CLI entry point, --help/--version, job-id checks, exit codes
 ```
 
 ### Responsibility boundaries
@@ -299,4 +313,4 @@ Checked against the installed `@earendil-works/pi-durable` 1.8.0 README and type
 9. `restartLimit` (default 5) ends a repeatedly crashing task as `faulted`, reaching `onReport`.
 10. The editor's `onSubmit` is host code that can simply not call the model — human-authority commands never reach `session.prompt()`.
 
-Setup: `@earendil-works/pi-durable`, `pi-ai`, `chord` are installed at `^1.8.0`; `pi-tui` and `proper-lockfile` are not and must be added (`pi-tui` at the same `^1.8.0` line).
+Setup: `@earendil-works/pi-durable`, `pi-ai`, `pi-schema`, `chord`, and `pi-tui` are installed at the same `^1.8.0` line, and `proper-lockfile` at `^4.1.2`; the release manifest pins all of them exactly (`DISTRIBUTION.md` §3).

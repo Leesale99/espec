@@ -31,7 +31,7 @@ Trusted publishing from GitHub Actions (OIDC, automatic provenance) is optional 
 
 ## 3. Publish manifest
 
-The release `package.json` differs from the working one (which has `main`, no `bin`, no `files`, and `^` ranges):
+The release `package.json` differs from the working one (which already carries `bin` and the shebang, has no `main` and no `files`, and uses `^` ranges):
 
 ```json
 {
@@ -45,7 +45,9 @@ The release `package.json` differs from the working one (which has `main`, no `b
     "@earendil-works/chord": "1.8.0",
     "@earendil-works/pi-ai": "1.8.0",
     "@earendil-works/pi-durable": "1.8.0",
-    "@earendil-works/pi-tui": "1.8.0"
+    "@earendil-works/pi-schema": "1.8.0",
+    "@earendil-works/pi-tui": "1.8.0",
+    "proper-lockfile": "4.1.2"
   }
 }
 ```
@@ -53,12 +55,13 @@ The release `package.json` differs from the working one (which has `main`, no `b
 | Rule | Reason |
 |---|---|
 | Exact pins, no `^` or `~` | A release is a deliberate act; a re-install must resolve the same top-level versions. Transitive ranges still drift (§7). |
-| The four `@earendil-works` packages move on one version line | All four are public on npm at 1.8.0. `pi-tui` is not yet in this repo's `package.json`; `MVP.md` §14 setup requires adding it at the same line. |
+| `bin` is already in the working repo | The CLI was enabled locally ahead of distribution (shebang in `dist/cli.js`, `pnpm add -g .`); the release keeps that field and adds the rest of the manifest. |
+| The five `@earendil-works` packages move on one version line | All five are public on npm at 1.8.0 and all five are already in this repo's `package.json` at `^1.8.0`; the release pins them exactly. `proper-lockfile` is a runtime dependency too (`runtime/lock.ts` imports it), at `^4.1.2` in the repo and pinned here — a manifest that dropped it would install but not run. |
 | `main` is dropped | `bin` is the only entry point; a stale `main` invites `require("espec")`. |
 | `private` is **not** set | npm refuses to publish a `private: true` package. The old accidental-publish guard is now pointless — publishing *is* the channel. It is dropped, not replaced: account 2FA plus the ritual in §6 is the guard, and a bad publish is fixed by the next version. |
 | `files` is an allowlist | `dist/**`, `prompts/**`, `package.json`, plus npm's mandatory inclusions — `README.md` and `LICENSE` when present. Nothing else ships. |
 | Must not ship | `src/`, `tests/`, `fixtures/`, `.espec/`, `docs/`, `tsconfig*.json`, lockfiles. `.espec/` is not merely excluded, it does not exist in a checkout. |
-| `prompts/` must ship | `red.md`, `red-verify.md`, `green.md`, `plan.md` are runtime assets referenced by `MVP.md` §4, not documentation. |
+| `prompts/` must ship | `red.md`, `green.md`, `plan.md` are runtime assets referenced by `MVP.md` §4, not documentation. There is no `red-verify.md`: the RED verify child was removed from the MVP and is post-mvp alongside `checks.green`. |
 | `bundleDependencies` only if a bundled asset is ever attached | Set at pack time in a materialized tree, immediately before `npm pack`, then reverted. Never committed — a committed field would silently change what a local `npm pack` produces. Not part of v1 (§5d). |
 | `bin` target needs `#!/usr/bin/env node` | npm creates the shim from the shebang; without it the shim execs the file and fails. The package is `"type": "module"`, so `dist/cli.js` must be valid ESM on Node's loader — no `require`, no CJS-only dependency. |
 | `engines` is advisory | npm's default `engine-strict=false` makes it a warning only. The runtime guard in §4 is the enforcement. |
@@ -140,7 +143,7 @@ A `v<version>` tag on the same commit is worth pushing for provenance and for th
 | The direct deps pin their own deps exactly, including `@anthropic-ai/sdk 0.129.0`, `openai 7.59.0`, AWS SDK `3.1127.0`. | Drift surface is HTTP and utility chains, not the LLM client. |
 | Licences are Apache-2.0 and MIT; no copyleft. | Lean redistributes no third-party code. Bundling redistributes the tree, so a bundled asset must carry `LICENSE`/`NOTICE` for it. |
 
-`espec doctor` reports the resolved versions of the four packages plus Node and git; bug reports should include its output. `npm audit` covers a registry install but not a bundled tree; a transitive security fix needs a re-install (patched range) or a new release.
+`espec doctor` reports the resolved versions of the five `@earendil-works` packages plus Node and git; bug reports should include its output. `npm audit` covers a registry install but not a bundled tree; a transitive security fix needs a re-install (patched range) or a new release.
 
 Host prerequisites, not packaged: `git` (materialisation, capture, promotion — `MVP.md` §7) and the user's own argv check commands (`MVP.md` §4). Commands are spawned as argv arrays with no shell.
 
@@ -185,9 +188,9 @@ Milestone column: these land in the plan's Phase 5, which deliberately has no mi
 | `name`, `type`, `bin`, `files`, `engines`, exact pins, `main` dropped, no `private` | Phase 5 (no milestone) | `npm pack --dry-run` lists only `dist`, `prompts` and npm's mandatory files. |
 | `ESPEC_NODE_TOO_OLD` guard and `espec --version` lines | Phase 5 | A simulated old Node exits non-zero with the typed code; `--version` works inside and outside a project. |
 | `schemaVersion` check and `STORE_TOO_NEW` | Phase 5 | A newer store is refused with no writes. |
-| `espec doctor` (resolved versions of the four packages, Node, git) | Phase 5 | Output pasted into a bug report identifies the tree. |
+| `espec doctor` (resolved versions of the five `@earendil-works` packages, Node, git) | Phase 5 | Output pasted into a bug report identifies the tree. |
 | `ESPEC_RUNNING` lock-owner metadata and the non-TTY guard | Phase 5 | The refusal names `{ pid, startedAt, version }`; a non-TTY start fails typed instead of hanging. |
-| `prompts/` shipped as runtime assets (`MVP.md` §4 set) | Phase 5 | The packed tarball contains all four prompt files; `espec` runs from an installed prefix. |
+| `prompts/` shipped as runtime assets (`MVP.md` §4 set) | Phase 5 | The packed tarball contains all three prompt files; `espec` runs from an installed prefix. |
 | README install section: `npm i -g espec`, one line, plus the git-dev-path notes | same change | A newcomer installs from the README without asking. |
 | Release plumbing: first `npm publish`, and optionally the same tarball attached to a GitHub Release | Phase 5 | `npm i -g espec@<version>` works in a clean prefix; the fallback URL works if attached. |
 
