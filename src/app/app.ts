@@ -130,10 +130,11 @@ export async function runDashboard(session: AppSession): Promise<void> {
   const terminal = new ProcessTerminal();
   const tui: TUI = new TuiAltScreen(terminal);
 
-  const [rows, plans, entries] = await Promise.all([
+  const [rows, plans, entries, history] = await Promise.all([
     session.store.listJobRows(),
     session.store.listPlans(),
     session.store.listJobEntries(),
+    session.store.listHistory(),
   ]);
   const current = entries.at(-1);
   const planView = new PlanView({
@@ -143,6 +144,7 @@ export async function runDashboard(session: AppSession): Promise<void> {
   });
   const dashboard = new DashboardView({
     initialRows: rows,
+    initialHistory: history,
     bell: () => terminal.write("\u0007"),
     title: `espec · ${session.config.branch} · dashboard (ctrl+t plan)`,
   });
@@ -183,12 +185,14 @@ export async function runDashboard(session: AppSession): Promise<void> {
   };
 
   const refresh = async (): Promise<void> => {
-    const [nextRows, nextEntries, nextPlans] = await Promise.all([
+    const [nextRows, nextEntries, nextPlans, nextHistory] = await Promise.all([
       session.store.listJobRows(),
       session.store.listJobEntries(),
       session.store.listPlans(),
+      session.store.listHistory(),
     ]);
     dashboard.setRows(nextRows);
+    dashboard.setHistory(nextHistory);
     const live = nextEntries.at(-1);
     planView.setPlan(live?.plan ?? nextPlans.at(-1));
     planView.setGate(planGate(live?.job, session.config.specPaths));

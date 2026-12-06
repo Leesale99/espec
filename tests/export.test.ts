@@ -140,13 +140,17 @@ test("exporting twice is idempotent: the bundle is derived, never read back", as
   assert.equal(readFileSync(join(second.dir, "logs", "check-1.log"), "utf8"), firstLog);
   assert.deepEqual(JSON.parse(firstJson), proof);
 
-  // `getProof` is the only read path in src/, and only the writer names proof.json.
+  // `getProof` reads exist only in export, the log verb, the promote command,
+  // and the store; only the export writer names proof.json.
   const sources = sourcesUnder(SRC_DIR);
   const readers = sources
     .filter(({ source }) => /\bproof\.json\b|\bgetProof\b/.test(source))
     .map(({ file }) => file)
     .sort();
-  assert.deepEqual(readers, [join("export.ts"), join("runtime", "store.ts")].sort());
+  assert.deepEqual(
+    readers,
+    [join("app", "commands.ts"), join("cli.ts"), join("export.ts"), join("runtime", "store.ts")].sort(),
+  );
 
   // No other module builds the `.espec/export` destination.
   const bundleDirBuilders = sources

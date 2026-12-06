@@ -96,7 +96,12 @@ function assertNoImportsInto(file: string, source: string, forbidden: readonly s
 }
 
 test("git imports no workflow, operations, or app module", () => {
-  for (const { file, source } of sourcesUnder(join(SRC_DIR, "git"))) {
+  const sources = sourcesUnder(join(SRC_DIR, "git"));
+  assert.ok(
+    sources.some(({ file }) => file === join("git", "promote.ts")),
+    "the directory scan covers git/promote.ts too",
+  );
+  for (const { file, source } of sources) {
     assertNoImportsInto(file, source, ["workflow", "operations", "app"]);
   }
 });
@@ -109,7 +114,12 @@ test("execution agent and checks import no workflow, operations, or app module",
 });
 
 test("operations import no app or workflow module and write no phase", () => {
-  for (const file of [join("operations", "red.ts"), join("operations", "green.ts"), join("operations", "prove.ts")]) {
+  for (const file of [
+    join("operations", "red.ts"),
+    join("operations", "green.ts"),
+    join("operations", "prove.ts"),
+    join("operations", "promote.ts"),
+  ]) {
     const source = readFileSync(join(SRC_DIR, file), "utf8");
     assertNoImportsInto(file, source, ["app", "workflow"]);
     assert.ok(!/\.phase\s*=/.test(source), `${file} must not assign a phase`);
@@ -163,6 +173,39 @@ test("operations/prove.ts is the only module that imports git/verify.ts (MVP.md 
       if (!specifier.startsWith(".")) continue;
       if (relative(SRC_DIR, resolve(fromDir, specifier)) !== verify) continue;
       assert.equal(file, allowed, `${file} imports git/verify.ts; only operations/prove.ts may verify specs (dependency rule 4)`);
+    }
+  }
+});
+
+test("git/promote.ts is the only module that moves refs/heads/ (MVP.md §11, dependency rule 4)", () => {
+  const allowed = join("git", "promote.ts");
+  for (const { file, source } of sourcesUnder(SRC_DIR)) {
+    // The branch form only: git/capture.ts legitimately writes `refs/espec/` retention refs.
+    const code = withoutComments(source);
+    if (!/\bupdate-ref\b/.test(code) || !/refs\/heads\//.test(code)) continue;
+    assert.equal(
+      file,
+      allowed,
+      `${file} runs update-ref against refs/heads/; only git/promote.ts may move the branch (dependency rule 4)`,
+    );
+  }
+});
+
+test("operations/promote.ts is the only module that imports git/promote.ts (MVP.md §11, dependency rule 4)", () => {
+  const allowed = join("operations", "promote.ts");
+  const helper = join("git", "promote.ts");
+  for (const { file, source } of sourcesUnder(SRC_DIR)) {
+    // The package entry point re-exports the helper; a re-export is not a caller.
+    if (file === "index.ts") continue;
+    const fromDir = join(SRC_DIR, dirname(file));
+    for (const specifier of importSpecifiers(source)) {
+      if (!specifier.startsWith(".")) continue;
+      if (relative(SRC_DIR, resolve(fromDir, specifier)) !== helper) continue;
+      assert.equal(
+        file,
+        allowed,
+        `${file} imports git/promote.ts; only operations/promote.ts may promote (dependency rule 4)`,
+      );
     }
   }
 });

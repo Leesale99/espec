@@ -1,8 +1,8 @@
 /**
  * The sole job lifecycle writer (MVP.md §1, §11). This module creates the job
  * task, writes its `Job` checkpoint document, starts and waits for the RED stage
- * child, performs the host capture, sleeps on the spec-approval signal, and
- * writes the next phase.
+ * child, performs the host capture, sleeps on the spec-approval signal, sleeps on
+ * the promote signal, and writes the next phase.
  *
  * Everything durable is a small step derived from the checkpoint plus Git:
  *
@@ -14,12 +14,17 @@
  *   green/decide → persist captureAt (no checks.green: post-mvp)
  *   green/capture → candidate capture (no restrictTo); phase proving
  *   proving/prove → runProve; persist the Proof; phase proved | needs_human
+ *   proved/promote → match the promote signal; CAS the branch; phase done
+ *   needs_human → sleep on the retry key; a `/retry` re-runs red or green
  *
  * A kill mid-agent leaves no capture. A kill after checks but before capture
  * leaves `captureAt` committed; resume re-runs the capture step and
  * `git/capture.ts` recomputes the same commit and rewrites the ref. The
  * approval subject is persisted on the checkpoint at the spec gate, never
  * re-derived, because retries add attempts later.
+ *
+ * A retry never re-baselines and never re-resolves `refs/heads/<branch>`: the job
+ * input is immutable for its whole life, and attempts are only ever appended.
  */
 import { spawn } from "node:child_process";
 import { join, resolve } from "node:path";
@@ -31,6 +36,7 @@ import {
   defineTask,
   type Extension,
   type RunningTask,
+  type SignalKey,
   type TaskId,
   type TaskRuntime,
   type Tx,
@@ -38,7 +44,7 @@ import {
 
 import { CONFIG_FILE, loadConfig, type EspecConfig } from "../config.ts";
 import { ERROR_CODES, EspecError } from "../domain/errors.ts";
-import type { Attempt, Job, Plan } from "../domain/models.ts";
+import type { Attempt, Job, Plan, Proof } from "../domain/models.ts";
 import {
   AgentTask,
   buildGreenPrompt,
@@ -57,6 +63,7 @@ import {
   runGreenAgent,
   type GreenStageResult,
 } from "../operations/green.ts";
+import { validateAndPromote } from "../operations/promote.ts";
 import { runProve, writeProof } from "../operations/prove.ts";
 import {
   materializeRedStage,
@@ -64,8 +71,8 @@ import {
   runRedChecks,
   type RedStageResult,
 } from "../operations/red.ts";
-import { JOB_TASK_KIND, JobDoc, PlanDoc, type Store } from "../runtime/store.ts";
-import { specApproval } from "./signals.ts";
+import { JOB_TASK_KIND, JobDoc, PlanDoc, ProofDoc, type Store } from "../runtime/store.ts";
+import { promoteRequest, specApproval, stageRetry, type StageRetryPayload } from "./signals.ts";
 
 /** Task kinds installed by this module. The job kind is the one `/start` scans. */
 export const RED_STAGE_TASK_KIND = "espec.red";
@@ -276,7 +283,7 @@ interface JobInput {
 }
 
 type JobTaskPhase = "red" | "awaiting_spec" | "green" | "proving" | "proved" | "needs_human";
-type JobStep = "start" | "decide" | "capture" | "gate" | "prove" | "parked";
+type JobStep = "start" | "decide" | "capture" | "gate" | "prove" | "promote" | "parked";
 
 interface JobWork {
   readonly step: JobStep;
@@ -284,6 +291,8 @@ interface JobWork {
   readonly stageTaskId?: number;
   /** Persisted at the spec gate: the approval subject is never re-derived. */
   readonly specCommitOid?: string;
+  /** Persisted with the passed PROVE: names the sleep's single-use signal key. */
+  readonly proofId?: string;
 }
 
 type JobState =
@@ -299,6 +308,20 @@ type JobState =
   | { phase: "parked"; work?: JobWork };
 
 type JobRuntime = TaskRuntime<JobInput, JobState, null, object>;
+
+/**
+ * The PROVE id a job's current attempt set deterministically yields, e.g.
+ * `<jobId>-green-1` (MVP.md §3: derived from the checkpoint, never a clock).
+ * Shared with the commands so `/promote` names the key the workflow sleeps on.
+ */
+export function proofIdFor(job: Job): string {
+  return `${job.jobId}-green-${greenAttemptCount(job, job.attempts.length)}`;
+}
+
+/** GREEN attempts among the first `upTo` attempts: the ordinal of the latest one. */
+function greenAttemptCount(job: Job, upTo: number): number {
+  return job.attempts.slice(0, upTo).filter((attempt) => attempt.stage === "green").length;
+}
 
 /** The job lifecycle. Only this task writes the `Job` document. */
 export const JobTask = defineTask<JobInput, JobState, null>({
@@ -343,16 +366,33 @@ export const JobTask = defineTask<JobInput, JobState, null>({
       }
       return proveJob(task, runtime, context, work);
     },
-    proved: async (task, runtime, context) => park(task, runtime, context, task.state.checkpoint),
-    needs_human: async (task, runtime, context) => park(task, runtime, context, task.state.checkpoint),
+    proved: async (task, runtime, context) => {
+      const work = task.state.checkpoint.work;
+      if (work.step === "promote" && work.proofId !== undefined) {
+        return promoteProved(task, runtime, context, work, work.proofId);
+      }
+      // A checkpoint from before Phase 4 (`parked`/`prove`) parks forever, as it always did.
+      return park(task, runtime, context, task.state.checkpoint);
+    },
+    needs_human: async (task, runtime, context) =>
+      retryOrPark(task, runtime, context, task.state.checkpoint.work),
     parked: async (task, runtime, context) => park(task, runtime, context, task.state.checkpoint),
   },
-  abort: (task, runtime, context) =>
-    runtime.commit(async (tx) => {
-      const job = await draftJob(tx, task.id);
-      job.phase = "aborted";
+  // The only abort path. pi-durable aborts the tasks this one owns before the
+  // abort invocation runs, so a live stage child never outlives the job. The
+  // phase write is durable evidence only for the window before this commit's
+  // terminal transition retires the task-scoped `Job` document, so a legacy or
+  // absent checkpoint skips it and still ends the task `aborted`.
+  abort: async (task, runtime, context) => {
+    const existing = await runtime.snapshot(JobDoc, task.id, context);
+    await runtime.commit(async (tx) => {
+      if (existing !== undefined) {
+        const job = await draftJob(tx, task.id);
+        job.phase = "aborted";
+      }
       return { status: "terminal", outcome: { status: "aborted" } };
-    }, context),
+    }, context);
+  },
 });
 
 async function startRed(task: RunningJob, runtime: JobRuntime, context: Context): Promise<void> {
@@ -365,8 +405,10 @@ async function startRed(task: RunningJob, runtime: JobRuntime, context: Context)
   }
 
   const attemptIndex = job.attempts.length;
-  const attemptOrdinal = attemptIndex + 1;
-  const stageDir = join(runtimeState.projectDir, ".espec", "work", job.jobId, `red-${attemptOrdinal}`);
+  // The directory ordinal counts RED attempts, as GREEN counts its own, so a
+  // retry after GREEN cannot collide with an earlier RED directory.
+  const redOrdinal = job.attempts.filter((attempt) => attempt.stage === "red").length + 1;
+  const stageDir = join(runtimeState.projectDir, ".espec", "work", job.jobId, `red-${redOrdinal}`);
   const promptContext: PromptContext = {
     planId: job.planId,
     rev: job.rev,
@@ -394,7 +436,7 @@ async function startRed(task: RunningJob, runtime: JobRuntime, context: Context)
     const attempt: Attempt = {
       taskId: String(created),
       stage: "red",
-      dir: `.espec/work/${job.jobId}/red-${attemptOrdinal}`,
+      dir: `.espec/work/${job.jobId}/red-${redOrdinal}`,
     };
     draft.attempts.push(attempt);
     draft.phase = "red";
@@ -764,6 +806,13 @@ async function captureGreen(
   }
 
   const runtimeState = workflowRuntime();
+  const hooks = runtimeState.hooks;
+  if (hooks?.beforeCapture !== undefined) {
+    await hooks.beforeCapture(
+      { projectDir: runtimeState.projectDir, job, attempt },
+      runtime.signal,
+    );
+  }
 
   let oid: string;
   try {
@@ -835,10 +884,8 @@ async function proveJob(
   const runtimeState = workflowRuntime();
   const config = runtimeConfig();
   // Deterministic from the checkpoint: never a clock, never a random id.
-  const greenOrdinal = job.attempts
-    .slice(0, attemptIndex + 1)
-    .filter((entry) => entry.stage === "green").length;
-  const proofId = `${job.jobId}-green-${greenOrdinal}`;
+  const greenOrdinal = greenAttemptCount(job, attemptIndex + 1);
+  const proofId = proofIdFor(job);
   const workDir = resolve(runtimeState.projectDir, ".espec", "work", job.jobId, `prove-${greenOrdinal}`);
   const logDir = resolve(runtimeState.projectDir, ".espec", "logs", `prove-${proofId}`);
 
@@ -857,9 +904,13 @@ async function proveJob(
 
   const passed = result.proof.verdict === "passed";
   // The Proof is persisted for both verdicts (MVP.md §8); only this file writes the phase.
+  // A passed proof sleeps on the promote request keyed by the proof it just wrote:
+  // an early `/promote` is kept and wakes that sleep at once.
   const checkpoint: JobState = passed
-    ? { phase: "proved", work: { step: "parked", attemptIndex } }
-    : { phase: "needs_human", work: { step: "parked", attemptIndex } };
+    ? { phase: "proved", work: { step: "promote", attemptIndex, specCommitOid: work.specCommitOid, proofId } }
+    : // The approved spec commit survives the park, so `/retry green` re-runs GREEN
+      // against it instead of re-deriving one from a later RED attempt.
+      { phase: "needs_human", work: parkedWork(work) };
 
   await runtime.commit(async (tx) => {
     await writeProof(tx, result.proof);
@@ -868,9 +919,75 @@ async function proveJob(
     draft.reason = passed ? undefined : oneLine(result.reason ?? "PROVE failed");
     return {
       status: "sleeping",
+      // A failed PROVE parks retryable; a passed one waits for its promote request.
+      signals: passed ? [promoteRequest.key(proofId)] : retryKeys(draft),
       until: runtime.now() + PARK_MS,
       checkpoint,
     };
+  }, context);
+}
+
+/**
+ * Sleep on the promote request, then validate it against the persisted `Proof` and
+ * move the branch. Any refusal is a human problem: `needs_human` with one reason
+ * line and a sleep that waits on nothing, so the same signal cannot be replayed.
+ */
+async function promoteProved(
+  task: RunningJob,
+  runtime: JobRuntime,
+  context: Context,
+  work: JobWork,
+  proofId: string,
+): Promise<void> {
+  const state = await runtime.readSignal(promoteRequest, proofId, context);
+  if (state === undefined) {
+    // Nothing woke us: wait again on the same, still unconsumed key.
+    await runtime.commit(
+      () => ({
+        status: "sleeping",
+        signals: [promoteRequest.key(proofId)],
+        until: runtime.now() + PARK_MS,
+        checkpoint: { phase: "proved", work },
+      }),
+      context,
+    );
+    return;
+  }
+  if (state.kind === "expired") {
+    // The wait's deadline came first (a parked phase re-parks); an expired key
+    // cannot be waited on again, so this sleep lists none.
+    await runtime.commit(
+      () => ({
+        status: "sleeping",
+        until: runtime.now() + PARK_MS,
+        checkpoint: { phase: "proved", work },
+      }),
+      context,
+    );
+    return;
+  }
+
+  const job = await readJob(runtime, task.id, context);
+  const proof = (await runtime.snapshot(ProofDoc, job.jobId, context)) as unknown as Proof | undefined;
+
+  try {
+    await validateAndPromote({
+      proof,
+      request: { proofId, candidateOid: state.value.candidateOid },
+      branch: runtimeConfig().branch,
+      repo: workflowRuntime().projectDir,
+    });
+  } catch (error) {
+    if (!(error instanceof EspecError)) throw error;
+    await parkNeedsHuman(task, runtime, context, work, `${error.code}: ${error.message}`);
+    return;
+  }
+
+  // The branch moved: the phase write and the terminal transition share one commit.
+  await runtime.commit(async (tx) => {
+    const draft = await draftJob(tx, task.id);
+    draft.phase = "done";
+    return { status: "terminal", outcome: { status: "completed", result: null } };
   }, context);
 }
 
@@ -905,13 +1022,156 @@ async function parkNeedsHuman(
     mutate?.(draft);
     return {
       status: "sleeping",
+      signals: retryKeys(draft),
       until: runtime.now() + PARK_MS,
+      checkpoint: { phase: "needs_human", work: parkedWork(work) },
+    };
+  }, context);
+}
+
+/**
+ * The retry key a park sleeps on: the last attempt's task id. A retry appends a new
+ * attempt, so its next park lists a different, unused key: the key is single-use and
+ * a park can only be retried once. No attempt yet: no key, so time alone wakes it.
+ */
+function retryKeys(job: Job): readonly SignalKey<StageRetryPayload>[] {
+  const lastAttempt = job.attempts.at(-1);
+  return lastAttempt === undefined ? [] : [stageRetry.key(lastAttempt.taskId)];
+}
+
+/** The checkpoint work a park keeps: its index and the approved spec commit, never a proof id. */
+function parkedWork(work: JobWork): JobWork {
+  return {
+    step: "parked",
+    ...(work.attemptIndex === undefined ? {} : { attemptIndex: work.attemptIndex }),
+    ...(work.specCommitOid === undefined ? {} : { specCommitOid: work.specCommitOid }),
+  };
+}
+
+/** What a delivered retry payload asks for, or why it is refused. */
+type RetryDecision =
+  | { readonly kind: "retry-red" }
+  | { readonly kind: "retry-green"; readonly specCommitOid: string }
+  | { readonly kind: "reject"; readonly reason: string };
+
+/**
+ * Validate a retry payload against the job. `/retry` validates too; this is the
+ * second gate, so a hand-rolled signal cannot move a job where the loop cannot
+ * carry it (a GREEN retry with no approved spec, or one before any GREEN ran).
+ */
+function decideRetry(payload: StageRetryPayload, job: Job, work: JobWork): RetryDecision {
+  const stage: unknown = payload.stage;
+  if (stage !== "red" && stage !== "green") {
+    return { kind: "reject", reason: `retry rejected: unknown stage ${JSON.stringify(stage)}` };
+  }
+  if (stage === "red") return { kind: "retry-red" };
+  if (!job.attempts.some((attempt) => attempt.stage === "green")) {
+    return { kind: "reject", reason: "retry rejected: no GREEN attempt to retry" };
+  }
+  const specCommitOid = work.specCommitOid;
+  if (specCommitOid === undefined) {
+    return { kind: "reject", reason: "retry rejected: no approved spec" };
+  }
+  return { kind: "retry-green", specCommitOid };
+}
+
+/**
+ * A refused retry is a human problem, parked on time only. The wake consumed the
+ * retry key, so the decision is spent: the checkpoint drops `attemptIndex`, and a
+ * later time wake (the key still holds its value) takes the plain park instead of
+ * replaying it. `/abort` is the remaining exit.
+ */
+async function rejectRetry(
+  task: RunningJob,
+  runtime: JobRuntime,
+  context: Context,
+  reason: string,
+): Promise<void> {
+  await runtime.commit(async (tx) => {
+    const draft = await draftJob(tx, task.id);
+    draft.phase = "needs_human";
+    draft.reason = oneLine(reason);
+    return {
+      status: "sleeping",
+      until: runtime.now() + PARK_MS,
+      checkpoint: { phase: "needs_human", work: { step: "parked" } },
+    };
+  }, context);
+}
+
+/**
+ * The `needs_human` handler. A retryable park sleeps on the retry key named by the
+ * last attempt; the wake either re-runs a stage or refuses and spends the decision.
+ * A park with no attempt index has nothing to retry (or already decided), and stays
+ * the plain time-only park it always was.
+ */
+async function retryOrPark(
+  task: RunningJob,
+  runtime: JobRuntime,
+  context: Context,
+  work: JobWork | undefined,
+): Promise<void> {
+  const job = await readJob(runtime, task.id, context);
+  const lastAttempt = job.attempts.at(-1);
+  if (work === undefined || work.attemptIndex === undefined || lastAttempt === undefined) {
+    await park(task, runtime, context, task.state.checkpoint);
+    return;
+  }
+
+  const state = await runtime.readSignal(stageRetry, lastAttempt.taskId, context);
+  if (state === undefined) {
+    // Nothing woke us: wait again on the same, still unconsumed key.
+    await runtime.commit(
+      () => ({
+        status: "sleeping",
+        signals: [stageRetry.key(lastAttempt.taskId)],
+        until: runtime.now() + PARK_MS,
+        checkpoint: { phase: "needs_human", work },
+      }),
+      context,
+    );
+    return;
+  }
+  if (state.kind === "expired") {
+    // The park's deadline came first; an expired key cannot be waited on again
+    // (`checkSleep` throws), so this sleep lists none and only time wakes it.
+    await runtime.commit(
+      () => ({
+        status: "sleeping",
+        until: runtime.now() + PARK_MS,
+        checkpoint: { phase: "needs_human", work },
+      }),
+      context,
+    );
+    return;
+  }
+
+  const decision = decideRetry(state.value, job, work);
+  if (decision.kind === "reject") {
+    await rejectRetry(task, runtime, context, decision.reason);
+    return;
+  }
+
+  const note = typeof state.value.note === "string" && state.value.note.length > 0 ? state.value.note : undefined;
+  await runtime.commit(async (tx) => {
+    const draft = await draftJob(tx, task.id);
+    draft.reason = undefined;
+    if (note !== undefined) draft.note = oneLine(note);
+    // The index the new attempt will occupy: attempts are add-only.
+    const attemptIndex = draft.attempts.length;
+    if (decision.kind === "retry-red") {
+      draft.phase = "red";
+      return {
+        status: "running",
+        checkpoint: { phase: "red", work: { step: "start", attemptIndex } },
+      };
+    }
+    draft.phase = "green";
+    return {
+      status: "running",
       checkpoint: {
-        phase: "needs_human",
-        work: {
-          step: "parked",
-          ...(work.attemptIndex === undefined ? {} : { attemptIndex: work.attemptIndex }),
-        },
+        phase: "green",
+        work: { step: "start", attemptIndex, specCommitOid: decision.specCommitOid },
       },
     };
   }, context);

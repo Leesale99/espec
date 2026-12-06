@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { Harness } from "@earendil-works/pi-durable";
+
 import { runApp } from "../src/app/app.ts";
 import {
   dispatchCommand,
@@ -11,8 +14,11 @@ import {
   type HostCommand,
 } from "../src/app/commands.ts";
 import type { PlanTurn } from "../src/app/views/plan.ts";
+import type { Attempt, Job } from "../src/domain/models.ts";
 import { buildPlanPrompt, loadPrompt, parseModel, type ConversationAgent } from "../src/execution/agent.ts";
-import { openStore, type JobEntry, type Store } from "../src/runtime/store.ts";
+import { JobDoc, openStore, type JobEntry, type Store } from "../src/runtime/store.ts";
+import { proofIdFor, startJob } from "../src/workflow/job.ts";
+import { promoteRequest, specApproval, stageRetry } from "../src/workflow/signals.ts";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -20,8 +26,13 @@ import {
   defaultWorkflowConfig,
   fakeAgent,
   prepareProject,
+  refOid,
+  seedPlan,
+  sendSpecApproval,
   waitForJobPhase,
+  waitForProof,
   writeInStage,
+  type GitProject,
 } from "./helpers/workflow.ts";
 import { tempProject } from "./helpers/project.ts";
 
@@ -368,4 +379,222 @@ test("M1 demo: plan → /start → RED → checks.red → capture → awaiting_s
   assert.deepEqual(stageCalls, ["red", "green"], "the M2 loop runs GREEN after /approve");
   assert.ok(startedTaskId > 0);
   assert.equal(liveEntry?.job.phase, "awaiting_spec");
+});
+
+/* -------------------------------------------------------------------------- */
+/* §6 structural: the Phase 4 host commands                                   */
+/* -------------------------------------------------------------------------- */
+
+const FAIL = [process.execPath, "-e", "process.exit(1)"];
+
+interface HarnessSpy {
+  readonly harness: Harness;
+  readonly signals: { readonly token: unknown; readonly key: string; readonly value: unknown }[];
+  readonly aborted: number[];
+}
+
+/**
+ * Wrap the real harness and observe the two verbs a command may use: `signal`
+ * (deliver one decision) and `abortTask` (ask the harness to abort). The wrapper
+ * records and answers, but never delivers, so a command's own writes — if any —
+ * are the only ones observable after it returns.
+ */
+function spyHarness(harness: Harness): HarnessSpy {
+  const signals: { token: unknown; key: string; value: unknown }[] = [];
+  const aborted: number[] = [];
+  const proxy = new Proxy(harness, {
+    get(target, property) {
+      if (property === "signal") {
+        return async (_taskId: unknown, token: unknown, key: string, value: unknown) => {
+          signals.push({ token, key, value });
+          return "delivered";
+        };
+      }
+      if (property === "abortTask") {
+        return async (taskId: unknown) => {
+          aborted.push(Number(taskId));
+          return "marked";
+        };
+      }
+      const value: unknown = Reflect.get(target, property, target);
+      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+    },
+  });
+  return { harness: proxy as Harness, signals, aborted };
+}
+
+/** What a command may never change: the checkpoint, the session Proof, and the branch. */
+async function durableState(store: Store, projectDir: string, taskId: number, jobId: string) {
+  return {
+    checkpoint: await store.harness.snapshot(JobDoc, taskId as never, BACKGROUND_CONTEXT),
+    proof: await store.getProof(jobId),
+    branch: refOid(projectDir, "refs/heads/main"),
+  };
+}
+
+async function openWorkflowForCommands(
+  t: TestContext,
+  config = defaultWorkflowConfig(),
+): Promise<{ project: GitProject; store: Store; planId: string }> {
+  const project = prepareProject(t, config);
+  const store = await openStore({ projectDir: project.dir });
+  t.after(async () => {
+    await store.close().catch(() => undefined);
+  });
+  const plan = await seedPlan(store, { planId: "plan-commands" });
+  return { project, store, planId: plan.planId };
+}
+
+/** The RED-only agent the approval test needs: one spec write, then stop. */
+function redOnlyAgent() {
+  return fakeAgent((request) => {
+    writeInStage(request, "spec/one.md", "one\n");
+    return "RED wrote the spec";
+  });
+}
+
+test("§6 structural: no host command path submits editor text to a model", async (t) => {
+  const { dir, store } = await openForCommands(t);
+  const hostCommands = [
+    "/commit plan ship one slice",
+    "/start",
+    "/start plan-1",
+    "/approve",
+    "/approve abc123",
+    "/promote",
+    "/promote abc123",
+    "/retry red",
+    "/retry green --note try again",
+    "/abort",
+  ];
+
+  const spy = spyHarness(store.harness);
+
+  for (const input of hostCommands) {
+    let submits = 0;
+    let dispatches = 0;
+    const route = await routeEditorText(input, {
+      async dispatch(command): Promise<CommandResult> {
+        dispatches++;
+        return dispatchCommand(
+          command,
+          runtime(dir, { ...store, harness: spy.harness }, { agents: fakeAgent(() => "never a model") }),
+        );
+      },
+      async submitPlan(): Promise<string> {
+        submits++;
+        return "model answer";
+      },
+    });
+
+    assert.equal(route.kind, "command", `${input} must be a command`);
+    assert.equal(submits, 0, `${input} must not reach the model`);
+    assert.equal(dispatches, 1, `${input} must reach the dispatcher`);
+    // Nothing here is a signal-only command with a live job: `/commit plan` and
+    // `/start` never signal or abort, and the rest have nothing to act on.
+    assert.deepEqual(spy.signals, [], `${input} must not deliver a signal`);
+    assert.deepEqual(spy.aborted, [], `${input} must not abort a task`);
+  }
+});
+
+test("§6 structural: signal-only commands deliver one signal and write nothing else", async (t) => {
+  await t.test("/approve delivers the spec approval for the attempt key", async (t) => {
+    const { project, store, planId } = await openWorkflowForCommands(t);
+    const started = await startJob(store, planId, { agents: redOnlyAgent() });
+    const waiting = (await waitForJobPhase(store, started.taskId, "awaiting_spec")) as unknown as Job;
+    const attempt = waiting.attempts[0];
+    assert.ok(attempt !== undefined);
+
+    const before = await durableState(store, project.dir, started.taskId, waiting.jobId);
+    const spy = spyHarness(store.harness);
+    const result = await dispatchCommand(
+      { kind: "approve" },
+      runtime(project.dir, { ...store, harness: spy.harness }),
+    );
+
+    assert.equal(result.notice, `spec approval delivered for ${waiting.jobId} attempt ${attempt.taskId}`);
+    assert.deepEqual(spy.aborted, [], "/approve never aborts");
+    assert.equal(spy.signals.length, 1, "/approve delivers exactly one signal");
+    const call = spy.signals[0];
+    assert.equal(call?.token, specApproval);
+    assert.equal(call?.key, attempt.taskId, "keyed by the RED attempt's task id");
+    assert.deepEqual(call?.value, { specCommitOid: attempt.capturedOid });
+    assert.deepEqual(await durableState(store, project.dir, started.taskId, waiting.jobId), before);
+  });
+
+  await t.test("/promote delivers the promote request for the proof key", async (t) => {
+    const { project, store, planId } = await openWorkflowForCommands(t);
+    const agents = fakeAgent((request) => {
+      if (request.role === "red") {
+        writeInStage(request, "spec/new-spec.md", "new spec\n");
+        return "RED wrote the spec";
+      }
+      writeInStage(request, "src/impl.ts", "export const impl = 1;\n");
+      return "GREEN implemented it";
+    });
+    const started = await startJob(store, planId, { agents });
+    const waiting = (await waitForJobPhase(store, started.taskId, "awaiting_spec")) as unknown as Job;
+    const red = waiting.attempts[0] as Attempt;
+    await sendSpecApproval(store, started.taskId, { taskId: red.taskId, capturedOid: String(red.capturedOid) });
+    const proved = (await waitForJobPhase(store, started.taskId, "proved")) as unknown as Job;
+    const proof = await waitForProof(store, proved.jobId);
+
+    const before = await durableState(store, project.dir, started.taskId, proved.jobId);
+    assert.equal(before.branch, project.baselineOid, "the command runs before the workflow wakes");
+
+    const spy = spyHarness(store.harness);
+    const result = await dispatchCommand(
+      { kind: "promote" },
+      runtime(project.dir, { ...store, harness: spy.harness }),
+    );
+
+    assert.equal(result.notice, `promote delivered for ${proved.jobId} proof ${proofIdFor(proved)}`);
+    assert.deepEqual(spy.aborted, [], "/promote never aborts");
+    assert.equal(spy.signals.length, 1, "/promote delivers exactly one signal");
+    const call = spy.signals[0];
+    assert.equal(call?.token, promoteRequest);
+    assert.equal(call?.key, proof.proofId, "keyed by the proof id, the sleep's single-use key");
+    assert.deepEqual(call?.value, { candidateOid: proof.candidateOid });
+    assert.deepEqual(await durableState(store, project.dir, started.taskId, proved.jobId), before);
+  });
+
+  await t.test("/retry delivers the stage retry for the failed attempt key", async (t) => {
+    const config = defaultWorkflowConfig({ checks: { red: [FAIL], prove: [[process.execPath, "-e", "process.exit(0)"]] } });
+    const { project, store, planId } = await openWorkflowForCommands(t, config);
+    const started = await startJob(store, planId, { agents: redOnlyAgent() });
+    const parked = (await waitForJobPhase(store, started.taskId, "needs_human")) as unknown as Job;
+    const failed = parked.attempts.at(-1);
+    assert.ok(failed !== undefined);
+
+    const before = await durableState(store, project.dir, started.taskId, parked.jobId);
+    const spy = spyHarness(store.harness);
+    const result = await dispatchCommand(
+      { kind: "retry", stage: "red", note: "tighten the spec" },
+      runtime(project.dir, { ...store, harness: spy.harness }),
+    );
+
+    assert.equal(result.notice, `retry delivered for ${parked.jobId} attempt ${failed.taskId}`);
+    assert.deepEqual(spy.aborted, [], "/retry never aborts");
+    assert.equal(spy.signals.length, 1, "/retry delivers exactly one signal");
+    const call = spy.signals[0];
+    assert.equal(call?.token, stageRetry);
+    assert.equal(call?.key, failed.taskId, "keyed by the failed attempt's task id");
+    assert.deepEqual(call?.value, { stage: "red", note: "tighten the spec" });
+    assert.deepEqual(await durableState(store, project.dir, started.taskId, parked.jobId), before);
+  });
+
+  await t.test("/abort asks the harness to abort and never signals", async (t) => {
+    const { project, store, planId } = await openWorkflowForCommands(t);
+    const started = await startJob(store, planId, { agents: redOnlyAgent() });
+    const waiting = (await waitForJobPhase(store, started.taskId, "awaiting_spec")) as unknown as Job;
+
+    const before = await durableState(store, project.dir, started.taskId, waiting.jobId);
+    const spy = spyHarness(store.harness);
+    const result = await dispatchCommand({ kind: "abort" }, runtime(project.dir, { ...store, harness: spy.harness }));
+
+    assert.equal(result.notice, `abort marked for job ${waiting.jobId}`);
+    assert.deepEqual(spy.signals, [], "/abort never delivers a signal");
+    assert.deepEqual(spy.aborted, [started.taskId], "/abort asks the harness to abort the job task");
+    assert.deepEqual(await durableState(store, project.dir, started.taskId, waiting.jobId), before);
+  });
 });

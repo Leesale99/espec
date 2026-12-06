@@ -12,7 +12,7 @@ import type { TestContext } from "node:test";
 import { EspecError } from "../src/domain/errors.ts";
 import { capture } from "../src/git/capture.ts";
 import type { CaptureSpec } from "../src/git/capture.ts";
-import { materialize } from "../src/git/materialize.ts";
+import { changedPaths, materialize } from "../src/git/materialize.ts";
 import { tempProject } from "./helpers/project.ts";
 
 /** Fixed fixture dates so baseline commits are byte-identical across repos. */
@@ -286,4 +286,43 @@ test("capture skips .git, .espec and node_modules at any depth", async (t) => {
   for (const path of treeFiles(repo.dir, result.oid)) {
     assert.doesNotMatch(path, /(^|\/)(\.git|\.espec|node_modules)(\/|$)/, `${path} must not be captured`);
   }
+});
+
+test("changedPaths lists added, modified and deleted files in git order", async (t) => {
+  const repo = makeRepo(t);
+  writeFileSync(join(repo.dir, "README.md"), "# demo\nchanged\n");
+  writeFileSync(join(repo.dir, "notes.md"), "added\n");
+  writeFileSync(join(repo.dir, "src", "new.ts"), "export const extra = 1;\n");
+  git(repo.dir, ["rm", "-q", "src/app.ts"]);
+  git(repo.dir, ["add", "-A"]);
+  git(repo.dir, ["commit", "-q", "-m", "second"]);
+  const second = git(repo.dir, ["rev-parse", "HEAD"]);
+
+  assert.deepEqual(await changedPaths(repo.baseline, second, { repo: repo.dir }), [
+    "README.md",
+    "notes.md",
+    "src/app.ts",
+    "src/new.ts",
+  ]);
+});
+
+test("changedPaths returns an empty list for identical OIDs", async (t) => {
+  const repo = makeRepo(t);
+
+  assert.deepEqual(await changedPaths(repo.baseline, repo.baseline, { repo: repo.dir }), []);
+});
+
+test("changedPaths fails NOT_FOUND with git's stderr for an unknown OID", async (t) => {
+  const repo = makeRepo(t);
+  const missing = "f".repeat(40);
+
+  await assert.rejects(
+    () => changedPaths(missing, repo.baseline, { repo: repo.dir }),
+    (error: unknown) => {
+      assert.ok(error instanceof EspecError, `expected EspecError, got ${String(error)}`);
+      assert.equal(error.code, "NOT_FOUND");
+      assert.match(error.message, /bad object f{40}/);
+      return true;
+    },
+  );
 });

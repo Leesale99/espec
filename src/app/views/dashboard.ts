@@ -9,13 +9,19 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 
 import type { Job, Attempt } from "../../domain/models.ts";
 import { needsHuman } from "../../domain/phase.ts";
-import type { JobRow } from "../../runtime/store.ts";
+import type { JobHistoryRow, JobRow } from "../../runtime/store.ts";
 
 const DEFAULT_BELL_DEBOUNCE_MS = 5_000;
 
 /** `jobId · phase · attempts` (MVP.md §9). */
 export function formatJobRow(job: Job): string {
   return `${job.jobId} · ${job.phase} · ${job.attempts.length}`;
+}
+
+/** `jobId · status`, plus the proof when the job produced one. */
+export function formatHistoryRow(row: JobHistoryRow): string {
+  const base = `${row.jobId} · ${row.status}`;
+  return row.proof === undefined ? base : `${base} · proof ${row.proof.proofId} ${row.proof.verdict}`;
 }
 
 /** The latest attempt, or undefined when the job has none. */
@@ -39,7 +45,7 @@ export function attentionBanner(jobs: readonly Job[]): string | undefined {
 
 /** The detail pane lines for one row; fields with no value are stated honestly. */
 export function jobDetailLines(row: JobRow): string[] {
-  const { job, plan } = row;
+  const { job, plan, proof } = row;
   const attempt = latestAttempt(job);
   const lines = [
     `plan: ${plan === undefined ? `(plan ${job.planId} rev ${job.rev})` : plan.goal}`,
@@ -50,8 +56,7 @@ export function jobDetailLines(row: JobRow): string[] {
 
   if (job.note !== undefined) lines.push(`note: ${job.note}`);
   if (job.reason !== undefined) lines.push(`reason: ${job.reason}`);
-  // Phase 1 has no Proof read path yet; a fake job has none, and saying so is honest.
-  lines.push("proof: none");
+  lines.push(proof === undefined ? "proof: none" : `proof: ${proof.proofId} ${proof.verdict}`);
   return lines;
 }
 
@@ -84,6 +89,7 @@ export class AttentionBell {
 
 export interface DashboardOptions {
   readonly initialRows?: readonly JobRow[];
+  readonly initialHistory?: readonly JobHistoryRow[];
   readonly bell?: () => void;
   readonly now?: () => number;
   readonly bellDebounceMs?: number;
@@ -93,6 +99,7 @@ export interface DashboardOptions {
 /** Alt-screen dashboard component: rows, one attention banner, one detail pane. */
 export class DashboardView implements Component {
   private rows: readonly JobRow[];
+  private history: readonly JobHistoryRow[];
   private selected = 0;
   private notice: string | undefined;
   private readonly bell: AttentionBell;
@@ -101,6 +108,7 @@ export class DashboardView implements Component {
 
   constructor(options: DashboardOptions = {}) {
     this.rows = options.initialRows ?? [];
+    this.history = options.initialHistory ?? [];
     this.ring = options.bell;
     this.title = options.title ?? "espec · dashboard";
     this.bell = new AttentionBell(options.now, options.bellDebounceMs);
@@ -115,6 +123,14 @@ export class DashboardView implements Component {
 
   getRows(): readonly JobRow[] {
     return this.rows;
+  }
+
+  setHistory(rows: readonly JobHistoryRow[]): void {
+    this.history = rows;
+  }
+
+  getHistory(): readonly JobHistoryRow[] {
+    return this.history;
   }
 
   selectedRow(): JobRow | undefined {
@@ -149,6 +165,13 @@ export class DashboardView implements Component {
         const marker = index === this.selected ? ">" : " ";
         lines.push(`${marker} ${formatJobRow(row.job)}`);
       }
+    }
+
+    lines.push("", "history");
+    if (this.history.length === 0) {
+      lines.push("  (no history)");
+    } else {
+      for (const row of this.history) lines.push(`  ${formatHistoryRow(row)}`);
     }
 
     const selected = this.selectedRow();

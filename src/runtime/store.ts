@@ -103,16 +103,35 @@ export const ProofDoc = defineDocFamily<JsonDoc, string>({
   checkpointWhen: () => true,
 });
 
-/** One dashboard row: the live checkpoint plus the plan it references, when present. */
+/** One dashboard row: the live checkpoint plus the plan and proof it references, when present. */
 export interface JobRow {
   readonly job: Job;
   readonly plan?: Plan;
+  readonly proof?: Proof;
 }
 
 /** A live job checkpoint with the task record id the signals are keyed against. */
 export interface JobEntry extends JobRow {
   readonly taskId: TaskId<null>;
   readonly status: string;
+}
+
+/**
+ * One settled job, rebuilt from its `espec.job` task record after the task-scoped
+ * `Job` document has retired. Only the task record's immutable input, status,
+ * timestamps, and the session `Proof` are available; `dir`, `note`, `reason`, and
+ * `attempts` are gone with the checkpoint and are never invented here.
+ */
+export interface JobHistoryRow {
+  readonly jobId: string;
+  /** `outcome.status` for a settled task; `state.status` while it is still live. */
+  readonly status: string;
+  readonly planId?: string;
+  readonly rev?: number;
+  readonly baselineOid?: string;
+  readonly startedAt?: string | number;
+  readonly endedAt?: string | number;
+  readonly proof?: Proof;
 }
 
 /** The read surface both open modes share. */
@@ -125,6 +144,8 @@ export interface ReadStore {
   listJobs(): Promise<Job[]>;
   listJobRows(): Promise<JobRow[]>;
   listJobEntries(): Promise<JobEntry[]>;
+  /** Terminal job tasks, rebuilt without their retired `Job` checkpoint. */
+  listHistory(): Promise<JobHistoryRow[]>;
   /** The most recent live job checkpoint, or undefined when no job is live. */
   currentJob(): Promise<JobEntry | undefined>;
   getPlan(planId: string): Promise<Plan | undefined>;
@@ -219,6 +240,9 @@ async function openAt(projectDir: string, dir: string, readOnly: boolean): Promi
     async listJobEntries() {
       return listJobEntries(harness, storage);
     },
+    async listHistory() {
+      return listHistory(harness, storage);
+    },
     async currentJob() {
       const entries = await listJobEntries(harness, storage);
       return entries.at(-1);
@@ -259,7 +283,12 @@ async function listJobEntries(harness: Harness, storage: Storage): Promise<JobEn
       if (job === undefined) continue;
 
       const plan = job.planId.length === 0 ? undefined : await readPlan(harness, job.planId);
-      const row = plan === undefined ? { job } : { job, plan };
+      const proof = await readProof(harness, job.jobId);
+      const row = {
+        job,
+        ...(plan === undefined ? {} : { plan }),
+        ...(proof === undefined ? {} : { proof }),
+      };
       rows.push({ ...row, taskId: task.id as TaskId<null>, status: task.state.status });
     }
 
@@ -267,6 +296,57 @@ async function listJobEntries(harness: Harness, storage: Storage): Promise<JobEn
   } while (cursor !== undefined);
 
   return rows;
+}
+
+async function listHistory(harness: Harness, storage: Storage): Promise<JobHistoryRow[]> {
+  const rows: JobHistoryRow[] = [];
+  let cursor: Awaited<ReturnType<Storage["scanTasks"]>>["next"];
+
+  do {
+    const page = await storage.scanTasks({ kind: JOB_TASK_KIND, order: "ascending" }, 100, cursor, BACKGROUND_CONTEXT);
+
+    for (const task of page.items) {
+      if (task.state.status !== "terminal") continue;
+
+      const jobId = String(task.id);
+      const input = historyInput(task.input);
+      const proof = await readProof(harness, jobId);
+      rows.push({
+        jobId,
+        status: task.state.outcome.status,
+        ...(input.planId === undefined ? {} : { planId: input.planId }),
+        ...(input.rev === undefined ? {} : { rev: input.rev }),
+        ...(input.baselineOid === undefined ? {} : { baselineOid: input.baselineOid }),
+        ...(task.startedAt === undefined ? {} : { startedAt: task.startedAt }),
+        ...(task.endedAt === undefined ? {} : { endedAt: task.endedAt }),
+        ...(proof === undefined ? {} : { proof }),
+      });
+    }
+
+    cursor = page.next;
+  } while (cursor !== undefined);
+
+  return rows;
+}
+
+interface JobHistoryInput {
+  readonly planId?: string;
+  readonly rev?: number;
+  readonly baselineOid?: string;
+}
+
+/** Read the job task input defensively: history never invents a field it cannot see. */
+function historyInput(value: JsonValue): JobHistoryInput {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
+  const record = value as Record<string, JsonValue>;
+  const planId = record.planId;
+  const rev = record.rev;
+  const baselineOid = record.baselineOid;
+  return {
+    ...(typeof planId === "string" ? { planId } : {}),
+    ...(typeof rev === "number" ? { rev } : {}),
+    ...(typeof baselineOid === "string" ? { baselineOid } : {}),
+  };
 }
 
 async function readJob(harness: Harness, taskId: TaskId): Promise<Job | undefined> {

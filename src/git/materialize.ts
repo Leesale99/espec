@@ -6,6 +6,9 @@
  * `overlay` shares the same plumbing for PROVE (MVP.md §8 step 2): one path at a
  * time from the approved spec commit, extracted over an existing candidate dir.
  *
+ * `changedPaths` is the read-only counterpart: the name-only diff between two
+ * commits that `espec log` prints beside the live writer (MVP.md §9).
+ *
  * Everything here is async so the writer lock's `update` heartbeat is never
  * starved by archiving (MVP.md §9). Git mechanics only: no workflow, operations
  * or app imports (dependency rule 2).
@@ -14,6 +17,9 @@ import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { mkdir, rm } from "node:fs/promises";
 import { resolve, sep } from "node:path";
+
+import { ERROR_CODES, EspecError } from "../domain/errors.ts";
+import { cleanGitEnv } from "./env.ts";
 
 export interface MaterializeOptions {
   /** Paths (files or directories) to delete after extraction, e.g. `specPaths`. */
@@ -24,6 +30,11 @@ export interface MaterializeOptions {
 
 export interface OverlayOptions {
   /** Repository holding the overlay commit; defaults to the process cwd. */
+  readonly repo?: string;
+}
+
+export interface ChangedPathsOptions {
+  /** Repository holding both commits; defaults to the process cwd. */
   readonly repo?: string;
 }
 
@@ -64,6 +75,25 @@ export async function overlay(
     if (trimmed.length === 0) continue;
     await archiveInto(oid, repo, target, [trimmed]);
   }
+}
+
+/**
+ * The added, modified and deleted paths between two commits, name-only and in
+ * git's own order. Read-only: it touches no ref, index or worktree, so it is
+ * safe beside a live writer. A commit git cannot read (pruned, never captured)
+ * is `NOT_FOUND` carrying git's own stderr.
+ */
+export async function changedPaths(
+  fromOid: string,
+  toOid: string,
+  opts: ChangedPathsOptions = {},
+): Promise<string[]> {
+  const repo = opts.repo ?? process.cwd();
+  const stdout = await runGit(["diff", "--name-only", "--no-renames", fromOid, toOid], repo);
+  return stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
 }
 
 /**
@@ -131,6 +161,44 @@ function collect(child: ChildProcess): Promise<SpawnOutcome> {
     });
     child.once("close", (code: number | null, signal: NodeJS.Signals | null) => {
       resolve({ code, signal, stderr });
+    });
+  });
+}
+
+/** Run one read-only git command, returning stdout; a non-zero exit is NOT_FOUND. */
+function runGit(args: readonly string[], repo: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", [...args], {
+      cwd: repo,
+      env: cleanGitEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    child.once("error", (error: Error) => {
+      reject(
+        new EspecError(ERROR_CODES.notFound, `cannot run git ${args[0] ?? ""}: ${error.message}`, error),
+      );
+    });
+    child.once("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      if (code === 0) {
+        resolve(stdout);
+        return;
+      }
+      const detail = stderr.trim().length > 0 ? stderr.trim() : `exit ${String(code)}`;
+      reject(
+        new EspecError(
+          ERROR_CODES.notFound,
+          `git ${args.join(" ")} failed in ${repo}${signal === null ? "" : ` (signal ${signal})`}: ${detail}`,
+        ),
+      );
     });
   });
 }

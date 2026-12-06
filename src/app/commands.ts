@@ -1,9 +1,12 @@
 /**
  * Host commands (MVP.md §6): the operator's intent, never lifecycle authority.
  * A command may request a `Plan` commit from the workflow (the workflow owns the
- * plan commit), ask the workflow to start a job, or deliver the spec-approval
- * signal. It never writes durable records, a phase, or a ref, runs no Git, and
- * constructs no proof. It never submits text to a model either.
+ * plan commit), ask the workflow to start a job, or carry one operator decision:
+ * deliver the spec-approval, promote, or retry signal, or abort the job task.
+ * `/approve`, `/promote`, and `/retry` are signal-only, and `/abort` only asks the
+ * harness to abort: all four read the current checkpoint, do one thing, and
+ * return. A command never writes durable records, a phase, or a ref, runs no
+ * Git, and constructs no proof. It never submits text to a model either.
  *
  * `parseCommand()` is pure. `routeEditorText()` is the one structural branch:
  * non-command text is the only input that reaches a model, and every command is
@@ -16,15 +19,18 @@ import { EspecError } from "../domain/errors.ts";
 import type { Plan } from "../domain/models.ts";
 import type { AgentRunner } from "../execution/agent.ts";
 import type { Store } from "../runtime/store.ts";
-import { startJob, type StartedJob } from "../workflow/job.ts";
+import { startJob, proofIdFor, type StartedJob } from "../workflow/job.ts";
 import { commitPlan } from "../workflow/plan.ts";
-import { specApproval } from "../workflow/signals.ts";
+import { promoteRequest, specApproval, stageRetry, type RetryStage } from "../workflow/signals.ts";
 import { latestPlanAttempt, type PlanTurn } from "./views/plan.ts";
 
 export type ParsedCommand =
   | { readonly kind: "commit-plan"; readonly goal: string }
   | { readonly kind: "start"; readonly planId?: string }
   | { readonly kind: "approve"; readonly specCommitOid?: string }
+  | { readonly kind: "promote"; readonly candidateOid?: string }
+  | { readonly kind: "retry"; readonly stage: RetryStage; readonly note?: string }
+  | { readonly kind: "abort" }
   | { readonly kind: "invalid"; readonly message: string }
   | { readonly kind: "text"; readonly text: string };
 
@@ -34,6 +40,9 @@ const USAGE = {
   commitPlan: "usage: /commit plan <goal ...>",
   start: "usage: /start [planId]",
   approve: "usage: /approve [specCommitOid]",
+  promote: "usage: /promote [candidateOid]",
+  retry: "usage: /retry red|green [--note <text ...>]",
+  abort: "usage: /abort",
 } as const;
 
 /**
@@ -68,6 +77,31 @@ export function parseCommand(text: string): ParsedCommand {
     if (args.length > 1) return { kind: "invalid", message: USAGE.approve };
     const specCommitOid = args[0];
     return specCommitOid === undefined ? { kind: "approve" } : { kind: "approve", specCommitOid };
+  }
+
+  if (name === "/promote") {
+    const args = words.slice(1);
+    if (args.length > 1) return { kind: "invalid", message: USAGE.promote };
+    const candidateOid = args[0];
+    return candidateOid === undefined ? { kind: "promote" } : { kind: "promote", candidateOid };
+  }
+
+  if (name === "/retry") {
+    const args = words.slice(1);
+    const stage = args[0];
+    if (stage !== "red" && stage !== "green") return { kind: "invalid", message: USAGE.retry };
+    const rest = args.slice(1);
+    if (rest.length === 0) return { kind: "retry", stage };
+    // No flag parser: `--note` is the only flag and takes the rest of the line.
+    if (rest[0] !== "--note") return { kind: "invalid", message: USAGE.retry };
+    const note = rest.slice(1).join(" ").trim();
+    if (note.length === 0) return { kind: "invalid", message: USAGE.retry };
+    return { kind: "retry", stage, note };
+  }
+
+  if (name === "/abort") {
+    if (words.length > 1) return { kind: "invalid", message: USAGE.abort };
+    return { kind: "abort" };
   }
 
   return { kind: "invalid", message: `unknown command: ${name}` };
@@ -109,6 +143,12 @@ export async function dispatchCommand(command: HostCommand, runtime: CommandRunt
         return await start(command.planId, runtime);
       case "approve":
         return await approve(command.specCommitOid, runtime);
+      case "promote":
+        return await promote(command.candidateOid, runtime);
+      case "retry":
+        return await retry(command.stage, command.note, runtime);
+      case "abort":
+        return await abort(runtime);
     }
   } catch (error) {
     return { notice: `error: ${describeError(error)}` };
@@ -167,6 +207,89 @@ async function approve(specCommitOid: string | undefined, runtime: CommandRuntim
   return {
     notice: `spec approval ${delivered} for ${entry.job.jobId} attempt ${attempt.taskId}`,
   };
+}
+
+/**
+ * `/promote` delivers one signal and nothing else: no ref, no phase, no durable
+ * write (MVP.md §2, §6). The workflow validates the payload against the persisted
+ * `Proof` and owns the CAS. `proving` is accepted on purpose: an early request is
+ * kept and wakes the promote sleep the moment PROVE passes.
+ */
+async function promote(candidateOid: string | undefined, runtime: CommandRuntime): Promise<CommandResult> {
+  const entry = await runtime.store.currentJob();
+  if (entry === undefined) return { notice: "no live job to promote" };
+
+  const job = entry.job;
+  if (job.phase !== "proved" && job.phase !== "proving") {
+    return { notice: `job ${job.jobId} is ${job.phase}; /promote waits for a proved candidate` };
+  }
+
+  const greenAttempt = job.attempts.filter((attempt) => attempt.stage === "green").at(-1);
+  if (greenAttempt === undefined) return { notice: `job ${job.jobId} has no GREEN attempt yet` };
+
+  const proofId = proofIdFor(job);
+  const proof = await runtime.store.getProof(job.jobId);
+  const oid = candidateOid ?? proof?.candidateOid ?? greenAttempt.capturedOid;
+  if (oid === undefined) return { notice: `job ${job.jobId} has not captured a candidate yet` };
+
+  const delivered = await runtime.store.harness.signal(
+    entry.taskId,
+    promoteRequest,
+    proofId,
+    { candidateOid: oid },
+    BACKGROUND_CONTEXT,
+  );
+  return { notice: `promote ${delivered} for ${job.jobId} proof ${proofId}` };
+}
+
+/**
+ * `/retry red|green [--note ...]` delivers the stage-retry signal and nothing
+ * else: no attempt, no phase, no task, no Git. The workflow owns the new attempt
+ * and the directory it runs in. A retry is never pre-authorized: only a
+ * `needs_human` job is waiting on the key, so any other phase is a refusal that
+ * names the phase.
+ */
+async function retry(
+  stage: RetryStage,
+  note: string | undefined,
+  runtime: CommandRuntime,
+): Promise<CommandResult> {
+  const entry = await runtime.store.currentJob();
+  if (entry === undefined) return { notice: "no live job to retry" };
+
+  const job = entry.job;
+  if (job.phase !== "needs_human") {
+    return { notice: `job ${job.jobId} is ${job.phase}; /retry waits for a needs_human job` };
+  }
+
+  if (stage === "green" && !job.attempts.some((attempt) => attempt.stage === "green")) {
+    return { notice: `job ${job.jobId} has no GREEN attempt to retry` };
+  }
+
+  const lastAttempt = job.attempts.at(-1);
+  if (lastAttempt === undefined) return { notice: `job ${job.jobId} has no attempt to retry` };
+
+  const delivered = await runtime.store.harness.signal(
+    entry.taskId,
+    stageRetry,
+    lastAttempt.taskId,
+    note === undefined ? { stage } : { stage, note },
+    BACKGROUND_CONTEXT,
+  );
+  return { notice: `retry ${delivered} for ${job.jobId} attempt ${lastAttempt.taskId}` };
+}
+
+/**
+ * `/abort` asks the harness to abort the job task; pi-durable marks it, aborts the
+ * stage children it owns, then runs `JobTask.abort`. Nothing durable is written
+ * here, no phase included: the workflow's abort handler owns that.
+ */
+async function abort(runtime: CommandRuntime): Promise<CommandResult> {
+  const entry = await runtime.store.currentJob();
+  if (entry === undefined) return { notice: "no live job to abort" };
+
+  const result = await runtime.store.harness.abortTask(entry.taskId, BACKGROUND_CONTEXT);
+  return { notice: `abort ${result} for job ${entry.job.jobId}` };
 }
 
 export type EditorRoute =
