@@ -21,6 +21,14 @@ export interface ChecksConfig {
   prove: string[][];
 }
 
+/** Optional deadlines in milliseconds; each must be a positive integer. */
+export interface TimeoutsConfig {
+  /** One `checks.red` / `checks.prove` argv may run this long before it is killed. */
+  checks?: number;
+  /** One agent turn may run this long before the stage fails. */
+  agent?: number;
+}
+
 export interface EspecConfig {
   version: 1;
   specPaths: string[];
@@ -28,7 +36,16 @@ export interface EspecConfig {
   model: string;
   prompts: PromptsConfig;
   checks: ChecksConfig;
+  timeouts?: TimeoutsConfig;
 }
+
+/**
+ * The code defaults for the optional `timeouts` config (ten minutes per check,
+ * thirty minutes per agent turn). Callers resolve `config.timeouts?.… ?? DEFAULT`
+ * so the deadline is always explicit at the call site.
+ */
+export const CHECK_TIMEOUT_MS = 600_000;
+export const AGENT_TIMEOUT_MS = 1_800_000;
 
 /**
  * Read and validate the config file. The default lookup is `espec.json` in the
@@ -61,11 +78,12 @@ function validateConfig(value: unknown): EspecConfig {
 
   const prompts = objectAt(root.prompts, "prompts");
   const checks = objectAt(root.checks, "checks");
+  const timeouts = timeoutsAt(root.timeouts, "timeouts");
 
   return {
     version: 1,
     specPaths: stringArrayAt(root.specPaths, "specPaths"),
-    branch: stringAt(root.branch, "branch"),
+    branch: branchAt(root.branch, "branch"),
     model: stringAt(root.model, "model"),
     prompts: {
       red: stringAt(prompts.red, "prompts.red"),
@@ -76,6 +94,8 @@ function validateConfig(value: unknown): EspecConfig {
       red: argvListAt(checks.red, "checks.red"),
       prove: argvListAt(checks.prove, "checks.prove"),
     },
+    // Omitted when absent so a config without deadlines keeps its exact shape.
+    ...(timeouts === undefined ? {} : { timeouts }),
   };
 }
 
@@ -117,6 +137,42 @@ function argvListAt(value: unknown, at: string): string[][] {
     fail(at, "an array of argv arrays", value);
   }
   return value.map((entry, index) => stringArrayAt(entry, `${at}[${index}]`));
+}
+
+/**
+ * A ref-bearing name: whitespace, control characters and a leading `-` are
+ * rejected here so a bad `branch` is `CONFIG_INVALID` up front instead of a
+ * confusing `CAPTURE_FAILED` / `PROMOTE_STALE` from a later child process.
+ */
+function branchAt(value: unknown, at: string): string {
+  const branch = stringAt(value, at);
+  if (branch.startsWith("-") || /[\s\u0000-\u001f\u007f]/.test(branch)) {
+    throw configError(
+      `"${at}" must be a branch name without whitespace, control characters, or a leading "-", got ${JSON.stringify(branch)}`,
+    );
+  }
+  return branch;
+}
+
+/** `timeouts` is optional; when present every listed key is a positive integer. */
+function timeoutsAt(value: unknown, at: string): TimeoutsConfig | undefined {
+  if (value === undefined) return undefined;
+  const record = objectAt(value, at);
+  const timeouts: TimeoutsConfig = {};
+  if (record.checks !== undefined) {
+    timeouts.checks = timeoutAt(record.checks, `${at}.checks`);
+  }
+  if (record.agent !== undefined) {
+    timeouts.agent = timeoutAt(record.agent, `${at}.agent`);
+  }
+  return timeouts;
+}
+
+function timeoutAt(value: unknown, at: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    throw configError(`"${at}" must be a positive integer (milliseconds), got ${describeValue(value)}`);
+  }
+  return value;
 }
 
 function describeValue(value: unknown): string {

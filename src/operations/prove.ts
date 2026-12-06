@@ -41,6 +41,10 @@ export interface ProveInput {
   readonly baselineOid: string;
   readonly specPaths: readonly string[];
   readonly checks: readonly (readonly string[])[];
+  /** Aborting stops the procedure; checks are killed and the run fails. */
+  readonly signal?: AbortSignal;
+  /** Deadline per `checks.prove` argv in milliseconds. */
+  readonly timeoutMs?: number;
 }
 
 export type ProofVerdict = "passed" | "failed";
@@ -65,7 +69,11 @@ export async function runProve(input: ProveInput): Promise<ProveResult> {
   await overlay(input.specCommitOid, input.workDir, input.specPaths, { repo: input.projectDir });
 
   // 3. checks.prove in argv order, stopping at the first non-zero exit.
-  const results = await runChecks(input.workDir, input.checks, input.logDir, { stopOnFailure: true });
+  const results = await runChecks(input.workDir, input.checks, input.logDir, {
+    stopOnFailure: true,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+    ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+  });
   const checks = results.map((result) => ({
     argv: result.argv,
     exitCode: result.exitCode,
@@ -78,15 +86,19 @@ export async function runProve(input: ProveInput): Promise<ProveResult> {
 
   const failedCheck = checks.find((check) => check.exitCode !== 0);
   if (failedCheck !== undefined) {
+    const stopped = results.find((result) => result.exitCode !== 0)?.reason;
     return {
       proof: buildProof(input, checks, "failed"),
-      reason: `checks.prove failed: ${failedCheck.argv.join(" ")} (exit ${String(failedCheck.exitCode)})`,
+      reason: oneLine(
+        stopped ??
+          `checks.prove failed: ${failedCheck.argv.join(" ")} (exit ${String(failedCheck.exitCode)})`,
+      ),
     };
   }
   if (mismatch !== undefined) {
     return {
       proof: buildProof(input, checks, "failed"),
-      reason: `SPEC_MISMATCH: ${mismatch.message}`,
+      reason: oneLine(`SPEC_MISMATCH: ${mismatch.message}`),
     };
   }
 
@@ -137,4 +149,12 @@ function assignJson(target: object, value: object): void {
   for (const [key, entry] of Object.entries(value)) {
     record[key] = entry;
   }
+}
+
+/**
+ * Collapse every whitespace run to one space: a `ProveResult.reason` is one line
+ * at this boundary, even when the argv or Git's own text inside it is multi-line.
+ */
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
 }

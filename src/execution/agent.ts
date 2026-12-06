@@ -12,8 +12,8 @@
  * child through a task-scoped document.
  */
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -30,7 +30,11 @@ import {
   type TaskRuntime,
 } from "@earendil-works/pi-durable";
 
+import { AGENT_TIMEOUT_MS } from "../config.ts";
 import { ERROR_CODES, EspecError } from "../domain/errors.ts";
+
+/** The default per-turn deadline lives with the config defaults; re-exported for callers. */
+export { AGENT_TIMEOUT_MS } from "../config.ts";
 
 /** The two stage roles plus the plan conversation (MVP.md §2: RED, GREEN, plan). */
 export type AgentRole = "red" | "green" | "plan";
@@ -86,9 +90,9 @@ export interface PromptContext {
   readonly specPaths: readonly string[];
 }
 
-/** Read a configured prompt file, relative to the project root. */
+/** Read a configured prompt file, relative to the project root and contained by it. */
 export function loadPrompt(projectDir: string, path: string): string {
-  const full = resolve(projectDir, path);
+  const full = containedPromptPath(projectDir, path);
   try {
     return readFileSync(full, "utf8");
   } catch (error) {
@@ -97,6 +101,48 @@ export function loadPrompt(projectDir: string, path: string): string {
       `cannot read prompt ${full}: ${error instanceof Error ? error.message : String(error)}`,
       error,
     );
+  }
+}
+
+/**
+ * Resolve a config-supplied prompt path and refuse one that leaves the project.
+ * The lexical check covers `..` and absolute paths; the realpath check covers a
+ * symlink inside the project that points outside it. Either way the violation is
+ * `CONFIG_INVALID`, because a prompt is config, not a traversal vector.
+ */
+function containedPromptPath(projectDir: string, path: string): string {
+  const root = resolve(projectDir);
+  const full = resolve(root, path);
+  if (escapes(root, full)) {
+    throw new EspecError(
+      ERROR_CODES.configInvalid,
+      `prompt ${JSON.stringify(path)} escapes the project directory ${root}`,
+    );
+  }
+
+  const realRoot = canonical(root) ?? root;
+  const realFull = canonical(full);
+  if (realFull !== undefined && escapes(realRoot, realFull)) {
+    throw new EspecError(
+      ERROR_CODES.configInvalid,
+      `prompt ${JSON.stringify(path)} resolves to ${realFull}, outside the project directory ${realRoot}`,
+    );
+  }
+  return full;
+}
+
+/** True when `target` is `root` or below it; `root` must already be absolute. */
+function escapes(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+}
+
+function canonical(path: string): string | undefined {
+  try {
+    return realpathSync(path);
+  } catch {
+    // A missing path is readFileSync's error to report, with the path in it.
+    return undefined;
   }
 }
 
@@ -155,7 +201,17 @@ export interface ConversationAgentRequest {
 
 export type ConversationAgent = (request: ConversationAgentRequest) => Promise<AgentResult>;
 
-export function createConversationAgent(harness: Harness): ConversationAgent {
+/** Deadline for one agent turn, in milliseconds. */
+export interface AgentRunnerOptions {
+  /** Defaults to `AGENT_TIMEOUT_MS`; a hung turn fails instead of parking the job forever. */
+  readonly agentTimeoutMs?: number;
+}
+
+export function createConversationAgent(
+  harness: Harness,
+  opts: AgentRunnerOptions = {},
+): ConversationAgent {
+  const timeoutMs = opts.agentTimeoutMs ?? AGENT_TIMEOUT_MS;
   return async (request) => {
     const conversation = await harness.root(BACKGROUND_CONTEXT);
     await conversation.configure({ model: request.model, cwd: request.cwd }, BACKGROUND_CONTEXT);
@@ -168,15 +224,25 @@ export function createConversationAgent(harness: Harness): ConversationAgent {
       },
       BACKGROUND_CONTEXT,
     );
-    const settled = await submission.wait(BACKGROUND_CONTEXT);
+    const settled = await withDeadline(
+      submission.wait(BACKGROUND_CONTEXT),
+      timeoutMs,
+      `plan agent turn timed out after ${String(timeoutMs)}ms`,
+    );
     if (settled.status !== "done") {
-      throw new Error(`plan conversation ended ${settled.status}: ${settled.reason}`);
+      throw new Error(oneLine(`plan conversation ended ${settled.status}: ${settled.reason}`));
     }
 
     const view = await conversation.context(BACKGROUND_CONTEXT);
     const answer = view.entries.find((entry) => entry.id === settled.answer);
-    const fallback = [...view.entries].reverse().find((entry) => entry.kind === "pi.assistant");
-    return { output: assistantText(answer ?? fallback) };
+    if (answer === undefined) {
+      throw new Error(
+        oneLine(
+          `plan conversation settled with answer entry ${String(settled.answer)}, which is not in the transcript`,
+        ),
+      );
+    }
+    return { output: assistantText(answer) };
   };
 }
 
@@ -282,8 +348,26 @@ export const AgentTask = defineTask<AgentTaskInput, AgentTaskState, AgentTaskRes
       // own (parent) conversation, so read that conversation's active context.
       const view = await runtime.context(task.state.checkpoint.conversationId as ConversationId, context);
       const answer = view.entries.find((entry) => entry.id === settled.answer);
-      const fallback = [...view.entries].reverse().find((entry) => entry.kind === "pi.assistant");
-      const output = assistantText(answer ?? fallback);
+      if (answer === undefined) {
+        // Never fall back to an earlier assistant entry: that would silently
+        // return text from a previous turn as this turn's answer.
+        await runtime.commit(
+          () => ({
+            status: "terminal",
+            outcome: {
+              status: "failed",
+              error: {
+                message: oneLine(
+                  `agent answer entry ${String(settled.answer)} is not in conversation ${String(task.state.checkpoint.conversationId)}`,
+                ),
+              },
+            },
+          }),
+          context,
+        );
+        return;
+      }
+      const output = assistantText(answer);
       await runtime.commit(
         () => ({ status: "terminal", outcome: { status: "completed", result: { output } } }),
         context,
@@ -313,7 +397,8 @@ function assistantText(entry: EntryRecord | undefined): string {
  * is stored in a task-scoped document in the same commit that creates the child,
  * so a rerun after a crash reuses the same agent turn.
  */
-export function createDurableAgentRunner(): AgentRunner {
+export function createDurableAgentRunner(opts: AgentRunnerOptions = {}): AgentRunner {
+  const timeoutMs = opts.agentTimeoutMs ?? AGENT_TIMEOUT_MS;
   return {
     async run(request, { runtime, context }) {
       const key = request.role;
@@ -348,9 +433,10 @@ export function createDurableAgentRunner(): AgentRunner {
         throw new Error("could not create the agent child task");
       }
 
-      const settled: SettledTask<AgentTaskResult> = await runtime.waitForTask(
-        childId as TaskId<AgentTaskResult>,
-        context,
+      const settled: SettledTask<AgentTaskResult> = await withDeadline(
+        runtime.waitForTask(childId as TaskId<AgentTaskResult>, context),
+        timeoutMs,
+        `agent turn timed out after ${String(timeoutMs)}ms: ${request.role} task ${String(childId)} did not settle`,
       );
       const outcome = settled.state.outcome;
       if (outcome.status !== "completed") {
@@ -362,10 +448,37 @@ export function createDurableAgentRunner(): AgentRunner {
               : outcome.status === "faulted"
                 ? outcome.error.message
                 : outcome.reason;
-        throw new Error(`agent turn ended ${outcome.status}: ${detail}`);
+        throw new Error(oneLine(`agent turn ended ${outcome.status}: ${detail}`));
       }
 
       return { output: outcome.result.output };
     },
   };
+}
+
+/**
+ * Reject with a one-line error once `timeoutMs` elapses, leaving the underlying
+ * wait to its own lifecycle (the invocation's signal still ends it). A model turn
+ * that never settles therefore fails the stage instead of parking the job.
+ */
+function withDeadline<T>(work: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolveWork, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    timer.unref();
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        resolveWork(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+/** Collapse whitespace so every failure reason this module raises is one line. */
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
 }

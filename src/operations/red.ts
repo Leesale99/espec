@@ -24,6 +24,14 @@ export interface RedStageLocation {
   readonly projectDir: string;
   readonly stageDir: string;
   readonly baselineOid: string;
+  /**
+   * Aborting stops the stage; today only the checks consume it (materialize has
+   * no abort seam yet), but every step shares the shape so the stage task can
+   * pass one signal to all of them.
+   */
+  readonly signal?: AbortSignal;
+  /** Deadline per `checks.red` argv in milliseconds; ignored by materialize. */
+  readonly timeoutMs?: number;
 }
 
 export interface RedAgentStep extends RedStageLocation {
@@ -37,6 +45,8 @@ export interface RedChecksStep {
   readonly stageDir: string;
   readonly checks: readonly (readonly string[])[];
   readonly logDir: string;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
 }
 
 /** Start from a fresh stage dir, then extract the baseline tree into it. */
@@ -56,7 +66,10 @@ export async function runRedAgent(step: RedAgentStep): Promise<string> {
 
 /** Run `checks.red` in the stage dir, one log per check, exit codes recorded. */
 export async function runRedChecks(step: RedChecksStep): Promise<CheckResult[]> {
-  return runChecks(step.stageDir, step.checks, step.logDir);
+  return runChecks(step.stageDir, step.checks, step.logDir, {
+    ...(step.signal === undefined ? {} : { signal: step.signal }),
+    ...(step.timeoutMs === undefined ? {} : { timeoutMs: step.timeoutMs }),
+  });
 }
 
 /** Convenience for callers without checkpointing; the stage task uses the steps. */

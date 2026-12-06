@@ -26,6 +26,12 @@ export interface GreenStageLocation {
   readonly stageDir: string;
   readonly baselineOid: string;
   readonly specPaths: readonly string[];
+  /**
+   * Accepted for the same step shape as the other stages; GREEN runs no checks
+   * and materialize has no abort seam yet, so neither is consumed here today.
+   */
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
 }
 
 export interface GreenAgentStep extends GreenStageLocation {
