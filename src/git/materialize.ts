@@ -16,10 +16,19 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { mkdir, rm } from "node:fs/promises";
-import { resolve, sep } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 
 import { ERROR_CODES, EspecError } from "../domain/errors.ts";
 import { cleanGitEnv } from "./env.ts";
+
+/**
+ * Free-string code for a failed archive/extract (MVP.md §5: codes are free
+ * strings; the existing vocabulary has no "materialize" entry).
+ */
+const MATERIALIZE_FAILED = "MATERIALIZE_FAILED";
+
+/** Full hexadecimal object id: SHA-1 (40) or SHA-256 (64). */
+const OID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 export interface MaterializeOptions {
   /** Paths (files or directories) to delete after extraction, e.g. `specPaths`. */
@@ -79,9 +88,10 @@ export async function overlay(
 
 /**
  * The added, modified and deleted paths between two commits, name-only and in
- * git's own order. Read-only: it touches no ref, index or worktree, so it is
- * safe beside a live writer. A commit git cannot read (pruned, never captured)
- * is `NOT_FOUND` carrying git's own stderr.
+ * git's own order. NUL-separated output keeps a file name containing a newline
+ * intact. Read-only: it touches no ref, index or worktree, so it is safe beside
+ * a live writer. A commit git cannot read (pruned, never captured) is
+ * `NOT_FOUND` carrying git's own stderr.
  */
 export async function changedPaths(
   fromOid: string,
@@ -89,11 +99,25 @@ export async function changedPaths(
   opts: ChangedPathsOptions = {},
 ): Promise<string[]> {
   const repo = opts.repo ?? process.cwd();
-  const stdout = await runGit(["diff", "--name-only", "--no-renames", fromOid, toOid], repo);
-  return stdout
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+  // The OIDs are positionals and `git diff` has no `--` separator before them,
+  // so validate instead: neither operand can then be parsed as an option.
+  assertOid(fromOid, "from commit");
+  assertOid(toOid, "to commit");
+  const stdout = await runGit(
+    ["diff", "--name-only", "--no-renames", "-z", fromOid, toOid, "--"],
+    repo,
+  );
+  return stdout.split("\0").filter((path) => path.length > 0);
+}
+
+/** Verify a full object id before handing it to a Git subcommand. */
+function assertOid(oid: string, label: string): void {
+  if (!OID_PATTERN.test(oid)) {
+    throw new EspecError(
+      ERROR_CODES.notFound,
+      `${label} is not a full object id: ${JSON.stringify(oid)}`,
+    );
+  }
 }
 
 /**
@@ -103,8 +127,12 @@ export async function changedPaths(
  */
 function inside(dir: string, path: string): string {
   const full = resolve(dir, path);
-  if (full !== dir && !full.startsWith(dir + sep)) {
-    throw new Error(`"${path}" escapes the materialize target ${dir}`);
+  const rel = relative(dir, full);
+  if (rel !== "" && (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel))) {
+    throw new EspecError(
+      ERROR_CODES.configInvalid,
+      `"${path}" escapes the materialize target ${dir}`,
+    );
   }
   return full;
 }
@@ -122,13 +150,20 @@ async function archiveInto(
   dir: string,
   paths: readonly string[] = [],
 ): Promise<void> {
+  // `git archive <tree-ish> -- <paths>`: the `--` keeps a path from being read as
+  // a revision or option, and validation keeps the tree-ish from being one.
+  assertOid(oid, "archive commit");
   const request = paths.length === 0 ? oid : `${oid} -- ${paths.join(" ")}`;
-  const pathspec = paths.length === 0 ? [] : ["--", ...paths];
-  const producer = spawn("git", ["archive", "--format=tar", oid, ...pathspec], {
+  const args = ["archive", "--format=tar", oid, "--", ...paths];
+  // Both children get the cleaned environment: an ambient GIT_DIR/GIT_WORK_TREE
+  // (or GIT_CONFIG_*) must not redirect the archive to a different repository.
+  const producer = spawn("git", args, {
     cwd: repo,
+    env: cleanGitEnv(),
     stdio: ["ignore", "pipe", "pipe"],
   });
   const consumer = spawn("tar", ["-x", "-C", dir], {
+    env: cleanGitEnv(),
     stdio: ["pipe", "ignore", "pipe"],
   });
 
@@ -143,10 +178,16 @@ async function archiveInto(
 
   const [fromGit, fromTar] = await Promise.all([produced, extracted]);
   if (fromTar.code !== 0) {
-    throw new Error(`tar extraction failed in ${dir}${describe(fromTar)}`);
+    throw new EspecError(
+      MATERIALIZE_FAILED,
+      `tar extraction failed in ${dir}${describe(fromTar)}`,
+    );
   }
   if (fromGit.code !== 0) {
-    throw new Error(`git archive ${request} failed in ${repo}${describe(fromGit)}`);
+    throw new EspecError(
+      MATERIALIZE_FAILED,
+      `git archive ${request} failed in ${repo}${describe(fromGit)}`,
+    );
   }
 }
 

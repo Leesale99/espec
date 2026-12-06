@@ -46,6 +46,9 @@ export interface CaptureOptions {
 const CAPTURE_NAME = "espec";
 const CAPTURE_EMAIL = "espec@localhost";
 
+/** Full hexadecimal object id: SHA-1 (40) or SHA-256 (64). */
+const OID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+
 /**
  * Names skipped at any depth in the stage dir (MVP.md §4). `.git` never becomes
  * tree content, and `.espec`/`node_modules` are host/agent scaffolding.
@@ -71,6 +74,11 @@ export async function capture(
 ): Promise<{ oid: string; changed: string[] }> {
   const repo = resolve(opts.repo ?? process.cwd());
   const stage = resolve(dir);
+  // Both the retention ref and the commit parent are arguments Git would parse
+  // as options if they began with `-`; validate them before any spawn (the
+  // subcommands do not accept `--` before these positionals).
+  const retention = retentionRef(spec.taskId);
+  assertOid(spec.baselineOid, "baseline commit");
   const scratch = await mkdtemp(join(tmpdir(), "espec-capture-"));
   const indexPath = join(scratch, "index");
 
@@ -100,6 +108,7 @@ export async function capture(
       env: indexEnv,
     });
     const tree = (await runGit(["write-tree"], { cwd: stage, env: indexEnv })).trim();
+    assertOid(tree, "captured tree");
 
     const changed = await changedPaths(repo, spec.baselineOid, tree);
     assertRestricted(changed, opts.restrictTo);
@@ -125,18 +134,53 @@ export async function capture(
 
     // The commit is not retained until this ref exists; recovery recomputes the
     // same OID and writes it again.
-    await runGit(["update-ref", `refs/espec/${spec.taskId}`, oid], { cwd: repo, env: identityEnv });
+    await runGit(["update-ref", retention, oid], { cwd: repo, env: identityEnv });
 
     return { oid, changed };
   } finally {
-    await rm(scratch, { recursive: true, force: true });
+    // Cleanup must never mask the capture failure that got us here: the scratch
+    // dir lives under the OS tmpdir, so a failed `rm` is disposable noise.
+    try {
+      await rm(scratch, { recursive: true, force: true });
+    } catch {
+      // ignored on purpose
+    }
+  }
+}
+
+/**
+ * The retention ref is built from the attempt's task id. Task ids are numeric
+ * (the durable task counter), so refuse anything else rather than letting an
+ * arbitrary string become Git ref syntax.
+ */
+function retentionRef(taskId: string): string {
+  if (!/^[0-9]+$/.test(taskId)) {
+    throw new EspecError(
+      ERROR_CODES.captureFailed,
+      `task id must be numeric to form refs/espec/<taskId>: ${JSON.stringify(taskId)}`,
+    );
+  }
+  return `refs/espec/${taskId}`;
+}
+
+/** Verify a full object id before handing it to a Git subcommand. */
+function assertOid(oid: string, label: string): void {
+  if (!OID_PATTERN.test(oid)) {
+    throw new EspecError(
+      ERROR_CODES.captureFailed,
+      `${label} is not a full object id: ${JSON.stringify(oid)}`,
+    );
   }
 }
 
 /** Name-only, recursive diff between the baseline commit and the new tree. */
 async function changedPaths(repo: string, baselineOid: string, tree: string): Promise<string[]> {
+  // OIDs are validated, so neither operand can be read as an option; `--`
+  // separates them from any pathspec that follows.
+  assertOid(baselineOid, "baseline commit");
+  assertOid(tree, "captured tree");
   const out = await runGit(
-    ["diff", "--name-only", "--no-renames", "-z", baselineOid, tree],
+    ["diff", "--name-only", "--no-renames", "-z", baselineOid, tree, "--"],
     { cwd: repo, env: cleanGitEnv() },
   );
   return out.split("\0").filter((path) => path.length > 0);
