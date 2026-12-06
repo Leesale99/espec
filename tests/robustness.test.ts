@@ -46,6 +46,8 @@ import { configureWorkflow, proofIdFor, startJob } from "../src/workflow/job.ts"
 import { promoteRequest } from "../src/workflow/signals.ts";
 import type { AgentRequest } from "../src/execution/agent.ts";
 import {
+  TEST_POLL_INTERVAL_MS,
+  TEST_POLL_TIMEOUT_MS,
   defaultWorkflowConfig,
   deleteRef,
   fakeAgent,
@@ -138,7 +140,7 @@ async function waitForAttempts(
   taskId: number,
   count: number,
   phase?: string,
-  timeoutMs = 10_000,
+  timeoutMs = TEST_POLL_TIMEOUT_MS,
 ): Promise<Job> {
   const deadline = Date.now() + timeoutMs;
   let last: unknown;
@@ -146,7 +148,7 @@ async function waitForAttempts(
     const job = (await readJob(store, taskId)) as unknown as Job;
     last = job;
     if (job.attempts.length >= count && (phase === undefined || job.phase === phase)) return job;
-    await delay(20);
+    await delay(TEST_POLL_INTERVAL_MS);
   }
   throw new Error(
     `job ${taskId} never reached ${count} attempts${phase === undefined ? "" : ` in ${phase}`}: ${JSON.stringify(last)}`,
@@ -712,12 +714,12 @@ async function openFaultHarness(projectDir: string, restartLimit: number): Promi
   return { harness, storage };
 }
 
-async function waitForTaskStatus(harness: Harness, taskId: number, status: string, timeoutMs = 5_000): Promise<void> {
+async function waitForTaskStatus(harness: Harness, taskId: number, status: string, timeoutMs = TEST_POLL_TIMEOUT_MS): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const task: TaskRecord<unknown, unknown, unknown> | undefined = await harness.getTask(taskId as never, BACKGROUND_CONTEXT);
     if (task?.state.status === status) return;
-    await delay(10);
+    await delay(TEST_POLL_INTERVAL_MS);
   }
   throw new Error(`task ${taskId} never reached ${status}`);
 }

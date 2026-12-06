@@ -115,7 +115,70 @@ test("a spawn error is recorded as 127 and the remaining checks still run", asyn
     results.map((result) => result.exitCode),
     [127, 0],
   );
-  assert.match(logText(results[0]?.logPath ?? ""), /spawn failed/);
+  assert.match(logText(results[0]?.logPath ?? ""), /failed to spawn/);
+  assert.match(results[0]?.reason ?? "", /^failed to spawn: /);
+  assert.equal(results[1]?.reason, undefined, "a normal exit carries no host reason");
+});
+
+test("a check past timeoutMs is killed and recorded as failed with a one-line reason", async (t) => {
+  const { stage, logs } = fixture(t);
+  const argv = [NODE, "-e", "setTimeout(() => {}, 60_000)"];
+
+  const startedAt = Date.now();
+  const [result] = await runChecks(stage, [argv], logs, { timeoutMs: 100 });
+
+  assert.ok(Date.now() - startedAt < 10_000, "the child is killed instead of waited on");
+  assert.notEqual(result?.exitCode, 0);
+  assert.equal(result?.reason, `checks timed out after 100ms: ${argv.join(" ")}`);
+  assert.match(logText(result?.logPath ?? ""), /checks timed out after 100ms/);
+});
+
+test("aborting kills the running check and starts no further ones", async (t) => {
+  const { stage, logs } = fixture(t);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 100);
+  t.after(() => clearTimeout(timer));
+
+  const results = await runChecks(
+    stage,
+    [[NODE, "-e", "setTimeout(() => {}, 60_000)"], [NODE, "-e", "process.exit(0)"]],
+    logs,
+    { signal: controller.signal },
+  );
+
+  assert.equal(results.length, 1, "the aborted run spawns no later check");
+  assert.notEqual(results[0]?.exitCode, 0);
+  assert.match(results[0]?.reason ?? "", /^checks aborted: /);
+  assert.equal(existsSync(join(logs, "check-2.log")), false);
+});
+
+test("an already-aborted signal spawns nothing and records a failed check", async (t) => {
+  const { stage, logs } = fixture(t);
+  const controller = new AbortController();
+  controller.abort();
+
+  const results = await runChecks(stage, [[NODE, "-e", "process.exit(0)"]], logs, {
+    signal: controller.signal,
+  });
+
+  assert.equal(results.length, 1);
+  assert.notEqual(results[0]?.exitCode, 0);
+  assert.match(results[0]?.reason ?? "", /^checks aborted: /);
+});
+
+test("an unwritable log is a failed check, not an uncaught stream error", async (t) => {
+  const { stage, logs } = fixture(t);
+  mkdirSync(logs, { recursive: true });
+  // A directory where `check-1.log` must be makes createWriteStream fail (EISDIR).
+  mkdirSync(join(logs, "check-1.log"));
+
+  const results = await runChecks(stage, [[NODE, "-e", "setTimeout(() => {}, 60_000)"]], logs, {
+    timeoutMs: 5_000,
+  });
+
+  assert.equal(results.length, 1);
+  assert.notEqual(results[0]?.exitCode, 0);
+  assert.match(results[0]?.reason ?? "", /^checks log write failed: .*check-1\.log/);
 });
 
 test("a signal death is recorded as 128 + signal number", async (t) => {

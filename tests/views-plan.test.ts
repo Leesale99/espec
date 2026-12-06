@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { PlanView, planGate, type PlanTurn } from "../src/app/views/plan.ts";
+import { PlanView, latestStageAttempt, planGate, planRecovery, type PlanTurn } from "../src/app/views/plan.ts";
 import type { Plan } from "../src/domain/models.ts";
 import { makeFakeJob, makeFakePlan } from "./helpers/fakeJob.ts";
 
@@ -64,6 +64,7 @@ test("the awaiting_spec gate renders capturedOid and specPaths", () => {
 
   assert.match(rendered, /spec gate · job-gate · awaiting_spec/);
   assert.doesNotMatch(rendered, /verify report/);
+  assert.match(rendered, /attempt: attempt-9/);
   assert.match(rendered, new RegExp(`spec commit: ${"a".repeat(40)}`));
   assert.match(rendered, /spec paths: spec\/, tests\/spec\//);
   assert.match(rendered, new RegExp(`/approve ${"a".repeat(40)}`));
@@ -105,4 +106,34 @@ test("the plan view never imports a model or workflow module", async () => {
   assert.doesNotMatch(source, /operations\//);
   assert.doesNotMatch(source, /git\//);
   assert.doesNotMatch(source, /\bsubmit\s*\(/);
+});
+
+test("the gate always names the latest RED attempt, not a later GREEN one", () => {
+  const job = makeFakeJob({
+    jobId: "job-red-gate",
+    phase: "awaiting_spec",
+    attempts: [
+      { taskId: "red-1", stage: "red", dir: ".espec/work/job-red-gate/red-1", capturedOid: "a".repeat(40) },
+      { taskId: "green-1", stage: "green", dir: ".espec/work/job-red-gate/green-1" },
+    ],
+  });
+
+  assert.equal(latestStageAttempt(job, "red")?.taskId, "red-1");
+  assert.equal(latestStageAttempt(job, "green")?.taskId, "green-1");
+  assert.equal(planGate(job, ["spec/"])?.attemptTaskId, "red-1");
+});
+
+test("a parked gate reason renders its recovery hint", () => {
+  const job = makeFakeJob({
+    jobId: "job-parked",
+    phase: "needs_human",
+    reason: "spec approval mismatch: approved bad, captured good; recovery: /retry red",
+  });
+
+  assert.equal(planRecovery(job), "recovery: /retry red");
+  const view = new PlanView({ initialRecovery: planRecovery(job) });
+  assert.match(view.render(100).join("\n"), /recovery: \/retry red/);
+
+  assert.equal(planRecovery(makeFakeJob({ phase: "needs_human" })), undefined);
+  assert.equal(planRecovery(makeFakeJob({ phase: "awaiting_spec", reason: "recovery: /approve" })), undefined);
 });

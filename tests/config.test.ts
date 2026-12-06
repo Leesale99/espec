@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { loadConfig, type EspecConfig } from "../src/config.ts";
+import { AGENT_TIMEOUT_MS, CHECK_TIMEOUT_MS, loadConfig, type EspecConfig } from "../src/config.ts";
 import { EspecError } from "../src/domain/errors.ts";
+import { loadPrompt } from "../src/execution/agent.ts";
 
 const VALID: EspecConfig = {
   version: 1,
@@ -113,4 +114,111 @@ test("wrong-typed fields are CONFIG_INVALID", async (t) => {
       assertConfigInvalid(() => loadConfig(filePath));
     });
   }
+});
+
+test("timeouts are optional and load as positive integers", (t) => {
+  const filePath = writeConfig(
+    t,
+    JSON.stringify({ ...VALID, timeouts: { checks: 60_000, agent: 120_000 } }),
+  );
+  assert.deepEqual(loadConfig(filePath), { ...VALID, timeouts: { checks: 60_000, agent: 120_000 } });
+
+  const partial = writeConfig(t, JSON.stringify({ ...VALID, timeouts: { agent: 1 } }));
+  assert.deepEqual(loadConfig(partial), { ...VALID, timeouts: { agent: 1 } });
+
+  const absent = writeConfig(t, JSON.stringify(VALID));
+  assert.equal("timeouts" in loadConfig(absent), false, "an absent timeouts block is omitted, not defaulted");
+});
+
+test("invalid timeouts are CONFIG_INVALID", async (t) => {
+  const cases: Record<string, unknown> = {
+    "timeouts is not an object": { ...VALID, timeouts: "fast" },
+    "timeouts is an array": { ...VALID, timeouts: [] },
+    "checks timeout is zero": { ...VALID, timeouts: { checks: 0 } },
+    "checks timeout is negative": { ...VALID, timeouts: { checks: -1 } },
+    "checks timeout is fractional": { ...VALID, timeouts: { checks: 1.5 } },
+    "checks timeout is a string": { ...VALID, timeouts: { checks: "600000" } },
+    "agent timeout is null": { ...VALID, timeouts: { agent: null } },
+    "agent timeout is a boolean": { ...VALID, timeouts: { agent: true } },
+  };
+
+  for (const [name, config] of Object.entries(cases)) {
+    await t.test(name, (t) => {
+      const filePath = writeConfig(t, JSON.stringify(config));
+      assertConfigInvalid(() => loadConfig(filePath));
+    });
+  }
+});
+
+test("the timeout defaults are the documented constants", () => {
+  assert.equal(CHECK_TIMEOUT_MS, 600_000);
+  assert.equal(AGENT_TIMEOUT_MS, 1_800_000);
+});
+
+test("a ref-bearing branch with whitespace, control characters, or a leading - is CONFIG_INVALID", async (t) => {
+  const cases: Record<string, unknown> = {
+    "branch has a space": { ...VALID, branch: "feat branch" },
+    "branch has a tab": { ...VALID, branch: "feat\tbranch" },
+    "branch has a newline": { ...VALID, branch: "main\n" },
+    "branch has a control character": { ...VALID, branch: "main\u0000" },
+    "branch starts with -": { ...VALID, branch: "-delete" },
+  };
+
+  for (const [name, config] of Object.entries(cases)) {
+    await t.test(name, (t) => {
+      const filePath = writeConfig(t, JSON.stringify(config));
+      assertConfigInvalid(() => loadConfig(filePath));
+    });
+  }
+});
+
+test("ordinary branch names still load", (t) => {
+  for (const branch of ["main", "feature/x", "v1.0", "release-2024"]) {
+    const filePath = writeConfig(t, JSON.stringify({ ...VALID, branch }));
+    assert.equal(loadConfig(filePath).branch, branch);
+  }
+});
+
+test("loadPrompt reads a prompt inside the project", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "espec-prompt-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "prompts"));
+  writeFileSync(join(dir, "prompts", "red.md"), "red prompt\n");
+
+  assert.equal(loadPrompt(dir, "prompts/red.md"), "red prompt\n");
+});
+
+test("loadPrompt refuses config-supplied paths outside the project", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "espec-prompt-outside-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const project = join(base, "project");
+  mkdirSync(project);
+  writeFileSync(join(base, "secret.md"), "not a prompt\n");
+  symlinkSync(join(base, "secret.md"), join(project, "linked.md"));
+
+  const cases: Record<string, string> = {
+    "relative escape": "../secret.md",
+    "nested escape": "prompts/../../secret.md",
+    "absolute path": join(base, "secret.md"),
+    "symlink escape": "linked.md",
+  };
+
+  for (const [name, path] of Object.entries(cases)) {
+    await t.test(name, () => {
+      assertConfigInvalid(() => loadPrompt(project, path));
+    });
+  }
+});
+
+test("a missing prompt file is CONFIG_INVALID naming the path", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "espec-prompt-missing-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  assert.throws(
+    () => loadPrompt(dir, "prompts/red.md"),
+    (error: unknown) =>
+      error instanceof EspecError &&
+      error.code === "CONFIG_INVALID" &&
+      error.message.includes(join(dir, "prompts", "red.md")),
+  );
 });

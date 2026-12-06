@@ -113,3 +113,33 @@ test("the dashboard redraws rows and rings once for an attention transition", ()
   dashboard.setRows([{ job: makeFakeJob({ jobId: "job-1", phase: "awaiting_spec" }), plan: makeFakePlan() }]);
   assert.equal(rings, 1);
 });
+
+test("the dashboard selection moves and the detail pane follows the selected job", () => {
+  const first = makeFakeJob({ jobId: "job-1", phase: "red" });
+  const second = makeFakeJob({ jobId: "job-2", phase: "needs_human", reason: "checks.red failed" });
+  const dashboard = new DashboardView({
+    initialRows: [
+      { job: first, plan: makeFakePlan({ planId: "plan-1" }) },
+      { job: second, plan: makeFakePlan({ planId: "plan-2", goal: "the second plan" }) },
+    ],
+  });
+
+  assert.equal(dashboard.selectedIndex(), 0);
+  assert.equal(dashboard.selectedRow()?.job.jobId, "job-1");
+
+  dashboard.moveSelection(1);
+  assert.equal(dashboard.selectedIndex(), 1);
+  assert.equal(dashboard.selectedRow()?.job.jobId, "job-2");
+  const rendered = dashboard.render(100).join("\n");
+  assert.match(rendered, /^> job-2 · needs_human · 1$/m);
+  assert.match(rendered, /^job job-2$/m);
+  assert.match(rendered, /the second plan/);
+  assert.match(rendered, /reason: checks\.red failed/);
+
+  dashboard.moveSelection(99);
+  assert.equal(dashboard.selectedIndex(), 1, "selection clamps at the last row");
+  dashboard.moveSelection(-99);
+  assert.equal(dashboard.selectedIndex(), 0, "selection clamps at the first row");
+  dashboard.select(1);
+  assert.equal(dashboard.selectedIndex(), 1);
+});

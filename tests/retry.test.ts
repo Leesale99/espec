@@ -22,12 +22,15 @@ import { openStore, type Store } from "../src/runtime/store.ts";
 import { proofIdFor, startJob } from "../src/workflow/job.ts";
 import { promoteRequest, stageRetry } from "../src/workflow/signals.ts";
 import {
+  TEST_POLL_INTERVAL_MS,
+  TEST_POLL_TIMEOUT_MS,
   defaultWorkflowConfig,
   delay,
   fakeAgent,
   git,
   prepareProject,
   readJob,
+  readSignalMemo,
   refOid,
   seedPlan,
   sendSpecApproval,
@@ -140,7 +143,7 @@ async function waitForAttempts(
   taskId: number,
   count: number,
   phase?: Phase,
-  timeoutMs = 10_000,
+  timeoutMs = TEST_POLL_TIMEOUT_MS,
 ): Promise<Job> {
   const deadline = Date.now() + timeoutMs;
   let last: unknown;
@@ -148,7 +151,7 @@ async function waitForAttempts(
     const job = (await readJob(store, taskId)) as unknown as Job;
     last = job;
     if (job.attempts.length >= count && (phase === undefined || job.phase === phase)) return job;
-    await delay(20);
+    await delay(TEST_POLL_INTERVAL_MS);
   }
   throw new Error(`job ${taskId} never reached ${count} attempts${phase === undefined ? "" : ` in ${phase}`}: ${JSON.stringify(last)}`);
 }
@@ -158,14 +161,14 @@ function deliverPromote(store: Store, taskId: number, proofId: string, candidate
 }
 
 /** Wait until the checkpoint's one-line reason matches, without changing phase. */
-async function waitForReason(store: Store, taskId: number, pattern: RegExp, timeoutMs = 10_000): Promise<Job> {
+async function waitForReason(store: Store, taskId: number, pattern: RegExp, timeoutMs = TEST_POLL_TIMEOUT_MS): Promise<Job> {
   const deadline = Date.now() + timeoutMs;
   let last: unknown;
   while (Date.now() < deadline) {
     const job = (await readJob(store, taskId)) as unknown as Job;
     last = job;
     if (typeof job.reason === "string" && pattern.test(job.reason)) return job;
-    await delay(20);
+    await delay(TEST_POLL_INTERVAL_MS);
   }
   throw new Error(`job ${taskId} never reported ${String(pattern)}: ${JSON.stringify(last)}`);
 }
@@ -269,12 +272,16 @@ test("/retry green appends a GREEN attempt, a new dir, and a new proof id", asyn
   assert.equal(proof.candidateOid, secondGreen.capturedOid);
 
   // The failed proof's key is not the key the workflow waits on: a promote
-  // request under it is kept and changes nothing.
+  // request under it is stored, but no wake is armed, so the phase is unchanged.
   assert.equal(
     await deliverPromote(store, started.taskId, firstProof.proofId, firstProof.candidateOid),
     "delivered",
   );
-  await delay(300);
+  assert.notEqual(
+    await readSignalMemo(store, started.taskId, promoteRequest.name, firstProof.proofId),
+    undefined,
+    "the stray signal is stored on the task",
+  );
   const stillProved = (await readJob(store, started.taskId)) as unknown as Job;
   assert.equal(stillProved.phase, "proved", "the old proof's key cannot wake the new promote sleep");
   assert.equal(refOid(project.dir, MAIN), project.baselineOid);
@@ -324,11 +331,12 @@ test("two retries in a row use two different attempt keys and both re-run RED", 
   const first = (await waitForJobPhase(store, started.taskId, "needs_human")) as unknown as Job;
   const firstAttempt = first.attempts[0] as Attempt;
   assert.equal(
-    (await dispatchCommand({ kind: "retry", stage: "red" }, runtime)).notice,
+    (await dispatchCommand({ kind: "retry", stage: "red", note: "first retry reason" }, runtime)).notice,
     `retry delivered for ${first.jobId} attempt ${firstAttempt.taskId}`,
   );
 
   const second = await waitForAttempts(store, started.taskId, 2, "needs_human");
+  assert.equal(second.note, "first retry reason", "a retry note is kept while the attempt runs");
   const secondAttempt = second.attempts[1] as Attempt;
   assert.notEqual(secondAttempt.taskId, firstAttempt.taskId, "the second park waits on a new key");
   assert.equal(secondAttempt.dir, `.espec/work/${second.jobId}/red-2`);
@@ -345,6 +353,7 @@ test("two retries in a row use two different attempt keys and both re-run RED", 
   );
 
   const third = await waitForAttempts(store, started.taskId, 3, "needs_human");
+  assert.equal(third.note, undefined, "a retry without --note clears the stale note");
   assert.equal(third.attempts.length, 3, "attempts are add-only");
   assert.deepEqual(
     third.attempts.map((attempt) => attempt.dir),
@@ -380,7 +389,10 @@ test("/retry refuses a job that is not parked and delivers no signal", async (t)
   const running = await waitForAttempts(store, started.taskId, 1, "red");
   try {
     const refused = await dispatchCommand({ kind: "retry", stage: "red" }, commandRuntime(project, store));
-    assert.equal(refused.notice, `job ${running.jobId} is red; /retry waits for a needs_human job`);
+    assert.equal(
+      refused.notice,
+      `job ${running.jobId} is red; /retry waits for a needs_human job; recovery: wait for the phase to change, or /abort`,
+    );
     const unchanged = (await readJob(store, started.taskId)) as unknown as Job;
     assert.equal(unchanged.phase, "red", "a refusal writes no phase");
   } finally {
@@ -399,7 +411,10 @@ test("/retry during proving names the phase and keeps the job on its own loop", 
 
   const proving = (await waitForJobPhase(store, started.taskId, "proving")) as unknown as Job;
   const refused = await dispatchCommand({ kind: "retry", stage: "red" }, commandRuntime(project, store, config));
-  assert.equal(refused.notice, `job ${proving.jobId} is proving; /retry waits for a needs_human job`);
+  assert.equal(
+    refused.notice,
+    `job ${proving.jobId} is proving; /retry waits for a needs_human job; recovery: wait for the phase to change, or /abort`,
+  );
 
   const proved = (await waitForJobPhase(store, started.taskId, "proved")) as unknown as Job;
   assert.equal(proved.attempts.length, 2, "the refused retry never became an attempt");
@@ -418,9 +433,19 @@ test("/retry green refuses a job with no GREEN attempt", async (t) => {
   );
 
   const refused = await dispatchCommand({ kind: "retry", stage: "green" }, commandRuntime(project, store));
-  assert.equal(refused.notice, `job ${parked.jobId} has no GREEN attempt to retry`);
+  assert.equal(
+    refused.notice,
+    `job ${parked.jobId} has no GREEN attempt to retry; recovery: /retry red or /retry green, or /abort`,
+  );
 
-  await delay(200);
+  // A refusal delivers no signal: the park's key has no durable memo, so the
+  // job cannot have been woken, and the checkpoint is untouched.
+  const onlyAttempt = parked.attempts[0] as Attempt;
+  assert.equal(
+    await readSignalMemo(store, started.taskId, stageRetry.name, onlyAttempt.taskId),
+    undefined,
+    "the refusal spent no retry key",
+  );
   const unchanged = (await readJob(store, started.taskId)) as unknown as Job;
   assert.equal(unchanged.phase, "needs_human");
   assert.equal(unchanged.attempts.length, 1, "the refusal delivered no signal");
@@ -447,11 +472,15 @@ test("/retry green refuses a job whose approved spec a RED retry superseded, and
   const refused = await dispatchCommand({ kind: "retry", stage: "green" }, runtime);
   assert.equal(
     refused.notice,
-    `job ${superseded.jobId} has no approved spec: the RED retry superseded it; /approve again after the new capture`,
+    `job ${superseded.jobId} has no approved spec: the RED retry superseded it; /approve again after the new capture; recovery: /retry red or /retry green, or /abort`,
   );
 
   // A refusal delivers no signal: no phase, no attempt, and the key is untouched.
-  await delay(200);
+  assert.equal(
+    await readSignalMemo(store, started.taskId, stageRetry.name, lastRed.taskId),
+    undefined,
+    "the refusal spent no retry key",
+  );
   const unchanged = (await readJob(store, started.taskId)) as unknown as Job;
   assert.equal(unchanged.phase, "needs_human");
   assert.equal(unchanged.attempts.length, 3);
@@ -491,7 +520,6 @@ test("a hand-rolled retry signal is refused by the workflow, not obeyed", async 
     await store.harness.signal(started.taskId, stageRetry, attempt.taskId, { stage: "red" }, BACKGROUND_CONTEXT),
     "duplicate",
   );
-  await delay(200);
   const unchanged = (await readJob(store, started.taskId)) as unknown as Job;
   assert.equal(unchanged.attempts.length, 1);
   assert.equal(unchanged.phase, "needs_human");

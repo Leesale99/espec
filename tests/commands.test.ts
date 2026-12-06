@@ -4,7 +4,7 @@ import { test, type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 
-import { runApp } from "../src/app/app.ts";
+import { createSubmitQueue, runApp } from "../src/app/app.ts";
 import {
   dispatchCommand,
   parseCommand,
@@ -16,7 +16,7 @@ import {
 import type { PlanTurn } from "../src/app/views/plan.ts";
 import type { Attempt, Job } from "../src/domain/models.ts";
 import { buildPlanPrompt, loadPrompt, parseModel, type ConversationAgent } from "../src/execution/agent.ts";
-import { JobDoc, openStore, type JobEntry, type Store } from "../src/runtime/store.ts";
+import { JobDoc, ProofDoc, openStore, type JobEntry, type Store } from "../src/runtime/store.ts";
 import { proofIdFor, startJob } from "../src/workflow/job.ts";
 import { promoteRequest, specApproval, stageRetry } from "../src/workflow/signals.ts";
 import { writeFileSync } from "node:fs";
@@ -34,6 +34,7 @@ import {
   writeInStage,
   type GitProject,
 } from "./helpers/workflow.ts";
+import { seedFakeJob } from "./helpers/fakeJob.ts";
 import { tempProject } from "./helpers/project.ts";
 
 function hostCommand(text: string): HostCommand {
@@ -598,3 +599,152 @@ test("§6 structural: signal-only commands deliver one signal and write nothing 
     assert.deepEqual(await durableState(store, project.dir, started.taskId, waiting.jobId), before);
   });
 });
+
+test("editor submissions are serialized: a second command waits for the first", async () => {
+  const order: string[] = [];
+  let release!: () => void;
+  const firstRuns = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  const enqueue = createSubmitQueue(async (text) => {
+    order.push(`start ${text}`);
+    if (text === "one") await firstRuns;
+    order.push(`end ${text}`);
+  });
+
+  enqueue("one");
+  enqueue("two");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(order, ["start one"], "the second submission must not start while the first is pending");
+
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(order, ["start one", "end one", "start two", "end two"]);
+});
+
+test("/approve requires awaiting_spec and names the recovery instead of signalling", async (t) => {
+  const dir = tempProject(t);
+  const store = await openStore({ projectDir: dir });
+  t.after(async () => {
+    await store.close().catch(() => undefined);
+  });
+  const seeded = await seedFakeJob(store, {
+    phase: "needs_human",
+    reason: "spec approval mismatch: approved bad, captured good; recovery: /retry red",
+    attempts: [
+      { taskId: "red-1", stage: "red", dir: ".espec/work/job-1/red-1", capturedOid: "a".repeat(40) },
+    ],
+  });
+
+  const spy = spyHarness(store.harness);
+  const result = await dispatchCommand(
+    { kind: "approve" },
+    runtime(dir, { ...store, harness: spy.harness }),
+  );
+
+  assert.equal(
+    result.notice,
+    `job ${seeded.job.jobId} is needs_human; /approve waits for awaiting_spec; recovery: /retry red`,
+  );
+  assert.deepEqual(spy.signals, [], "a phase refusal never sends a signal");
+});
+
+test("/approve keys the latest RED attempt even when a later GREEN attempt exists", async (t) => {
+  const dir = tempProject(t);
+  const store = await openStore({ projectDir: dir });
+  t.after(async () => {
+    await store.close().catch(() => undefined);
+  });
+  const seed = await seedFakeJob(store, {
+    phase: "awaiting_spec",
+    attempts: [
+      { taskId: "red-key", stage: "red", dir: ".espec/work/job-1/red-1", capturedOid: "a".repeat(40) },
+      { taskId: "green-key", stage: "green", dir: ".espec/work/job-1/green-1" },
+    ],
+  });
+
+  const spy = spyHarness(store.harness);
+  const result = await dispatchCommand(
+    { kind: "approve" },
+    runtime(dir, { ...store, harness: spy.harness }),
+  );
+
+  assert.equal(result.notice, `spec approval delivered for ${seed.job.jobId} attempt red-key`);
+  assert.equal(spy.signals.length, 1);
+  assert.equal(spy.signals[0]?.key, "red-key", "a GREEN attempt is never an approval key");
+  assert.deepEqual(spy.signals[0]?.value, { specCommitOid: "a".repeat(40) });
+});
+
+test("/approve refuses a mistyped OID before it spends the key", async (t) => {
+  const dir = tempProject(t);
+  const store = await openStore({ projectDir: dir });
+  t.after(async () => {
+    await store.close().catch(() => undefined);
+  });
+  const captured = "a".repeat(40);
+  const seed = await seedFakeJob(store, {
+    phase: "awaiting_spec",
+    attempts: [{ taskId: "red-1", stage: "red", dir: ".espec/work/job-1/red-1", capturedOid: captured }],
+  });
+
+  const spy = spyHarness(store.harness);
+  const result = await dispatchCommand(
+    { kind: "approve", specCommitOid: "b".repeat(40) },
+    runtime(dir, { ...store, harness: spy.harness }),
+  );
+
+  assert.match(result.notice, new RegExp(`captured spec ${captured}`));
+  assert.match(result.notice, new RegExp(`/approve ${captured}`));
+  assert.deepEqual(spy.signals, [], "nothing was sent, so the single-use key survives");
+  assert.equal(seed.job.phase, "awaiting_spec");
+});
+
+test("/promote refuses a mistyped candidate OID before it spends the key", async (t) => {
+  const dir = tempProject(t);
+  const store = await openStore({ projectDir: dir });
+  t.after(async () => {
+    await store.close().catch(() => undefined);
+  });
+
+  const seeded = await seedFakeJob(store, {
+    phase: "proved",
+    attempts: [
+      { taskId: "red-1", stage: "red", dir: ".espec/work/job-1/red-1", capturedOid: "a".repeat(40) },
+      {
+        taskId: "green-1",
+        stage: "green",
+        dir: ".espec/work/job-1/green-1",
+        capturedOid: "c".repeat(40),
+      },
+    ],
+  });
+  const root = await store.harness.root(BACKGROUND_CONTEXT);
+  await root.commit(async (tx) => {
+    const draft = await tx.doc(ProofDoc, seeded.job.jobId, seeded.job.jobId);
+    assignJson(draft, {
+      proofId: `${seeded.job.jobId}-green-1`,
+      jobId: seeded.job.jobId,
+      specCommitOid: "a".repeat(40),
+      candidateOid: "c".repeat(40),
+      baselineOid: seeded.job.baselineOid,
+      checks: [],
+      verdict: "passed",
+    });
+  }, BACKGROUND_CONTEXT);
+
+  const spy = spyHarness(store.harness);
+  const result = await dispatchCommand(
+    { kind: "promote", candidateOid: "d".repeat(40) },
+    runtime(dir, { ...store, harness: spy.harness }),
+  );
+
+  assert.match(result.notice, /is not the proven candidate/);
+  assert.match(result.notice, /\/promote c{40} or \/retry green/);
+  assert.deepEqual(spy.signals, [], "nothing was sent, so the single-use key survives");
+});
+
+function assignJson(target: object, value: object): void {
+  const record = target as Record<string, unknown>;
+  for (const [key, entry] of Object.entries(value)) record[key] = entry;
+}

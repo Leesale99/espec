@@ -5,6 +5,8 @@
  * and the terminal transition. `/promote` only delivers the signal.
  */
 import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -18,13 +20,14 @@ import { validateAndPromote, type PromotionRequest } from "../src/operations/pro
 import { openStore, type Store } from "../src/runtime/store.ts";
 import { proofIdFor, startJob } from "../src/workflow/job.ts";
 import { promoteRequest } from "../src/workflow/signals.ts";
+import { tempProject } from "./helpers/project.ts";
 import {
   defaultWorkflowConfig,
-  delay,
   fakeAgent,
   git,
   prepareProject,
   readJob,
+  readSignalMemo,
   refOid,
   seedPlan,
   sendSpecApproval,
@@ -89,6 +92,85 @@ test("git/promote.ts reports PROMOTE_STALE carrying git's own text when the bran
     },
   );
   assert.equal(refOid(project.dir, MAIN), elsewhere, "the ref the CAS refused is untouched");
+});
+
+/** Commit a README change, then put the worktree/index back on `parent`. */
+function candidateChangingReadme(dir: string, parent: string, content: string): string {
+  writeFileSync(join(dir, "README.md"), content);
+  git(dir, ["add", "README.md"]);
+  git(dir, ["commit", "-q", "-m", "candidate"]);
+  const candidate = git(dir, ["rev-parse", "HEAD"]).trim();
+  // Only the object needs to survive: the worktree starts the test at the baseline.
+  git(dir, ["reset", "-q", "--hard", parent]);
+  return candidate;
+}
+
+test("git/promote.ts syncs a clean checked-out worktree onto the candidate", async (t) => {
+  const project = prepareProject(t);
+  const candidate = candidateChangingReadme(project.dir, project.baselineOid, "# promoted candidate\n");
+  assert.equal(readFileSync(join(project.dir, "README.md"), "utf8"), "# workflow fixture\n");
+
+  await promote("main", candidate, project.baselineOid, { repo: project.dir });
+
+  assert.equal(refOid(project.dir, MAIN), candidate);
+  assert.equal(readFileSync(join(project.dir, "README.md"), "utf8"), "# promoted candidate\n");
+  assert.equal(
+    git(project.dir, ["status", "--porcelain", "--untracked-files=no"]).trim(),
+    "",
+    "ref, index and worktree agree after promotion",
+  );
+  assert.equal(git(project.dir, ["symbolic-ref", "--quiet", "HEAD"]).trim(), MAIN);
+});
+
+test("git/promote.ts leaves untracked files alone when syncing the worktree", async (t) => {
+  const project = prepareProject(t);
+  const candidate = candidateChangingReadme(project.dir, project.baselineOid, "# promoted candidate\n");
+  writeFileSync(join(project.dir, "scratch.txt"), "operator scratch\n");
+
+  await promote("main", candidate, project.baselineOid, { repo: project.dir });
+
+  assert.equal(refOid(project.dir, MAIN), candidate);
+  assert.equal(readFileSync(join(project.dir, "scratch.txt"), "utf8"), "operator scratch\n");
+  assert.equal(readFileSync(join(project.dir, "README.md"), "utf8"), "# promoted candidate\n");
+});
+
+test("git/promote.ts moves the ref but leaves a detached worktree untouched", async (t) => {
+  const project = prepareProject(t);
+  const candidate = candidateChangingReadme(project.dir, project.baselineOid, "# promoted candidate\n");
+  git(project.dir, ["checkout", "-q", "--detach", project.baselineOid]);
+
+  await promote("main", candidate, project.baselineOid, { repo: project.dir });
+
+  assert.equal(refOid(project.dir, MAIN), candidate, "the ref move is the promotion");
+  assert.equal(readFileSync(join(project.dir, "README.md"), "utf8"), "# workflow fixture\n");
+  assert.throws(() => git(project.dir, ["symbolic-ref", "--quiet", "HEAD"]));
+});
+
+test("git/promote.ts moves the ref but leaves a dirty checked-out worktree untouched", async (t) => {
+  const project = prepareProject(t);
+  const candidate = candidateChangingReadme(project.dir, project.baselineOid, "# promoted candidate\n");
+  writeFileSync(join(project.dir, "README.md"), "# local edit\n");
+
+  await promote("main", candidate, project.baselineOid, { repo: project.dir });
+
+  assert.equal(refOid(project.dir, MAIN), candidate, "the ref move is the promotion");
+  assert.equal(readFileSync(join(project.dir, "README.md"), "utf8"), "# local edit\n");
+  assert.match(git(project.dir, ["status", "--porcelain"]), /^MM README\.md$/m);
+});
+
+test("git/promote.ts reports a git spawn failure as 'git could not be executed'", async (t) => {
+  const missing = join(tempProject(t), "missing-repo");
+
+  await assert.rejects(
+    () => promote("main", "a".repeat(40), "b".repeat(40), { repo: missing }),
+    (error: unknown) => {
+      assert.ok(error instanceof EspecError);
+      assert.equal(error.code, ERROR_CODES.promoteStale);
+      assert.match(error.message, /git could not be executed/);
+      assert.ok(!error.message.includes("\n"), "the message stays one line");
+      return true;
+    },
+  );
 });
 
 /* -------------------------------------------------------------------------- */
@@ -365,7 +447,11 @@ test("a refused promotion's key stays single-use while the job is live, and a re
   // The wake consumed the key while the task stayed live: the key is spent, so
   // even the proof's own candidate cannot wake the park a second time.
   assert.equal(await deliverPromote(store, started.taskId, proofId, proof.candidateOid), "duplicate");
-  await delay(300);
+  assert.deepEqual(
+    await readSignalMemo(store, started.taskId, promoteRequest.name, proofId),
+    { candidateOid: request },
+    "the spent key still holds the first, refused request",
+  );
   const still = (await readJob(store, started.taskId)) as unknown as Job;
   assert.equal(still.phase, "needs_human", "no second wake: the phase is unchanged");
   assert.equal(refOid(project.dir, MAIN), project.baselineOid, "no second wake, so no promotion");

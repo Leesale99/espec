@@ -24,8 +24,6 @@ test("both predicates are pure functions of the phase", () => {
   for (const phase of PHASES) {
     assert.equal(typeof needsHuman(phase), "boolean");
     assert.equal(typeof isTerminal(phase), "boolean");
-    assert.equal(needsHuman(phase), needsHuman(phase));
-    assert.equal(isTerminal(phase), isTerminal(phase));
   }
   assert.deepEqual(PHASES, [
     "red",

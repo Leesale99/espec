@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 
-import { runCli } from "../src/cli.ts";
+import { reportError, runCli } from "../src/cli.ts";
 import { EspecError } from "../src/domain/errors.ts";
 import type { Proof } from "../src/domain/models.ts";
 import { exportProofBundle } from "../src/export.ts";
@@ -120,6 +120,45 @@ test("an unknown job (or a job without a proof) is NOT_FOUND", async (t) => {
       error.code === "NOT_FOUND" &&
       /job-missing/.test(error.message),
   );
+});
+
+test("an invalid job id is rejected before any path is joined or deleted", async (t) => {
+  const project = prepareProject(t);
+  const store = await openWriter(t, project.dir);
+
+  const invalid = ["..", "../escape", "a/b", "a\\b", "/tmp/escape", ".hidden", "job 1", "job\nid", "job..1", ""];
+  for (const jobId of invalid) {
+    await assert.rejects(
+      () => exportProofBundle(store, jobId),
+      (error: unknown) => {
+        assert.ok(error instanceof EspecError, `${JSON.stringify(jobId)}: expected EspecError`);
+        assert.equal(error.code, "NOT_FOUND", `${JSON.stringify(jobId)}: code`);
+        assert.match(error.message, /invalid job id/, `${JSON.stringify(jobId)}: message`);
+        return true;
+      },
+    );
+  }
+
+  assert.equal(existsSync(join(project.dir, ESPEC_DIR, "export")), false, "no bundle dir is created");
+  assert.equal(existsSync(join(project.dir, "escape")), false, "no escaped dir is created");
+});
+
+test("espec export rejects a traversal job id through the CLI and writes nothing", async (t) => {
+  const dir = tempProject(t);
+  const writer = await openStore({ projectDir: dir });
+  await writer.close();
+
+  const stderr = outputSink();
+  // The CLI may refuse the id itself or propagate the bundle check's NOT_FOUND;
+  // either way the exit is non-zero and nothing is written.
+  const code = await runCli(["export", "../escape"], { projectDir: dir, stderr }).then(
+    (exit) => exit,
+    (error: unknown) => reportError(error, stderr),
+  );
+
+  assert.equal(code, 1);
+  assert.match(stderr.text(), /invalid job id/i);
+  assert.equal(existsSync(join(dir, ESPEC_DIR, "export")), false);
 });
 
 test("exporting twice is idempotent: the bundle is derived, never read back", async (t) => {

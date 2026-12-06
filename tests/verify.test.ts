@@ -5,7 +5,7 @@
  * files outside `specPaths`.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -155,4 +155,60 @@ test("overlay adds a spec file the candidate dir did not have", async (t) => {
 
   assert.equal(readFileSync(join(dir, "spec", "added.md"), "utf8"), "spec added after the candidate\n");
   await verifySpecs(dir, specCommitOid, ["spec/"], { repo: project.dir });
+});
+
+test("a symlink under a spec path is SPEC_MISMATCH, even when it reads like the approved bytes", async (t) => {
+  const project = initGitProject(t);
+  const specCommitOid = approvedSpecs(project.dir);
+  const dir = join(tempProject(t), "prove");
+  await materialize(specCommitOid, dir, { repo: project.dir });
+  // The target holds the approved content: following the link would pass, so the
+  // walk must report the link itself instead of hashing through it.
+  symlinkSync(join(dir, "spec", "example.md"), join(dir, "spec", "link.md"));
+
+  await assert.rejects(
+    () => verifySpecs(dir, specCommitOid, ["spec/"], { repo: project.dir }),
+    (error: unknown) => {
+      assert.ok(isSpecMismatch(error), `expected SPEC_MISMATCH, got ${String(error)}`);
+      assert.match(oneLine(error), /spec path is a symlink: "spec\/link\.md"/);
+      return true;
+    },
+  );
+});
+
+test("a symlink replacing an approved spec file is SPEC_MISMATCH, not a silent match", async (t) => {
+  const project = initGitProject(t);
+  const specCommitOid = approvedSpecs(project.dir);
+  const dir = join(tempProject(t), "prove");
+  await materialize(specCommitOid, dir, { repo: project.dir });
+  const target = join(dir, "spec", "nested", "extra.md");
+  rmSync(join(dir, "spec", "example.md"));
+  symlinkSync(target, join(dir, "spec", "example.md"));
+
+  await assert.rejects(
+    () => verifySpecs(dir, specCommitOid, ["spec/"], { repo: project.dir }),
+    (error: unknown) => {
+      assert.ok(isSpecMismatch(error), `expected SPEC_MISMATCH, got ${String(error)}`);
+      assert.match(oneLine(error), /spec path is a symlink: "spec\/example\.md"/);
+      return true;
+    },
+  );
+});
+
+test("a symlink cycle under specPaths is SPEC_MISMATCH, not unbounded recursion", async (t) => {
+  const project = initGitProject(t);
+  const specCommitOid = approvedSpecs(project.dir);
+  const dir = join(tempProject(t), "prove");
+  await materialize(specCommitOid, dir, { repo: project.dir });
+  // spec/loop -> .. resolves to the PROVE dir, so following it would loop forever.
+  symlinkSync("..", join(dir, "spec", "loop"));
+
+  await assert.rejects(
+    () => verifySpecs(dir, specCommitOid, ["spec/"], { repo: project.dir }),
+    (error: unknown) => {
+      assert.ok(isSpecMismatch(error), `expected SPEC_MISMATCH, got ${String(error)}`);
+      assert.match(oneLine(error), /spec path is a symlink: "spec\/loop"/);
+      return true;
+    },
+  );
 });

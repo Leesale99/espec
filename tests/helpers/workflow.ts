@@ -162,12 +162,44 @@ export function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Deadline for test polling. A loaded CI machine can be an order of magnitude
+ * slower than a laptop, so the default is generous; `ESPEC_TEST_TIMEOUT_MS`
+ * overrides it per run. The interval stays small, so the common case is fast.
+ */
+export const TEST_POLL_TIMEOUT_MS = positiveFromEnv("ESPEC_TEST_TIMEOUT_MS", 30_000);
+export const TEST_POLL_INTERVAL_MS = 20;
+
+function positiveFromEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim().length === 0) return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+/** The memo key a delivered signal occupies on its task; absent means it was never delivered. */
+export function signalMemoKey(signalName: string, key: string): string {
+  return `pi.signal.${signalName}/${key}`;
+}
+
+/** Read the durable memo of one signal key, without spending it or waking the task. */
+export async function readSignalMemo<T>(
+  store: Store,
+  taskId: number,
+  signalName: string,
+  key: string,
+): Promise<T | undefined> {
+  const task = await store.harness.getTask(taskId as never, BACKGROUND_CONTEXT);
+  const memos = task?.memos as Record<string, { value?: T }> | undefined;
+  return memos?.[signalMemoKey(signalName, key)]?.value;
+}
+
 /** Wait for the job checkpoint document to reach `phase`. */
 export async function waitForJobPhase(
   store: Store,
   taskId: number,
   phase: string,
-  timeoutMs = 10_000,
+  timeoutMs = TEST_POLL_TIMEOUT_MS,
 ): Promise<Record<string, unknown>> {
   const deadline = Date.now() + timeoutMs;
   let last: unknown;
@@ -183,7 +215,7 @@ export async function waitForJobPhase(
         `job task ${taskId} ended ${task.state.outcome.status} before reaching ${phase}: ${JSON.stringify(value)}`,
       );
     }
-    await delay(20);
+    await delay(TEST_POLL_INTERVAL_MS);
   }
   throw new Error(`job did not reach ${phase}: ${JSON.stringify(last)}`);
 }
@@ -216,13 +248,13 @@ export async function sendSpecApproval(
 export async function waitForProof(
   store: Store,
   jobId: string,
-  timeoutMs = 10_000,
+  timeoutMs = TEST_POLL_TIMEOUT_MS,
 ): Promise<Proof> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const proof = await store.getProof(jobId);
     if (proof !== undefined) return proof;
-    await delay(20);
+    await delay(TEST_POLL_INTERVAL_MS);
   }
   throw new Error(`no proof for job ${jobId}`);
 }

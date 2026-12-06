@@ -18,7 +18,7 @@ import type { Job } from "../src/domain/models.ts";
 import { exportProofBundle } from "../src/export.ts";
 import { capture } from "../src/git/capture.ts";
 import { PROOF_DOC_KIND, openStore, type Store } from "../src/runtime/store.ts";
-import { configureWorkflow, startJob } from "../src/workflow/job.ts";
+import { configureWorkflow, currentWorkflowConfiguration, startJob } from "../src/workflow/job.ts";
 import { specApproval } from "../src/workflow/signals.ts";
 import type { AgentRequest, AgentRunner } from "../src/execution/agent.ts";
 import {
@@ -97,6 +97,43 @@ test("/start is immutable and a second live job is SLOT_BUSY", async (t) => {
   assert.deepEqual(after.input, { planId, rev: 1, baselineOid: started.job.baselineOid });
   assert.deepEqual(after.input, before.input);
   assert.notEqual(after.state.status, "terminal");
+});
+
+test("a rejected /start leaves the installed workflow config untouched", async (t) => {
+  const { store, planId } = await openWorkflow(t, defaultWorkflowConfig());
+  const original = passAgent();
+  const started = await startJob(store, planId, { agents: original });
+  await waitForJobPhase(store, started.taskId, "awaiting_spec");
+
+  const before = currentWorkflowConfiguration();
+  assert.equal(before?.agents, original);
+
+  const injected = fakeAgent(() => "a rejected start must not install me");
+  await assert.rejects(
+    () => startJob(store, planId, { agents: injected, hooks: {} }),
+    (error: unknown) => error instanceof EspecError && error.code === "SLOT_BUSY",
+  );
+
+  const after = currentWorkflowConfiguration();
+  assert.equal(after?.agents, original, "the previous agent runner is restored/kept");
+  assert.equal(after?.hooks, before?.hooks, "the previous hooks are restored/kept");
+});
+
+test("a second open of the same project keeps an injected workflow agent", async (t) => {
+  const project = prepareProject(t, defaultWorkflowConfig());
+  const first = await openStore({ projectDir: project.dir });
+  t.after(async () => {
+    await first.close().catch(() => undefined);
+  });
+
+  const injected = passAgent();
+  configureWorkflow({ projectDir: project.dir, agents: injected });
+  const second = await openStore({ projectDir: project.dir });
+  t.after(async () => {
+    await second.close().catch(() => undefined);
+  });
+
+  assert.equal(currentWorkflowConfiguration()?.agents, injected);
 });
 
 test("checks.red non-zero goes to needs_human with no capture and no retention ref", async (t) => {
@@ -258,6 +295,8 @@ test("a mismatched specCommitOid goes to needs_human and never advances", async 
 
   const job = (await waitForJobPhase(store, started.taskId, "needs_human")) as unknown as Job;
   assert.match(String(job.reason), /spec approval mismatch/);
+  assert.match(String(job.reason), /recovery: \/retry red/);
+  assert.ok(!String(job.reason).includes("\n"), "the reason stays one line");
   assert.notEqual(job.phase, "green");
 });
 

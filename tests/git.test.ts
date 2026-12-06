@@ -70,7 +70,7 @@ async function stageFrom(repo: Repo, minus?: string[], name = "task-1"): Promise
   return stage;
 }
 
-function spec(baseline: string, taskId = "task-1", captureAt = FIXED_DATE): CaptureSpec {
+function spec(baseline: string, taskId = "101", captureAt = FIXED_DATE): CaptureSpec {
   return { baselineOid: baseline, taskId, captureAt, message: "espec: red capture" };
 }
 
@@ -145,6 +145,42 @@ test("materialize creates a missing target directory, even outside the repo", as
   assert.deepEqual(filesUnder(target), ["README.md", "spec/feature.md", "src/app.ts"]);
 });
 
+test("materialize archives the named repo even when ambient GIT_* point elsewhere", async (t) => {
+  const repo = makeRepo(t);
+  const decoy = makeRepo(t);
+  writeFileSync(join(decoy.dir, "README.md"), "# decoy\n");
+  git(decoy.dir, ["add", "-A"]);
+  git(decoy.dir, ["commit", "-q", "-m", "decoy"]);
+
+  // A hostile environment redirecting git at the decoy repository. The decoy
+  // does not even contain the baseline commit, so a leaking spawn would fail.
+  const hostile: Record<string, string> = {
+    GIT_DIR: join(decoy.dir, ".git"),
+    GIT_WORK_TREE: decoy.dir,
+    GIT_INDEX_FILE: join(decoy.dir, ".git", "index"),
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "core.worktree",
+    GIT_CONFIG_VALUE_0: decoy.dir,
+  };
+  const saved = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(hostile)) {
+    saved.set(key, process.env[key]);
+    process.env[key] = value;
+  }
+  t.after(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const stage = stageDir(repo, "hostile-env");
+  await materialize(repo.baseline, stage, { repo: repo.dir });
+
+  assert.deepEqual(filesUnder(stage), ["README.md", "spec/feature.md", "src/app.ts"]);
+  assert.equal(readFileSync(join(stage, "README.md"), "utf8"), "# demo\n", "the named repo's bytes win");
+});
+
 test("capture commits the stage dir onto the baseline and writes the retention ref", async (t) => {
   const repo = makeRepo(t);
   const stage = await stageFrom(repo);
@@ -157,7 +193,7 @@ test("capture commits the stage dir onto the baseline and writes the retention r
 
   assert.match(result.oid, /^[0-9a-f]{40,64}$/);
   assert.deepEqual(result.changed, ["spec/feature.md"]);
-  assert.equal(git(repo.dir, ["rev-parse", "refs/espec/task-1"]), result.oid);
+  assert.equal(git(repo.dir, ["rev-parse", "refs/espec/101"]), result.oid);
   assert.equal(git(repo.dir, ["rev-parse", `${result.oid}^`]), repo.baseline, "parent is the baseline");
   assert.equal(existsSync(join(stage, ".git")), false, "capture must not create .git in the stage dir");
   assert.match(git(repo.dir, ["cat-file", "-p", result.oid]), /^espec: red capture$/m);
@@ -195,11 +231,29 @@ test("capture is reproducible and rewrites a missing retention ref", async (t) =
   assert.deepEqual(second.changed, first.changed);
 
   // Crash window: object created, ref lost. Recovery recomputes and rewrites it.
-  git(repo.dir, ["update-ref", "-d", "refs/espec/task-1"]);
+  git(repo.dir, ["update-ref", "-d", "refs/espec/101"]);
   assert.deepEqual(retentionRefs(repo.dir), []);
   const recovered = await capture(stage, spec(repo.baseline), { restrictTo: ["spec/"], repo: repo.dir });
   assert.equal(recovered.oid, first.oid);
-  assert.equal(git(repo.dir, ["rev-parse", "refs/espec/task-1"]), first.oid);
+  assert.equal(git(repo.dir, ["rev-parse", "refs/espec/101"]), first.oid);
+});
+
+test("capture refuses a non-numeric task id before creating any object or ref", async (t) => {
+  const repo = makeRepo(t);
+  const stage = await stageFrom(repo);
+  const commitsBefore = commitObjects(repo.dir);
+
+  await assert.rejects(
+    () => capture(stage, spec(repo.baseline, "task-1"), { restrictTo: ["spec/"], repo: repo.dir }),
+    (error: unknown) => {
+      assert.ok(isCaptureFailed(error), `expected CAPTURE_FAILED, got ${String(error)}`);
+      assert.match((error as EspecError).message, /task id must be numeric/);
+      return true;
+    },
+  );
+
+  assert.equal(commitObjects(repo.dir), commitsBefore, "no commit object is created");
+  assert.deepEqual(retentionRefs(repo.dir), [], "no retention ref is written");
 });
 
 test("a different captureAt yields a different OID", async (t) => {
@@ -208,7 +262,7 @@ test("a different captureAt yields a different OID", async (t) => {
   writeFileSync(join(stage, "spec", "feature.md"), "# feature\nmore\n");
 
   const first = await capture(stage, spec(repo.baseline), { restrictTo: ["spec/"], repo: repo.dir });
-  const later = await capture(stage, spec(repo.baseline, "task-1", "2024-01-02T00:00:00Z"), {
+  const later = await capture(stage, spec(repo.baseline, "101", "2024-01-02T00:00:00Z"), {
     restrictTo: ["spec/"],
     repo: repo.dir,
   });
@@ -257,7 +311,7 @@ test("capture works on a stage dir outside the repository", async (t) => {
   const result = await capture(stage, spec(repo.baseline), { restrictTo: ["spec/"], repo: repo.dir });
 
   assert.deepEqual(result.changed, ["spec/feature.md"], "tree paths are stage-relative");
-  assert.equal(git(repo.dir, ["rev-parse", "refs/espec/task-1"]), result.oid);
+  assert.equal(git(repo.dir, ["rev-parse", "refs/espec/101"]), result.oid);
   assert.deepEqual(treeFiles(repo.dir, result.oid), ["README.md", "spec/feature.md", "src/app.ts"]);
 });
 
@@ -310,6 +364,30 @@ test("changedPaths returns an empty list for identical OIDs", async (t) => {
   const repo = makeRepo(t);
 
   assert.deepEqual(await changedPaths(repo.baseline, repo.baseline, { repo: repo.dir }), []);
+});
+
+test("changedPaths keeps a file name containing a newline intact (NUL-separated)", async (t) => {
+  const repo = makeRepo(t);
+  writeFileSync(join(repo.dir, "line\nbreak.txt"), "weird name\n");
+  git(repo.dir, ["add", "-A"]);
+  git(repo.dir, ["commit", "-q", "-m", "newline name"]);
+  const second = git(repo.dir, ["rev-parse", "HEAD"]);
+
+  assert.deepEqual(await changedPaths(repo.baseline, second, { repo: repo.dir }), ["line\nbreak.txt"]);
+});
+
+test("changedPaths refuses a non-OID operand instead of letting git parse it as an option", async (t) => {
+  const repo = makeRepo(t);
+
+  await assert.rejects(
+    () => changedPaths("--output=/tmp/espec-injected", repo.baseline, { repo: repo.dir }),
+    (error: unknown) => {
+      assert.ok(error instanceof EspecError, `expected EspecError, got ${String(error)}`);
+      assert.equal(error.code, "NOT_FOUND");
+      assert.match(error.message, /is not a full object id/);
+      return true;
+    },
+  );
 });
 
 test("changedPaths fails NOT_FOUND with git's stderr for an unknown OID", async (t) => {

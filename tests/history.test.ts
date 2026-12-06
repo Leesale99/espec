@@ -233,7 +233,7 @@ test("espec log rejects an unknown job with NOT_FOUND and a non-zero exit", asyn
   assert.ok(failure instanceof EspecError);
   assert.equal(failure.code, "NOT_FOUND");
   assert.equal(reportError(failure, stderr), 1);
-  assert.match(stderr.text(), /^espec: NOT_FOUND: .*job-missing/m);
+  assert.match(stderr.text(), /^espec: ESPEC_NOT_FOUND: .*job-missing/m);
 });
 
 test("espec log prints a settled job's proof and check logs beside a live writer", async (t) => {
@@ -311,4 +311,35 @@ test("espec log without exactly one job prints usage and exits 1", async (t) => 
   assert.equal(await runCli(["log"], { projectDir: dir, stderr }), 1);
   assert.match(stderr.text(), /espec: usage: espec log <job>/);
   assert.equal(await runCli(["log", "a", "b"], { projectDir: dir, stderr: outputSink() }), 1);
+});
+
+test("listHistory follows the storage cursor beyond one page", async (t) => {
+  const dir = tempProject(t);
+  const writer = await openStore({ projectDir: dir });
+  try {
+    /** One more than the store's internal `scanTasks` page size. */
+    const total = 105;
+    const settled: string[] = [];
+    for (let index = 0; index < total; index++) {
+      const suffix = String(index).padStart(3, "0");
+      const seeded = await seedJob(writer, { planId: `plan-page-${suffix}`, rev: index + 1 });
+      await settleJob(writer, seeded.taskId);
+      settled.push(seeded.job.jobId);
+    }
+
+    const history = await writer.listHistory();
+    assert.equal(history.length, total, "every settled job on both pages is returned");
+    assert.deepEqual(
+      history.map((row) => row.jobId),
+      settled,
+      "ascending task-id order survives the page boundary",
+    );
+    assert.deepEqual(
+      history.map((row) => row.planId),
+      Array.from({ length: total }, (_unused, index) => `plan-page-${String(index).padStart(3, "0")}`),
+    );
+    assert.ok(history.every((row) => row.status === "aborted"));
+  } finally {
+    await writer.close();
+  }
 });
