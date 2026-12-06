@@ -93,9 +93,20 @@ export interface BeforeCaptureInfo {
   readonly attempt: Attempt;
 }
 
+export interface AfterPromoteInfo {
+  readonly projectDir: string;
+  readonly job: Job;
+  readonly candidateOid: string;
+}
+
 /** Test-only observation points; production passes nothing. */
 export interface WorkflowHooks {
   beforeCapture?(info: BeforeCaptureInfo, signal: AbortSignal): void | Promise<void>;
+  /**
+   * Right after the CAS moved the branch and before the `done` + terminal commit:
+   * the window where the ref is promoted but the job still looks live.
+   */
+  afterPromote?(info: AfterPromoteInfo, signal: AbortSignal): void | Promise<void>;
 }
 
 export interface WorkflowConfiguration {
@@ -610,9 +621,9 @@ async function gate(
   }
 
   const state = await runtime.readSignal(specApproval, attempt.taskId, context);
-  if (state === undefined || state.kind === "expired") {
-    // Nothing woke us (or the deadline model never set one): wait again on the
-    // same, still unconsumed key.
+  if (state === undefined) {
+    // Nothing woke us: wait again on the same, still unconsumed key. No deadline:
+    // a human gate must stay open, and an `until` would expire the key with it.
     await runtime.commit(
       () => ({
         status: "sleeping",
@@ -621,6 +632,21 @@ async function gate(
       }),
       context,
     );
+    return;
+  }
+  if (state.kind === "expired") {
+    // A legacy deadline expired the key (an expired key cannot be waited on again), so
+    // this park lists none and only time wakes it.
+    await runtime.commit(async (tx) => {
+      const draft = await draftJob(tx, task.id);
+      draft.phase = "needs_human";
+      draft.reason = oneLine("spec approval window expired");
+      return {
+        status: "sleeping",
+        until: runtime.now() + PARK_MS,
+        checkpoint: { phase: "needs_human", work: parkedWork(work) },
+      };
+    }, context);
     return;
   }
 
@@ -920,8 +946,9 @@ async function proveJob(
     return {
       status: "sleeping",
       // A failed PROVE parks retryable; a passed one waits for its promote request.
+      // Signal-carrying parks carry no deadline: pi-durable expires every listed
+      // key once an `until` wins, and an expired key can never be waited on again.
       signals: passed ? [promoteRequest.key(proofId)] : retryKeys(draft),
-      until: runtime.now() + PARK_MS,
       checkpoint,
     };
   }, context);
@@ -941,12 +968,12 @@ async function promoteProved(
 ): Promise<void> {
   const state = await runtime.readSignal(promoteRequest, proofId, context);
   if (state === undefined) {
-    // Nothing woke us: wait again on the same, still unconsumed key.
+    // Nothing woke us: wait again on the same, still unconsumed key, with no
+    // deadline, so the key can never be expired by the wait itself.
     await runtime.commit(
       () => ({
         status: "sleeping",
         signals: [promoteRequest.key(proofId)],
-        until: runtime.now() + PARK_MS,
         checkpoint: { phase: "proved", work },
       }),
       context,
@@ -970,17 +997,28 @@ async function promoteProved(
   const job = await readJob(runtime, task.id, context);
   const proof = (await runtime.snapshot(ProofDoc, job.jobId, context)) as unknown as Proof | undefined;
 
+  let promoted: string;
   try {
-    await validateAndPromote({
-      proof,
-      request: { proofId, candidateOid: state.value.candidateOid },
-      branch: runtimeConfig().branch,
-      repo: workflowRuntime().projectDir,
-    });
+    promoted = (
+      await validateAndPromote({
+        proof,
+        request: { proofId, candidateOid: state.value.candidateOid },
+        branch: runtimeConfig().branch,
+        repo: workflowRuntime().projectDir,
+      })
+    ).promoted;
   } catch (error) {
     if (!(error instanceof EspecError)) throw error;
     await parkNeedsHuman(task, runtime, context, work, `${error.code}: ${error.message}`);
     return;
+  }
+
+  const hooks = workflowRuntime().hooks;
+  if (hooks?.afterPromote !== undefined) {
+    await hooks.afterPromote(
+      { projectDir: workflowRuntime().projectDir, job, candidateOid: promoted },
+      runtime.signal,
+    );
   }
 
   // The branch moved: the phase write and the terminal transition share one commit.
@@ -1020,10 +1058,13 @@ async function parkNeedsHuman(
     draft.phase = "needs_human";
     draft.reason = oneLine(reason);
     mutate?.(draft);
+    const keys = retryKeys(draft);
     return {
       status: "sleeping",
-      signals: retryKeys(draft),
-      until: runtime.now() + PARK_MS,
+      // A retry park waits on a key, so it carries no deadline: pi-durable may not
+      // expire the gate under the human. A job with no attempt yet lists no key and
+      // keeps the deadline, because a sleep needs something to wait for.
+      ...(keys.length === 0 ? { until: runtime.now() + PARK_MS } : { signals: keys }),
       checkpoint: { phase: "needs_human", work: parkedWork(work) },
     };
   }, context);
@@ -1120,12 +1161,12 @@ async function retryOrPark(
 
   const state = await runtime.readSignal(stageRetry, lastAttempt.taskId, context);
   if (state === undefined) {
-    // Nothing woke us: wait again on the same, still unconsumed key.
+    // Nothing woke us: wait again on the same, still unconsumed key, with no
+    // deadline, so the key can never be expired by the wait itself.
     await runtime.commit(
       () => ({
         status: "sleeping",
         signals: [stageRetry.key(lastAttempt.taskId)],
-        until: runtime.now() + PARK_MS,
         checkpoint: { phase: "needs_human", work },
       }),
       context,

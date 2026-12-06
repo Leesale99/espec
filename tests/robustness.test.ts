@@ -587,6 +587,91 @@ test("a rejected promotion leaves the ref exactly where it was: baseline or the 
 });
 
 /* -------------------------------------------------------------------------- */
+/* (c2) crash window during promotion: the ref moved, the commit did not      */
+/* -------------------------------------------------------------------------- */
+
+test("crash window during promotion: the CAS moved the ref; resume re-checks and never promotes a different candidate", async (t) => {
+  const project = prepareProject(t, defaultWorkflowConfig());
+  const reached = deferred<{ readonly candidateOid: string }>();
+
+  let store = await openStore({ projectDir: project.dir });
+  const plan = await seedPlan(store, { planId: "plan-promote-crash" });
+  const started = await startJob(store, plan.planId, {
+    agents: stageAgent(),
+    hooks: {
+      async afterPromote(info, signal) {
+        reached.resolve(info);
+        await new Promise<void>((_, reject) => {
+          if (signal.aborted) {
+            reject(new Error("closed"));
+            return;
+          }
+          signal.addEventListener("abort", () => reject(new Error("closed")), { once: true });
+        });
+      },
+    },
+  });
+
+  const waiting = (await waitForJobPhase(store, started.taskId, "awaiting_spec")) as unknown as Job;
+  const red = attemptAt(waiting, 0);
+  await sendSpecApproval(store, started.taskId, { taskId: red.taskId, capturedOid: String(red.capturedOid) });
+  const job = (await waitForJobPhase(store, started.taskId, "proved")) as unknown as Job;
+  const proof = await waitForProof(store, job.jobId);
+  assert.equal(refOid(project.dir, MAIN), project.baselineOid);
+
+  assert.equal(await deliverPromote(store, started.taskId, proofIdFor(job), proof.candidateOid), "delivered");
+
+  // The kill lands after `validateAndPromote` resolved and before the `done` +
+  // terminal commit: the ref has moved, the phase write has not.
+  const atHook = await reached.promise;
+  assert.equal(atHook.candidateOid, proof.candidateOid);
+  assert.equal(refOid(project.dir, MAIN), proof.candidateOid, "the CAS already moved the branch");
+  const live = (await readJob(store, started.taskId)) as unknown as Job;
+  assert.equal(live.phase, "proved", "the `done` commit was the one lost");
+  const taskBefore = await store.harness.getTask(started.taskId, BACKGROUND_CONTEXT);
+  assert.notEqual(taskBefore?.state.status, "terminal", "the job never reached its terminal outcome");
+
+  await store.close();
+
+  store = await openStore({ projectDir: project.dir });
+  t.after(async () => {
+    await store.close().catch(() => undefined);
+  });
+  configureWorkflow({ projectDir: project.dir, agents: stageAgent() });
+  store.resume();
+
+  // The wake replays: `readSignal` re-delivers the consumed value, `validateAndPromote`
+  // re-runs, the CAS refuses because its old value is gone, and `git/promote.ts`
+  // classifies the postcondition as PROMOTE_ALREADY rather than moving anything.
+  const parked = (await waitForJobPhase(store, started.taskId, "needs_human")) as unknown as Job;
+  assert.match(String(parked.reason), /^PROMOTE_ALREADY: /, `reason was ${String(parked.reason)}`);
+  assert.ok(!String(parked.reason).includes("\n"), "the reason is one line");
+
+  // The two invariants: the ref holds the candidate and nothing else, and no
+  // different candidate is ever promoted.
+  assert.equal(refOid(project.dir, MAIN), proof.candidateOid, "never a third value");
+  const heads = git(project.dir, ["for-each-ref", "--format=%(objectname)", MAIN]).trim();
+  assert.equal(heads, proof.candidateOid);
+  assert.deepEqual(await store.getProof(job.jobId), proof, "the proof is intact");
+  assert.deepEqual(parked.attempts, job.attempts, "recovery appended no attempt");
+
+  // The job is still live and retryable from there: `/retry green` runs a new
+  // GREEN attempt against the same approved spec and reaches a new proof.
+  const retried = await dispatchCommand(
+    { kind: "retry", stage: "green" },
+    { projectDir: project.dir, store, config: defaultWorkflowConfig(), turns: [] },
+  );
+  assert.match(retried.notice, /^retry delivered /);
+
+  const reproved = (await waitForJobPhase(store, started.taskId, "proved")) as unknown as Job;
+  const reproof = await waitForProof(store, reproved.jobId);
+  assert.equal(reproof.verdict, "passed");
+  assert.notEqual(reproof.proofId, proof.proofId, "the retry wrote a new proof under a new key");
+  assert.equal(reproof.specCommitOid, proof.specCommitOid, "the approved spec commit survives");
+  assert.equal(refOid(project.dir, MAIN), proof.candidateOid, "a retry moves no branch");
+});
+
+/* -------------------------------------------------------------------------- */
 /* (d) terminal fault: past restartLimit, terminal, slot-free, in history     */
 /* -------------------------------------------------------------------------- */
 

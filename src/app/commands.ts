@@ -247,7 +247,9 @@ async function promote(candidateOid: string | undefined, runtime: CommandRuntime
  * else: no attempt, no phase, no task, no Git. The workflow owns the new attempt
  * and the directory it runs in. A retry is never pre-authorized: only a
  * `needs_human` job is waiting on the key, so any other phase is a refusal that
- * names the phase.
+ * names the phase. A GREEN retry also needs the *last* attempt to be GREEN: a RED
+ * retry drops the approved spec commit, so re-running GREEN after one would be a
+ * request the workflow must refuse (no approved spec) — refused here instead.
  */
 async function retry(
   stage: RetryStage,
@@ -268,6 +270,15 @@ async function retry(
 
   const lastAttempt = job.attempts.at(-1);
   if (lastAttempt === undefined) return { notice: `job ${job.jobId} has no attempt to retry` };
+
+  // Only the latest attempt's stage is retryable: a RED retry after a failed
+  // proof superseded the approved spec, so GREEN has nothing left to run against
+  // and the workflow would reject the signal, spending the key for good.
+  if (stage === "green" && lastAttempt.stage !== "green") {
+    return {
+      notice: `job ${job.jobId} has no approved spec: the RED retry superseded it; /approve again after the new capture`,
+    };
+  }
 
   const delivered = await runtime.store.harness.signal(
     entry.taskId,

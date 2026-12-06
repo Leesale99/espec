@@ -20,9 +20,11 @@ import { proofIdFor, startJob } from "../src/workflow/job.ts";
 import { promoteRequest } from "../src/workflow/signals.ts";
 import {
   defaultWorkflowConfig,
+  delay,
   fakeAgent,
   git,
   prepareProject,
+  readJob,
   refOid,
   seedPlan,
   sendSpecApproval,
@@ -348,6 +350,48 @@ test("a mismatched candidateOid payload is PROMOTE_STALE: needs_human, ref stays
 
   // The refused job keeps its proof: nothing was rewritten by the refusal.
   assert.deepEqual(await store.getProof(job.jobId), proof);
+});
+
+test("a refused promotion's key stays single-use while the job is live, and a retry gets a fresh one", async (t) => {
+  const { project, store, started, job, proof } = await startProved(t);
+  const proofId = proofIdFor(job);
+  const request = commitOn(project.dir, project.baselineOid, "a candidate nobody proved");
+
+  assert.equal(await deliverPromote(store, started.taskId, proofId, request), "delivered");
+  const parked = (await waitForJobPhase(store, started.taskId, "needs_human")) as unknown as Job;
+  assert.match(String(parked.reason), /^PROMOTE_STALE: /);
+  assert.equal(refOid(project.dir, MAIN), project.baselineOid);
+
+  // The wake consumed the key while the task stayed live: the key is spent, so
+  // even the proof's own candidate cannot wake the park a second time.
+  assert.equal(await deliverPromote(store, started.taskId, proofId, proof.candidateOid), "duplicate");
+  await delay(300);
+  const still = (await readJob(store, started.taskId)) as unknown as Job;
+  assert.equal(still.phase, "needs_human", "no second wake: the phase is unchanged");
+  assert.equal(refOid(project.dir, MAIN), project.baselineOid, "no second wake, so no promotion");
+
+  // The park lists the retry key instead, which is fresh: `/retry green` runs a
+  // new GREEN attempt and a new PROVE, hence a new proofId and a new key.
+  const retried = await dispatchCommand(
+    { kind: "retry", stage: "green" },
+    { projectDir: project.dir, store, config: defaultWorkflowConfig(), turns: [] },
+  );
+  assert.match(retried.notice, /^retry delivered /);
+
+  const reproved = (await waitForJobPhase(store, started.taskId, "proved")) as unknown as Job;
+  const reproof = await waitForProof(store, reproved.jobId);
+  assert.equal(reproof.verdict, "passed");
+  assert.notEqual(reproof.proofId, proofId, "the retry's proof id is a new key");
+  assert.equal(reproof.proofId, proofIdFor(reproved));
+  assert.notEqual(reproof.candidateOid, proof.candidateOid, "a new capture, so a new candidate");
+  assert.equal(reproof.specCommitOid, proof.specCommitOid, "the approved spec commit is reused");
+  assert.equal(refOid(project.dir, MAIN), project.baselineOid, "PROVE moves no branch");
+
+  // And the fresh key promotes the retried candidate.
+  assert.equal(await deliverPromote(store, started.taskId, reproof.proofId, reproof.candidateOid), "delivered");
+  const settled = await store.harness.waitForTask(started.taskId, BACKGROUND_CONTEXT);
+  assert.equal(settled.state.outcome.status, "completed");
+  assert.equal(refOid(project.dir, MAIN), reproof.candidateOid);
 });
 
 test("a stale proofId key holds nothing, so the promote sleep keeps waiting", async (t) => {

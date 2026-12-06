@@ -83,6 +83,27 @@ function proveFailsOnce(t: TestContext): EspecConfig {
   return defaultWorkflowConfig({ checks: { red: [PASS], prove: [failsOnce(t)] } });
 }
 
+/** One check argv that exits 0 on its first run and 1 on every later run. */
+function passesOnce(t: TestContext): string[] {
+  const flag = join(tempProject(t), "already-passed");
+  return [
+    process.execPath,
+    "-e",
+    [
+      'const fs = require("node:fs");',
+      `const flag = ${JSON.stringify(flag)};`,
+      'const runs = fs.existsSync(flag) ? Number(fs.readFileSync(flag, "utf8")) : 0;',
+      'fs.writeFileSync(flag, String(runs + 1));',
+      "process.exit(runs === 0 ? 0 : 1);",
+    ].join(" "),
+  ];
+}
+
+/** RED passes its checks once, then fails them; PROVE fails its first attempt. */
+function redSuperseded(t: TestContext): EspecConfig {
+  return defaultWorkflowConfig({ checks: { red: [passesOnce(t)], prove: [failsOnce(t)] } });
+}
+
 function redAlwaysFails(): EspecConfig {
   return defaultWorkflowConfig({ checks: { red: [FAIL], prove: [PASS] } });
 }
@@ -403,6 +424,46 @@ test("/retry green refuses a job with no GREEN attempt", async (t) => {
   const unchanged = (await readJob(store, started.taskId)) as unknown as Job;
   assert.equal(unchanged.phase, "needs_human");
   assert.equal(unchanged.attempts.length, 1, "the refusal delivered no signal");
+});
+
+test("/retry green refuses a job whose approved spec a RED retry superseded, and spends no key", async (t) => {
+  const { project, store, started } = await approved(t, redSuperseded(t), "plan-retry-superseded");
+  const runtime = commandRuntime(project, store);
+
+  const failedProof = (await waitForJobPhase(store, started.taskId, "needs_human")) as unknown as Job;
+  assert.match(String(failedProof.reason), /checks\.prove failed/);
+  assert.equal(failedProof.attempts.at(-1)?.stage, "green", "the proof failed on the last GREEN attempt");
+
+  const redRetry = await dispatchCommand({ kind: "retry", stage: "red" }, runtime);
+  assert.match(redRetry.notice, /^retry delivered /);
+
+  // The RED retry fails its own checks, so the last attempt is RED and the job
+  // has no approved spec left: the RED transition dropped `specCommitOid`.
+  const superseded = await waitForAttempts(store, started.taskId, 3, "needs_human");
+  assert.deepEqual(superseded.attempts.map((attempt) => attempt.stage), ["red", "green", "red"]);
+  assert.match(String(superseded.reason), /checks\.red failed: /);
+  const lastRed = superseded.attempts.at(-1) as Attempt;
+
+  const refused = await dispatchCommand({ kind: "retry", stage: "green" }, runtime);
+  assert.equal(
+    refused.notice,
+    `job ${superseded.jobId} has no approved spec: the RED retry superseded it; /approve again after the new capture`,
+  );
+
+  // A refusal delivers no signal: no phase, no attempt, and the key is untouched.
+  await delay(200);
+  const unchanged = (await readJob(store, started.taskId)) as unknown as Job;
+  assert.equal(unchanged.phase, "needs_human");
+  assert.equal(unchanged.attempts.length, 3);
+  assert.deepEqual(unchanged.attempts.at(-1), lastRed);
+
+  // The same last attempt still retries: refusing client-side never spends the
+  // key, which is the whole point of not delivering a signal the workflow rejects.
+  const retried = await dispatchCommand({ kind: "retry", stage: "red" }, runtime);
+  assert.equal(retried.notice, `retry delivered for ${unchanged.jobId} attempt ${lastRed.taskId}`);
+  const after = await waitForAttempts(store, started.taskId, 4, "needs_human");
+  assert.deepEqual(after.attempts.map((attempt) => attempt.stage), ["red", "green", "red", "red"]);
+  assert.notEqual((after.attempts.at(-1) as Attempt).taskId, lastRed.taskId, "the retry is a new attempt");
 });
 
 test("a hand-rolled retry signal is refused by the workflow, not obeyed", async (t) => {
