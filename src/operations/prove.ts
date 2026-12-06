@@ -25,7 +25,7 @@ import type { Proof } from "../domain/models.ts";
 import { runChecks } from "../execution/checks.ts";
 import { materialize, overlay } from "../git/materialize.ts";
 import { verifySpecs } from "../git/verify.ts";
-import { ProofDoc } from "../runtime/store.ts";
+import { ProofDoc } from "../runtime/store/index.ts";
 
 export interface ProveInput {
   readonly projectDir: string;

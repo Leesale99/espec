@@ -24,8 +24,8 @@ import {
   openStore,
   openStoreReadOnly,
   type Store,
-} from "../src/runtime/store.ts";
-import { JobTask } from "../src/workflow/job.ts";
+} from "../src/runtime/store/index.ts";
+import { JobTask } from "../src/workflow/job/index.ts";
 import { makeFakeJob, makeFakePlan } from "./helpers/fakeJob.ts";
 import { outputSink, tempProject } from "./helpers/project.ts";
 import { git, prepareProject } from "./helpers/workflow.ts";

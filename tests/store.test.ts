@@ -18,7 +18,7 @@ import {
   openStore,
   openStoreReadOnly,
   type JobRow,
-} from "../src/runtime/store.ts";
+} from "../src/runtime/store/index.ts";
 import { seedFakeJob, type SeededFakeJob } from "./helpers/fakeJob.ts";
 import { outputSink, tempProject, writeConfig } from "./helpers/project.ts";
 

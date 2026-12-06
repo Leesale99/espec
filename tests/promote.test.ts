@@ -17,8 +17,8 @@ import { ERROR_CODES, EspecError } from "../src/domain/errors.ts";
 import type { Attempt, Job, Proof } from "../src/domain/models.ts";
 import { promote } from "../src/git/promote.ts";
 import { validateAndPromote, type PromotionRequest } from "../src/operations/promote.ts";
-import { openStore, type Store } from "../src/runtime/store.ts";
-import { proofIdFor, startJob } from "../src/workflow/job.ts";
+import { openStore, type Store } from "../src/runtime/store/index.ts";
+import { proofIdFor, startJob } from "../src/workflow/job/index.ts";
 import { promoteRequest } from "../src/workflow/signals.ts";
 import { tempProject } from "./helpers/project.ts";
 import {

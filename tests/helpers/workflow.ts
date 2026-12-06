@@ -12,8 +12,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 
 import type { EspecConfig } from "../../src/config.ts";
 import type { Plan, Proof } from "../../src/domain/models.ts";
-import type { AgentRequest, AgentResult, AgentRunner } from "../../src/execution/agent.ts";
-import { JobDoc, PlanDoc, type Store } from "../../src/runtime/store.ts";
+import type { AgentRequest, AgentResult, AgentRunner } from "../../src/execution/agent/index.ts";
+import { JobDoc, PlanDoc, type Store } from "../../src/runtime/store/index.ts";
 import { specApproval } from "../../src/workflow/signals.ts";
 import { tempProject, writeConfig } from "./project.ts";
 

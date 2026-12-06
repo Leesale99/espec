@@ -20,7 +20,7 @@ import { EspecError } from "../src/domain/errors.ts";
 import type { ProveInput } from "../src/operations/prove.ts";
 import { runProve, writeProof } from "../src/operations/prove.ts";
 import { verifySpecs } from "../src/git/verify.ts";
-import { openStore } from "../src/runtime/store.ts";
+import { openStore } from "../src/runtime/store/index.ts";
 import { tempProject } from "./helpers/project.ts";
 import { git, initGitProject, NODE } from "./helpers/workflow.ts";
 

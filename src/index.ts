@@ -23,8 +23,8 @@ export {
   STATE_FILE,
   openStore,
   openStoreReadOnly,
-} from "./runtime/store.ts";
-export type { JobHistoryRow, JobRow, OpenStoreOptions, ReadStore, Store } from "./runtime/store.ts";
+} from "./runtime/store/index.ts";
+export type { JobHistoryRow, JobRow, OpenStoreOptions, ReadStore, Store } from "./runtime/store/index.ts";
 export { LOCK_FILE, LOCK_STALE_MS, acquireLock } from "./runtime/lock.ts";
 export type { LockOptions, StoreLock } from "./runtime/lock.ts";
 export {
@@ -39,19 +39,19 @@ export {
   especTasks,
   proofIdFor,
   startJob,
-} from "./workflow/job.ts";
+} from "./workflow/job/index.ts";
 export type {
   StartedJob,
   StartJobOptions,
   WorkflowConfiguration,
   WorkflowHooks,
-} from "./workflow/job.ts";
+} from "./workflow/job/index.ts";
 export { commitPlan, newPlanId } from "./workflow/plan.ts";
 export type { PlanCommitInput, PlanCommitOptions } from "./workflow/plan.ts";
 export { promoteRequest, specApproval, stageRetry } from "./workflow/signals.ts";
 export type { PromotePayload, RetryStage, SpecApprovalPayload, StageRetryPayload } from "./workflow/signals.ts";
-export { AgentTask, createDurableAgentRunner } from "./execution/agent.ts";
-export type { AgentRunner } from "./execution/agent.ts";
+export { AgentTask, createDurableAgentRunner } from "./execution/agent/index.ts";
+export type { AgentRunner } from "./execution/agent/index.ts";
 export { promote } from "./git/promote.ts";
 export type { PromoteOptions } from "./git/promote.ts";
 export { changedPaths } from "./git/materialize.ts";

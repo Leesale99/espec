@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 
-import { openStore, type Store } from "../src/runtime/store.ts";
+import { openStore, type Store } from "../src/runtime/store/index.ts";
 import { commitPlan, newPlanId } from "../src/workflow/plan.ts";
 import { tempProject } from "./helpers/project.ts";
 

@@ -12,7 +12,7 @@ import { rm } from "node:fs/promises";
 
 import type { CheckResult } from "../execution/checks.ts";
 import { runChecks } from "../execution/checks.ts";
-import type { AgentModel, AgentRunContext, AgentRunner } from "../execution/agent.ts";
+import type { AgentModel, AgentRunContext, AgentRunner } from "../execution/agent/index.ts";
 import { materialize } from "../git/materialize.ts";
 
 export interface RedStageResult {

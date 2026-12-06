@@ -19,13 +19,13 @@ Phases expand the four milestones of `MVP.md` §12 (`M0`–`M3`) plus the pre-mi
 
 Stated once; never restated per phase.
 
-**Architecture rule (`MVP.md` §1).** The workflow owns the lifecycle and the plan commit. `workflow/job.ts` is the only writer of the `Job` checkpoint and the only place that decides the next phase; `workflow/plan.ts` is the only writer of the `Plan` doc family. Stages, operations, Git helpers, check execution, and UI perform narrower work and never advance a job, and no client writes a plan. Every phase's work items are checked against this rule before merge.
+**Architecture rule (`MVP.md` §1).** The workflow owns the lifecycle and the plan commit. `workflow/job/` is the only writer of the `Job` checkpoint and the only place that decides the next phase; `workflow/plan.ts` is the only writer of the `Plan` doc family. Stages, operations, Git helpers, check execution, and UI perform narrower work and never advance a job, and no client writes a plan. Every phase's work items are checked against this rule before merge.
 
 **Dependency rules (`MVP.md` §11), four, enforced by import structure.**
 
 1. `domain` imports nothing effectful.
 2. `git` imports no `workflow`, `operations`, or `app` module.
-3. `app` never bypasses workflow authority — only `workflow/job.ts` writes phase.
+3. `app` never bypasses workflow authority — only `workflow/job/` writes phase.
 4. Only `operations/prove.ts` writes `Proof`; only `git/promote.ts` moves a ref, invoked via `operations/promote.ts`.
 
 **Error taxonomy (`MVP.md` §5).** One `EspecError` with a free-string `code`; the whole vocabulary is `ESPEC_RUNNING · SLOT_BUSY · CONFIG_INVALID · CAPTURE_FAILED · CHECK_FAILED · SPEC_MISMATCH · PROMOTE_STALE · PROMOTE_ALREADY · NOT_FOUND`. No new codes, no refusal matrices, no per-code rows. CLI prints and exits non-zero.
@@ -91,7 +91,7 @@ Stated once; never restated per phase.
 - `status --json` opens beside a live writer, prints valid JSON, exits 0 (`MVP.md` §9's read-only verbs rely on this).
 - Close/reopen resumes: a pending or sleeping task survives and the dashboard redraws from the checkpoint (`MVP.md` §14 facts 3, 6; §10 fact 3 — a close is not a crash).
 - Lock released on every exit path, including a thrown `EspecError`; a subsequent start acquires it.
-- `runtime/store.ts` is the only module importing the harness's open function.
+- `runtime/store/` is the only module group importing the harness's open function.
 
 **Risks / open questions.**
 - `MVP.md` §9 caveat, recorded once: keep the lock's `update` heartbeat alive by keeping long work async. Phase 1 has no long work; Phase 2 inherits the constraint.

@@ -21,7 +21,7 @@ export interface Attempt {
   captureAt?: string;
 }
 
-/** Checkpoint document on the job task; written only by `workflow/job.ts`. */
+/** Checkpoint document on the job task; written only by `workflow/job/`. */
 export interface Job {
   jobId: string;
   planId: string;

@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 
 import type { Plan } from "../domain/models.ts";
-import { PlanDoc, type Store } from "../runtime/store.ts";
+import { PlanDoc, type Store } from "../runtime/store/index.ts";
 
 /** What a client supplies: the goal, and the body it assembled from its own context. */
 export interface PlanCommitInput {

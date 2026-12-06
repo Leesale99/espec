@@ -14,7 +14,7 @@ import { join, resolve } from "node:path";
 import lockfile from "proper-lockfile";
 
 import { ERROR_CODES, EspecError } from "../domain/errors.ts";
-import { ESPEC_DIR } from "./store.ts";
+import { ESPEC_DIR } from "./store/index.ts";
 
 export const LOCK_FILE = "app.lock";
 

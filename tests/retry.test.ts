@@ -18,8 +18,8 @@ import { dispatchCommand, parseCommand, type CommandRuntime } from "../src/app/c
 import type { EspecConfig } from "../src/config.ts";
 import type { Attempt, Job } from "../src/domain/models.ts";
 import type { Phase } from "../src/domain/phase.ts";
-import { openStore, type Store } from "../src/runtime/store.ts";
-import { proofIdFor, startJob } from "../src/workflow/job.ts";
+import { openStore, type Store } from "../src/runtime/store/index.ts";
+import { proofIdFor, startJob } from "../src/workflow/job/index.ts";
 import { promoteRequest, stageRetry } from "../src/workflow/signals.ts";
 import {
   TEST_POLL_INTERVAL_MS,

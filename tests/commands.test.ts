@@ -15,9 +15,9 @@ import {
 } from "../src/app/commands.ts";
 import type { PlanTurn } from "../src/app/views/plan.ts";
 import type { Attempt, Job } from "../src/domain/models.ts";
-import { buildPlanPrompt, loadPrompt, parseModel, type ConversationAgent } from "../src/execution/agent.ts";
-import { JobDoc, ProofDoc, openStore, type JobEntry, type Store } from "../src/runtime/store.ts";
-import { proofIdFor, startJob } from "../src/workflow/job.ts";
+import { buildPlanPrompt, loadPrompt, parseModel, type ConversationAgent } from "../src/execution/agent/index.ts";
+import { JobDoc, ProofDoc, openStore, type JobEntry, type Store } from "../src/runtime/store/index.ts";
+import { proofIdFor, startJob } from "../src/workflow/job/index.ts";
 import { promoteRequest, specApproval, stageRetry } from "../src/workflow/signals.ts";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";

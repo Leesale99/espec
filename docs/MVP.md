@@ -158,7 +158,7 @@ That is the whole lifecycle taxonomy — every refusal that decides a job's next
 - Commands express operator intent. They do not write job phases, write durable records, run Git operations, construct proofs, or move refs. `/commit plan` requests the workflow's plan-commit authority. One authority serves every client — the TUI today, a GUI and the main conversation later — so a view stays a translator of operator intent, never a writer.
 - The workflow is the only writer of job lifecycle state. Operations return results; the workflow decides what those results mean for the phase.
 
-Two test files assert the structural property, and they check routing and imports rather than a registry. `tests/commands.test.ts` pushes every host command through `routeEditorText` and asserts that the dispatcher ran while the plan submitter was never called — plus, for the signal-only commands, that exactly one signal (or one `abortTask`) is delivered and the checkpoint, the `Proof`, and the branch are unchanged after the command returns. `tests/imports.test.ts` reads the sources and guards the call sites: `git/` and `execution/` import no `workflow/`, `operations/`, or `app/` module; `operations/` imports neither `app/` nor `workflow/` and assigns no phase; only `workflow/job.ts` assigns `phase`; only `workflow/plan.ts` writes the `Plan` doc family; only `operations/prove.ts` writes `Proof`; only `git/promote.ts` moves `refs/heads/`; `app/` imports no operation or Git module; and `runtime/store.ts` is the only opener of the harness storage. That is the structure: the single `switch` in `dispatchCommand` is the only command routing, every branch returns before a submit, and a new path that broke the rule would have to break an import guard to exist. No prompt is a trust boundary; nothing substitutes for structure.
+Two test files assert the structural property, and they check routing and imports rather than a registry. `tests/commands.test.ts` pushes every host command through `routeEditorText` and asserts that the dispatcher ran while the plan submitter was never called — plus, for the signal-only commands, that exactly one signal (or one `abortTask`) is delivered and the checkpoint, the `Proof`, and the branch are unchanged after the command returns. `tests/imports.test.ts` reads the sources and guards the call sites: `git/` and `execution/` import no `workflow/`, `operations/`, or `app/` module; `operations/` imports neither `app/` nor `workflow/` and assigns no phase; only `workflow/job/` assigns `phase`; only `workflow/plan.ts` writes the `Plan` doc family; only `operations/prove.ts` writes `Proof`; only `git/promote.ts` moves `refs/heads/`; `app/` imports no operation or Git module; and `runtime/store/` holds the only opener of the harness storage. That is the structure: the single `switch` in `dispatchCommand` is the only command routing, every branch returns before a submit, and a new path that broke the rule would have to break an import guard to exist. No prompt is a trust boundary; nothing substitutes for structure.
 
 ## 7. Git surface
 
@@ -265,7 +265,7 @@ src/
 
 ### Responsibility boundaries
 
-- **`workflow/job.ts`** owns the lifecycle. It starts child tasks, waits for them, applies stage results, invokes PROVE and promotion, waits for human signals, handles retries and aborts, and writes the `Job` checkpoint. It is the only place that decides the next phase; operations, checks, Git, and app code perform narrower work on its behalf and never advance the job.
+- **`workflow/job/`** owns the lifecycle. It starts child tasks, waits for them, applies stage results, invokes PROVE and promotion, waits for human signals, handles retries and aborts, and writes the `Job` checkpoint. It is the only place that decides the next phase; operations, checks, Git, and app code perform narrower work on its behalf and never advance the job.
 - **`workflow/plan.ts`** owns the plan commit — identity/revision policy and the durable write. It takes goal and body from the client and knows nothing of conversations, views, or turns; body assembly stays a client concern.
 - **`operations/prove.ts`** performs the complete host-controlled PROVE procedure and returns a result; it does not choose the next phase. **`operations/promote.ts`** validates the requested proof/candidate pair and invokes the Git promotion helper; it does not decide the next phase either.
 - **`operations/red.ts`** and **`operations/green.ts`** run one stage — materialize, invoke the agent, settle — and do not advance phases or perform capture. **`execution/*`** never decide lifecycle transitions: `checks.ts` spawns argv and records logs and exit codes, `agent.ts` assembles prompts and runs the conversation without knowing the state machine. **`git/*`** know Git mechanics only — no jobs, phases, approval, or workflow imports; the RED `specPaths` restriction is passed in as a constraint (e.g. a `restrictTo` option), not hard-wired knowledge of jobs.
@@ -278,12 +278,12 @@ Four, enforced by import structure, not by audit:
 
 1. `domain` imports nothing effectful — no app, workflow, execution, or git modules.
 2. `git` imports no workflow, operations, or app modules.
-3. `app` never bypasses workflow authority — only `workflow/job.ts` writes phase, and only `workflow/plan.ts` writes the `Plan` doc family.
+3. `app` never bypasses workflow authority — only `workflow/job/` writes phase, and only `workflow/plan.ts` writes the `Plan` doc family.
 4. Only `operations/prove.ts` writes `Proof`, and only `git/promote.ts` moves a ref (invoked via `operations/promote.ts`).
 
 No `services/`, `repositories/`, generic ports framework, generic factories, DI framework, event sourcing, CQRS, or generic command bus. Use ordinary functions and explicit dependencies.
 
-Seams: `git/*`, `execution/checks.ts`, `execution/agent.ts`, and `app/views/*` are swappable implementations. The workflow, operations, and domain never import views or agent implementation modules.
+Seams: `git/*`, `execution/checks.ts`, `execution/agent/`, and `app/views/*` are swappable implementations. The workflow, operations, and domain never import views or agent implementation modules.
 
 ## 12. Milestones — four, each demoable
 

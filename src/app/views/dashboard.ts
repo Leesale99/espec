@@ -9,7 +9,7 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 
 import type { Job, Attempt } from "../../domain/models.ts";
 import { needsHuman } from "../../domain/phase.ts";
-import type { JobHistoryRow, JobRow } from "../../runtime/store.ts";
+import type { JobHistoryRow, JobRow } from "../../runtime/store/index.ts";
 
 const DEFAULT_BELL_DEBOUNCE_MS = 5_000;
 

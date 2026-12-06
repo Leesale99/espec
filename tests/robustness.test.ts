@@ -41,10 +41,10 @@ import {
   openStore,
   type JobHistoryRow,
   type Store,
-} from "../src/runtime/store.ts";
-import { configureWorkflow, proofIdFor, startJob } from "../src/workflow/job.ts";
+} from "../src/runtime/store/index.ts";
+import { configureWorkflow, proofIdFor, startJob } from "../src/workflow/job/index.ts";
 import { promoteRequest } from "../src/workflow/signals.ts";
-import type { AgentRequest } from "../src/execution/agent.ts";
+import type { AgentRequest } from "../src/execution/agent/index.ts";
 import {
   TEST_POLL_INTERVAL_MS,
   TEST_POLL_TIMEOUT_MS,

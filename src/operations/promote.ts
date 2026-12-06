@@ -1,7 +1,7 @@
 /**
  * Validate a promotion request against the current `Proof` and hand the pair to
  * Git (MVP.md §2, §6, §8). Imports `domain` and `git/promote.ts` only: no app, no
- * workflow, no store, and it never assigns a phase — `workflow/job.ts` owns the
+ * workflow, no store, and it never assigns a phase — `workflow/job/` owns the
  * lifecycle write that carries the outcome.
  *
  * The order is load-bearing. Every shape check runs before Git is touched, so a

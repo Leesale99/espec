@@ -11,7 +11,7 @@ import { join, resolve, sep } from "node:path";
 
 import type { Proof } from "./domain/models.ts";
 import { ERROR_CODES, EspecError } from "./domain/errors.ts";
-import { ESPEC_DIR, type ReadStore } from "./runtime/store.ts";
+import { ESPEC_DIR, type ReadStore } from "./runtime/store/index.ts";
 
 /** What one export wrote: the bundle dir, the proof rendered, and the copied logs. */
 export interface ExportBundle {

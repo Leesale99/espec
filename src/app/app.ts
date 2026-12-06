@@ -29,9 +29,9 @@ import {
   parseModel,
   type AgentRunner,
   type ConversationAgent,
-} from "../execution/agent.ts";
+} from "../execution/agent/index.ts";
 import { acquireLock, type StoreLock } from "../runtime/lock.ts";
-import { openStore, type Store } from "../runtime/store.ts";
+import { openStore, type Store } from "../runtime/store/index.ts";
 import {
   describeError,
   dispatchCommand,

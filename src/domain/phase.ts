@@ -4,7 +4,7 @@
  *   red → awaiting_spec → green → proving → proved → done
  *   side exits: needs_human · aborted
  *
- * Transitions belong to `workflow/job.ts` in later phases. This module is pure:
+ * Transitions belong to `workflow/job/` in later phases. This module is pure:
  * types and predicates only, no I/O, no transition functions.
  */
 export const PHASES = [

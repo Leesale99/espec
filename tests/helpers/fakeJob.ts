@@ -12,7 +12,7 @@ import { defineTask, type TaskId } from "@earendil-works/pi-durable";
 
 import type { Attempt, Job, Plan } from "../../src/domain/models.ts";
 import type { Phase } from "../../src/domain/phase.ts";
-import { JOB_TASK_KIND, JobDoc, PlanDoc, type Store } from "../../src/runtime/store.ts";
+import { JOB_TASK_KIND, JobDoc, PlanDoc, type Store } from "../../src/runtime/store/index.ts";
 
 interface FakeJobInput {
   readonly planId: string;

@@ -15,7 +15,7 @@ import { reportError, runCli } from "../src/cli.ts";
 import { EspecError } from "../src/domain/errors.ts";
 import type { Proof } from "../src/domain/models.ts";
 import { exportProofBundle } from "../src/export.ts";
-import { ESPEC_DIR, ProofDoc, openStore, type Store } from "../src/runtime/store.ts";
+import { ESPEC_DIR, ProofDoc, openStore, type Store } from "../src/runtime/store/index.ts";
 import { outputSink, tempProject } from "./helpers/project.ts";
 import { prepareProject } from "./helpers/workflow.ts";
 
@@ -188,7 +188,13 @@ test("exporting twice is idempotent: the bundle is derived, never read back", as
     .sort();
   assert.deepEqual(
     readers,
-    [join("app", "commands.ts"), join("cli.ts"), join("export.ts"), join("runtime", "store.ts")].sort(),
+    [
+      join("app", "commands.ts"),
+      join("cli.ts"),
+      join("export.ts"),
+      join("runtime", "store", "open.ts"),
+      join("runtime", "store", "types.ts"),
+    ].sort(),
   );
 
   // No other module builds the `.espec/export` destination.

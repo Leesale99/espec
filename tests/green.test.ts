@@ -9,8 +9,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import type { AgentRunContext, PromptContext } from "../src/execution/agent.ts";
-import { buildGreenPrompt, parseModel } from "../src/execution/agent.ts";
+import type { AgentRunContext, PromptContext } from "../src/execution/agent/index.ts";
+import { buildGreenPrompt, parseModel } from "../src/execution/agent/index.ts";
 import { materializeGreenStage, runGreenAgent, runGreenStage } from "../src/operations/green.ts";
 import { tempProject } from "./helpers/project.ts";
 import { defaultWorkflowConfig, fakeAgent, initGitProject, type GitProject } from "./helpers/workflow.ts";

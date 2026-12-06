@@ -7,7 +7,7 @@ import { runApp } from "../src/app/app.ts";
 import { reportError, runCli } from "../src/cli.ts";
 import { EspecError } from "../src/domain/errors.ts";
 import { acquireLock, LOCK_FILE } from "../src/runtime/lock.ts";
-import { ESPEC_DIR, STATE_FILE } from "../src/runtime/store.ts";
+import { ESPEC_DIR, STATE_FILE } from "../src/runtime/store/index.ts";
 import { outputSink, tempProject, writeConfig } from "./helpers/project.ts";
 
 const isRunning = (error: unknown): boolean => error instanceof EspecError && error.code === "ESPEC_RUNNING";

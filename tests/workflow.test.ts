@@ -17,10 +17,10 @@ import { EspecError } from "../src/domain/errors.ts";
 import type { Job } from "../src/domain/models.ts";
 import { exportProofBundle } from "../src/export.ts";
 import { capture } from "../src/git/capture.ts";
-import { PROOF_DOC_KIND, openStore, type Store } from "../src/runtime/store.ts";
-import { configureWorkflow, currentWorkflowConfiguration, startJob } from "../src/workflow/job.ts";
+import { PROOF_DOC_KIND, openStore, type Store } from "../src/runtime/store/index.ts";
+import { configureWorkflow, currentWorkflowConfiguration, startJob } from "../src/workflow/job/index.ts";
 import { specApproval } from "../src/workflow/signals.ts";
-import type { AgentRequest, AgentRunner } from "../src/execution/agent.ts";
+import type { AgentRequest, AgentRunner } from "../src/execution/agent/index.ts";
 import {
   defaultWorkflowConfig,
   deleteRef,

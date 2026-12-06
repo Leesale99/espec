@@ -46,7 +46,7 @@ import {
   renderPrompt,
   type AgentModel,
   type PromptContext,
-} from "../src/execution/agent.ts";
+} from "../src/execution/agent/index.ts";
 import { tempProject } from "./helpers/project.ts";
 import { TEST_POLL_INTERVAL_MS, TEST_POLL_TIMEOUT_MS, delay } from "./helpers/workflow.ts";
 

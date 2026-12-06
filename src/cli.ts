@@ -135,7 +135,7 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 
 /** Open the store read-only, take one snapshot at open, print it, and close. */
 export async function statusCommand(options: StatusOptions = {}): Promise<void> {
-  const { openStoreReadOnly } = await import("./runtime/store.ts");
+  const { openStoreReadOnly } = await import("./runtime/store/index.ts");
   const store = await openStoreReadOnly({ projectDir: options.projectDir });
   const stdout = options.stdout ?? process.stdout;
 
@@ -153,7 +153,7 @@ export async function statusCommand(options: StatusOptions = {}): Promise<void> 
 
 /** Open the store read-only, write one proof bundle, print its dir, and close. */
 export async function exportCommand(options: ExportCommandOptions): Promise<void> {
-  const { openStoreReadOnly } = await import("./runtime/store.ts");
+  const { openStoreReadOnly } = await import("./runtime/store/index.ts");
   const { exportProofBundle } = await import("./export.ts");
   const store = await openStoreReadOnly({ projectDir: options.projectDir });
   const stdout = options.stdout ?? process.stdout;
@@ -172,7 +172,7 @@ export async function exportCommand(options: ExportCommandOptions): Promise<void
  * retired is still readable here; only the fields that outlive it are shown.
  */
 export async function logCommand(options: LogCommandOptions): Promise<void> {
-  const { openStoreReadOnly } = await import("./runtime/store.ts");
+  const { openStoreReadOnly } = await import("./runtime/store/index.ts");
   const store = await openStoreReadOnly({ projectDir: options.projectDir });
   const stdout = options.stdout ?? process.stdout;
 

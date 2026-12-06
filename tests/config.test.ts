@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 
 import { AGENT_TIMEOUT_MS, CHECK_TIMEOUT_MS, loadConfig, type EspecConfig } from "../src/config.ts";
 import { EspecError } from "../src/domain/errors.ts";
-import { loadPrompt } from "../src/execution/agent.ts";
+import { loadPrompt } from "../src/execution/agent/index.ts";
 
 const VALID: EspecConfig = {
   version: 1,
