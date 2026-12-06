@@ -15,14 +15,14 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 
 import type { EspecConfig } from "../config.ts";
-import { EspecError } from "../domain/errors.ts";
-import type { Plan } from "../domain/models.ts";
+import { formatEspecError } from "../domain/errors.ts";
+import type { Job, Plan } from "../domain/models.ts";
 import type { AgentRunner } from "../execution/agent.ts";
 import type { Store } from "../runtime/store.ts";
 import { startJob, proofIdFor, type StartedJob } from "../workflow/job.ts";
 import { commitPlan } from "../workflow/plan.ts";
 import { promoteRequest, specApproval, stageRetry, type RetryStage } from "../workflow/signals.ts";
-import { latestPlanAttempt, type PlanTurn } from "./views/plan.ts";
+import { latestStageAttempt, type PlanTurn } from "./views/plan.ts";
 
 export type ParsedCommand =
   | { readonly kind: "commit-plan"; readonly goal: string }
@@ -189,12 +189,26 @@ async function approve(specCommitOid: string | undefined, runtime: CommandRuntim
   const entry = await runtime.store.currentJob();
   if (entry === undefined) return { notice: "no live job to approve" };
 
-  const attempt = latestPlanAttempt(entry.job);
-  if (attempt === undefined) return { notice: `job ${entry.job.jobId} has no RED attempt yet` };
+  const job = entry.job;
+  if (job.phase !== "awaiting_spec") {
+    return { notice: withRecovery(`job ${job.jobId} is ${job.phase}; /approve waits for awaiting_spec`, job) };
+  }
 
-  const oid = specCommitOid ?? attempt.capturedOid;
-  if (oid === undefined) {
-    return { notice: `job ${entry.job.jobId} has not captured a spec commit yet` };
+  // The gate is keyed by the latest RED attempt, not the latest attempt overall:
+  // after a failed GREEN a later attempt exists, but only a RED capture is approvable.
+  const attempt = latestStageAttempt(job, "red");
+  if (attempt === undefined) return { notice: `job ${job.jobId} has no RED attempt yet` };
+
+  const capturedOid = attempt.capturedOid;
+  if (capturedOid === undefined) {
+    return { notice: `job ${job.jobId} has not captured a spec commit yet` };
+  }
+
+  const oid = specCommitOid ?? capturedOid;
+  if (oid !== capturedOid) {
+    return {
+      notice: `job ${job.jobId} captured spec ${capturedOid}, not ${oid}; nothing was sent; use /approve ${capturedOid}`,
+    };
   }
 
   const delivered = await runtime.store.harness.signal(
@@ -205,7 +219,7 @@ async function approve(specCommitOid: string | undefined, runtime: CommandRuntim
     BACKGROUND_CONTEXT,
   );
   return {
-    notice: `spec approval ${delivered} for ${entry.job.jobId} attempt ${attempt.taskId}`,
+    notice: `spec approval ${delivered} for ${job.jobId} attempt ${attempt.taskId}`,
   };
 }
 
@@ -221,7 +235,8 @@ async function promote(candidateOid: string | undefined, runtime: CommandRuntime
 
   const job = entry.job;
   if (job.phase !== "proved" && job.phase !== "proving") {
-    return { notice: `job ${job.jobId} is ${job.phase}; /promote waits for a proved candidate` };
+    const notice = `job ${job.jobId} is ${job.phase}; /promote waits for a proved candidate`;
+    return { notice: job.reason === undefined ? notice : withRecovery(notice, job) };
   }
 
   const greenAttempt = job.attempts.filter((attempt) => attempt.stage === "green").at(-1);
@@ -231,6 +246,13 @@ async function promote(candidateOid: string | undefined, runtime: CommandRuntime
   const proof = await runtime.store.getProof(job.jobId);
   const oid = candidateOid ?? proof?.candidateOid ?? greenAttempt.capturedOid;
   if (oid === undefined) return { notice: `job ${job.jobId} has not captured a candidate yet` };
+
+  // Refuse a mistyped OID before it spends the single-use promote key.
+  if (candidateOid !== undefined && proof !== undefined && candidateOid !== proof.candidateOid) {
+    return {
+      notice: `candidate ${candidateOid} is not the proven candidate ${proof.candidateOid}; nothing was sent; use /promote ${proof.candidateOid} or /retry green`,
+    };
+  }
 
   const delivered = await runtime.store.harness.signal(
     entry.taskId,
@@ -261,11 +283,11 @@ async function retry(
 
   const job = entry.job;
   if (job.phase !== "needs_human") {
-    return { notice: `job ${job.jobId} is ${job.phase}; /retry waits for a needs_human job` };
+    return { notice: withRecovery(`job ${job.jobId} is ${job.phase}; /retry waits for a needs_human job`, job) };
   }
 
   if (stage === "green" && !job.attempts.some((attempt) => attempt.stage === "green")) {
-    return { notice: `job ${job.jobId} has no GREEN attempt to retry` };
+    return { notice: withRecovery(`job ${job.jobId} has no GREEN attempt to retry`, job) };
   }
 
   const lastAttempt = job.attempts.at(-1);
@@ -276,7 +298,10 @@ async function retry(
   // and the workflow would reject the signal, spending the key for good.
   if (stage === "green" && lastAttempt.stage !== "green") {
     return {
-      notice: `job ${job.jobId} has no approved spec: the RED retry superseded it; /approve again after the new capture`,
+      notice: withRecovery(
+        `job ${job.jobId} has no approved spec: the RED retry superseded it; /approve again after the new capture`,
+        job,
+      ),
     };
   }
 
@@ -328,7 +353,33 @@ export async function routeEditorText(text: string, handlers: EditorHandlers): P
 }
 
 export function describeError(error: unknown): string {
-  if (error instanceof EspecError) return `${error.code}: ${error.message}`;
-  if (error instanceof Error) return error.message;
-  return String(error);
+  return formatEspecError(error);
+}
+
+/** The one-line recovery advice a parked reason carries, if the workflow wrote one. */
+function reasonRecovery(reason: string | undefined): string | undefined {
+  const marker = "recovery: ";
+  if (reason === undefined) return undefined;
+  const index = reason.indexOf(marker);
+  return index === -1 ? undefined : reason.slice(index);
+}
+
+/** Append actionable guidance to a refusal for the job's current phase. */
+function withRecovery(notice: string, job: Job): string {
+  const explicit = reasonRecovery(job.reason);
+  if (explicit !== undefined) return `${notice}; ${explicit}`;
+  switch (job.phase) {
+    case "awaiting_spec":
+      return `${notice}; recovery: /approve`;
+    case "needs_human":
+      return `${notice}; recovery: /retry red or /retry green, or /abort`;
+    case "proved":
+      return `${notice}; recovery: /promote or /abort`;
+    case "red":
+    case "green":
+    case "proving":
+      return `${notice}; recovery: wait for the phase to change, or /abort`;
+    default:
+      return notice;
+  }
 }

@@ -34,13 +34,22 @@ export function latestPlanAttempt(job: Job): Job["attempts"][number] | undefined
   return job.attempts.length === 0 ? undefined : job.attempts[job.attempts.length - 1];
 }
 
+/** The latest attempt of one stage, or undefined when the job has none. */
+export function latestStageAttempt(
+  job: Job,
+  stage: Job["attempts"][number]["stage"],
+): Job["attempts"][number] | undefined {
+  return job.attempts.filter((attempt) => attempt.stage === stage).at(-1);
+}
+
 /**
  * Project a live job into the gate data the view renders. Only `awaiting_spec`
- * is a spec gate; every other phase has no approval subject to show.
+ * is a spec gate; every other phase has no approval subject to show. The gate
+ * names the latest RED attempt, which is the key `/approve` delivers to.
  */
 export function planGate(job: Job | undefined, specPaths: readonly string[]): PlanGate | undefined {
   if (job === undefined || job.phase !== "awaiting_spec") return undefined;
-  const attempt = latestPlanAttempt(job);
+  const attempt = latestStageAttempt(job, "red");
   return {
     jobId: job.jobId,
     phase: job.phase,
@@ -50,10 +59,22 @@ export function planGate(job: Job | undefined, specPaths: readonly string[]): Pl
   };
 }
 
+/**
+ * The one-line recovery hint carried by a parked job's reason, or undefined.
+ * The workflow owns the text; the view only surfaces it when the job is parked.
+ */
+export function planRecovery(job: Job | undefined): string | undefined {
+  if (job === undefined || job.phase !== "needs_human" || job.reason === undefined) return undefined;
+  const marker = "recovery: ";
+  const index = job.reason.indexOf(marker);
+  return index === -1 ? undefined : job.reason.slice(index);
+}
+
 export interface PlanViewOptions {
   readonly initialTurns?: readonly PlanTurn[];
   readonly initialPlan?: Plan;
   readonly initialGate?: PlanGate;
+  readonly initialRecovery?: string;
   readonly title?: string;
 }
 
@@ -62,6 +83,7 @@ export class PlanView implements Component {
   private turns: readonly PlanTurn[];
   private plan: Plan | undefined;
   private gate: PlanGate | undefined;
+  private recovery: string | undefined;
   private notice: string | undefined;
   private readonly title: string;
 
@@ -69,6 +91,7 @@ export class PlanView implements Component {
     this.turns = options.initialTurns ?? [];
     this.plan = options.initialPlan;
     this.gate = options.initialGate;
+    this.recovery = options.initialRecovery;
     this.title = options.title ?? "espec · plan";
   }
 
@@ -94,6 +117,14 @@ export class PlanView implements Component {
 
   getGate(): PlanGate | undefined {
     return this.gate;
+  }
+
+  setRecovery(recovery: string | undefined): void {
+    this.recovery = recovery;
+  }
+
+  getRecovery(): string | undefined {
+    return this.recovery;
   }
 
   setNotice(notice: string | undefined): void {
@@ -130,6 +161,9 @@ export class PlanView implements Component {
 
     if (this.gate !== undefined) {
       lines.push("", `spec gate · ${this.gate.jobId} · ${this.gate.phase}`);
+      if (this.gate.attemptTaskId !== undefined) {
+        lines.push(`  attempt: ${this.gate.attemptTaskId}`);
+      }
       lines.push(`  spec commit: ${this.gate.capturedOid ?? "(not captured)"}`);
       lines.push(`  spec paths: ${this.gate.specPaths.join(", ")}`);
       if (this.gate.capturedOid !== undefined) {
@@ -137,6 +171,7 @@ export class PlanView implements Component {
       }
     }
 
+    if (this.recovery !== undefined) lines.push("", this.recovery);
     if (this.notice !== undefined) lines.push("", this.notice);
 
     return lines.map((line) => truncateToWidth(line, Math.max(1, width)));

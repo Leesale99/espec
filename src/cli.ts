@@ -1,18 +1,19 @@
 #!/usr/bin/env node
 /**
- * CLI entry point and exit codes (MVP.md §5, §9, §11). Phase 1: no arguments
- * boots the app, `espec status [--json]` takes a read-only snapshot beside the
- * writer, and anything else stays an unknown command. `espec export <job>`
- * renders the proof bundle read-only beside the writer, and `espec log <job>`
- * prints one job's stored proof and check logs. `reportError` prints typed and
- * untyped failures alike as `espec: ...` with a non-zero exit.
+ * CLI entry point and exit codes (MVP.md §5, §9, §11). No arguments boots the
+ * app, `espec status [--json]` takes a read-only snapshot beside the writer,
+ * `espec export <job>` renders the proof bundle read-only beside the writer,
+ * and `espec log <job>` prints one job's stored proof and check logs.
+ * `reportError` prints typed and untyped failures alike as one `espec: ...` line
+ * with a non-zero exit. `--help` and `--version` are handled before any store is
+ * opened, and every job id is checked before it reaches the store.
  */
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { formatJobRow } from "./app/views/dashboard.ts";
-import { ERROR_CODES, EspecError } from "./domain/errors.ts";
+import { ERROR_CODES, EspecError, formatEspecError } from "./domain/errors.ts";
 
 /** Minimal writer so tests can capture output without touching the process streams. */
 export interface Output {
@@ -38,12 +39,39 @@ export interface LogCommandOptions extends CliOptions {
   readonly jobId: string;
 }
 
-export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
-  return runCli(argv);
+const GLOBAL_USAGE = `usage:
+  espec                         open the app
+  espec status [--json]         print the live jobs
+  espec export <job>            write one job's proof bundle
+  espec log <job>               print one job's proof and check logs
+  espec --help                  show this help
+  espec --version               show the version
+`;
+
+const STATUS_USAGE = "espec status [--json]";
+const EXPORT_USAGE = "espec export <job>";
+const LOG_USAGE = "espec log <job>";
+
+/** Job ids are the identifiers this CLI writes/reads: no paths, flags, or spaces. */
+const JOB_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+
+/**
+ * The library entry point never rejects: a failure is printed with `reportError`
+ * and returned as the exit code, so callers can treat it exactly like the direct
+ * `bin` run.
+ */
+export async function main(argv: readonly string[] = process.argv.slice(2), options: CliOptions = {}): Promise<number> {
+  try {
+    return await runCli(argv, options);
+  } catch (error) {
+    return reportError(error, options.stderr ?? process.stderr);
+  }
 }
 
 export async function runCli(argv: readonly string[], options: CliOptions = {}): Promise<number> {
   const [command, ...rest] = argv;
+  const stdout = options.stdout ?? process.stdout;
+  const stderr = options.stderr ?? process.stderr;
 
   if (command === undefined) {
     // Load the store (and SQLite) only when the app actually opens it.
@@ -52,37 +80,57 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
     return 0;
   }
 
+  if (isHelp(command)) {
+    if (rest.length > 0) return unknownArgument(rest[0] ?? "", stderr);
+    stdout.write(GLOBAL_USAGE);
+    return 0;
+  }
+
+  if (isVersion(command)) {
+    if (rest.length > 0) return unknownArgument(rest[0] ?? "", stderr);
+    stdout.write(`${packageVersion()}\n`);
+    return 0;
+  }
+
   if (command === "status") {
-    if (rest.length === 0) {
-      await statusCommand({ ...options });
+    if (rest.some(isHelp)) {
+      stdout.write(`usage: ${STATUS_USAGE}\n`);
       return 0;
     }
-    if (rest.length === 1 && rest[0] === "--json") {
-      await statusCommand({ ...options, json: true });
-      return 0;
+    let json = false;
+    for (const argument of rest) {
+      if (argument === "--json" && !json) {
+        json = true;
+        continue;
+      }
+      return unknownArgument(argument, stderr);
     }
-    return unknownCommand(argv.join(" "), options.stderr);
+    await statusCommand({ ...options, json });
+    return 0;
   }
 
-  if (command === "export") {
-    const jobId = rest[0];
-    if (rest.length === 1 && jobId !== undefined) {
+  if (command === "export" || command === "log") {
+    const usage = command === "export" ? EXPORT_USAGE : LOG_USAGE;
+    if (rest.some(isHelp)) {
+      stdout.write(`usage: ${usage}\n`);
+      return 0;
+    }
+
+    const [jobId, ...extra] = rest;
+    if (jobId === undefined) return usageError(usage, stderr);
+    if (jobId.startsWith("-")) return unknownArgument(jobId, stderr);
+    if (extra.length > 0) return unknownArgument(extra[0] ?? "", stderr);
+    if (!JOB_ID.test(jobId)) return invalidJobId(jobId, stderr);
+
+    if (command === "export") {
       await exportCommand({ ...options, jobId });
-      return 0;
-    }
-    return usageError("espec export <job>", options.stderr);
-  }
-
-  if (command === "log") {
-    const jobId = rest[0];
-    if (rest.length === 1 && jobId !== undefined) {
+    } else {
       await logCommand({ ...options, jobId });
-      return 0;
     }
-    return usageError("espec log <job>", options.stderr);
+    return 0;
   }
 
-  return unknownCommand(command, options.stderr);
+  return command.startsWith("-") ? unknownArgument(command, stderr) : unknownCommand(command, stderr);
 }
 
 /** Open the store read-only, take one snapshot at open, print it, and close. */
@@ -192,8 +240,39 @@ export async function logCommand(options: LogCommandOptions): Promise<void> {
   }
 }
 
+function isHelp(value: string): boolean {
+  return value === "--help" || value === "-h";
+}
+
+function isVersion(value: string): boolean {
+  return value === "--version" || value === "-v";
+}
+
+function packageVersion(): string {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+    if (typeof parsed === "object" && parsed !== null && "version" in parsed) {
+      const version = (parsed as { version?: unknown }).version;
+      if (typeof version === "string") return version;
+    }
+  } catch {
+    // A source checkout without package metadata still has a usable CLI.
+  }
+  return "0.0.0";
+}
+
 function unknownCommand(name: string, stderr: Output = process.stderr): number {
   stderr.write(`espec: unknown command "${name}"\n`);
+  return 1;
+}
+
+function unknownArgument(name: string, stderr: Output = process.stderr): number {
+  stderr.write(`espec: unknown argument "${name}"\n`);
+  return 1;
+}
+
+function invalidJobId(value: string, stderr: Output = process.stderr): number {
+  stderr.write(`espec: invalid job id "${value}"; expected a simple identifier\n`);
   return 1;
 }
 
@@ -203,14 +282,20 @@ function usageError(usage: string, stderr: Output = process.stderr): number {
 }
 
 export function reportError(error: unknown, stderr: Output = process.stderr): number {
-  if (error instanceof EspecError) {
-    stderr.write(`espec: ${error.code}: ${error.message}\n`);
-  } else if (error instanceof Error) {
-    stderr.write(`espec: ${error.message}\n`);
-  } else {
-    stderr.write(`espec: ${String(error)}\n`);
+  stderr.write(`espec: ${formatEspecError(error)}\n`);
+  if (isSqliteFailure(error)) {
+    stderr.write("espec: hint: project state is the SQLite file .espec/state.sqlite\n");
   }
   return 1;
+}
+
+function isSqliteFailure(error: unknown): boolean {
+  const code =
+    typeof error === "object" && error !== null && "code" in error
+      ? String((error as { code?: unknown }).code ?? "")
+      : "";
+  if (/^SQLITE_/i.test(code)) return true;
+  return /sqlite|database is locked|state\.sqlite|node:sqlite/i.test(formatEspecError(error));
 }
 
 /**
@@ -230,9 +315,5 @@ function isDirectRun(): boolean {
 }
 
 if (isDirectRun()) {
-  try {
-    process.exitCode = await main();
-  } catch (error) {
-    process.exitCode = reportError(error);
-  }
+  process.exitCode = await main();
 }

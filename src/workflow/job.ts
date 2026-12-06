@@ -42,7 +42,7 @@ import {
   type Tx,
 } from "@earendil-works/pi-durable";
 
-import { CONFIG_FILE, loadConfig, type EspecConfig } from "../config.ts";
+import { CHECK_TIMEOUT_MS, CONFIG_FILE, loadConfig, type EspecConfig } from "../config.ts";
 import { ERROR_CODES, EspecError } from "../domain/errors.ts";
 import type { Attempt, Job, Plan, Proof } from "../domain/models.ts";
 import {
@@ -125,10 +125,14 @@ interface WorkflowRuntimeState {
 
 let workflowRuntimeState: WorkflowRuntimeState | undefined;
 
+/** A failed `git` spawn, distinct from a branch that does not exist. */
+const GIT_SPAWN_FAILED = "GIT_SPAWN_FAILED";
+
 /**
  * Install the process-wide workflow dependencies. `runtime/store.ts` calls this
- * on every writer open with the default agent runner; tests call it again before
- * `resume()` to inject fake agents and hooks.
+ * on first writer open and callers may replace it explicitly. The configuration
+ * is process-global because pi-durable extensions are installed before open;
+ * one process can only drive one project's workflow at a time.
  */
 export function configureWorkflow(options: WorkflowConfiguration): void {
   workflowRuntimeState = {
@@ -136,6 +140,18 @@ export function configureWorkflow(options: WorkflowConfiguration): void {
     agents: options.agents,
     hooks: options.hooks,
     config: options.config,
+  };
+}
+
+/** The installed workflow configuration, for callers that must not clobber it. */
+export function currentWorkflowConfiguration(): WorkflowConfiguration | undefined {
+  const state = workflowRuntimeState;
+  if (state === undefined) return undefined;
+  return {
+    projectDir: state.projectDir,
+    ...(state.agents === undefined ? {} : { agents: state.agents }),
+    ...(state.hooks === undefined ? {} : { hooks: state.hooks }),
+    ...(state.config === undefined ? {} : { config: state.config }),
   };
 }
 
@@ -185,16 +201,13 @@ export async function startJob(
   planId: string,
   options: StartJobOptions = {},
 ): Promise<StartedJob> {
-  const previous = workflowRuntimeState?.projectDir === store.projectDir ? workflowRuntimeState : undefined;
-  configureWorkflow({
-    projectDir: store.projectDir,
-    agents: options.agents ?? previous?.agents,
-    hooks: options.hooks,
-    config: options.config ?? previous?.config,
-  });
+  const previous = workflowRuntimeState;
+  const sameProject = previous?.projectDir === resolve(store.projectDir) ? previous : undefined;
+  const config = options.config ?? sameProject?.config ?? loadConfig(join(store.projectDir, CONFIG_FILE));
 
-  const config = options.config ?? runtimeConfig();
-  // Fail before creating a task if a prompt a stage needs is unreadable.
+  // Fail before creating a task if a prompt a stage needs is unreadable. This
+  // also runs before the slot check, so a rejected `/start` leaves no config
+  // mutation behind either.
   loadPrompt(store.projectDir, config.prompts.red);
   loadPrompt(store.projectDir, config.prompts.green);
 
@@ -205,35 +218,51 @@ export async function startJob(
   const resolvedPlan = plan as unknown as Plan;
 
   await assertSlotFree(store);
-  const baselineOid = await resolveBaseline(store.projectDir, config.branch);
 
-  const root = await store.harness.root(BACKGROUND_CONTEXT);
-  const input: JobInput = { planId: resolvedPlan.planId, rev: resolvedPlan.rev, baselineOid };
+  // Only now is this `/start` admitted: install its workflow config. If the
+  // rest of the start rejects, put the previous global config back so a failed
+  // command cannot leave injected agents or hooks installed.
+  configureWorkflow({
+    projectDir: store.projectDir,
+    agents: options.agents ?? sameProject?.agents,
+    hooks: options.hooks,
+    config,
+  });
 
-  const created = await root.commit(async (tx) => {
-    const taskId = await tx.createTask(JobTask, input, {
-      ownership: { kind: "conversation" },
-      conversationId: root.id,
-      // The plan view's conversation stays usable; the job is still scheduled and
-      // still survives a close/reopen.
-      background: true,
-    });
+  try {
+    const baselineOid = await resolveBaseline(store.projectDir, config.branch);
 
-    const job: Job = {
-      jobId: String(taskId),
-      planId: resolvedPlan.planId,
-      rev: resolvedPlan.rev,
-      baselineOid,
-      phase: "red",
-      attempts: [],
-    };
-    const draft = await tx.doc(JobDoc, taskId);
-    assignJson(draft, job);
-    return { taskId, job };
-  }, BACKGROUND_CONTEXT);
+    const root = await store.harness.root(BACKGROUND_CONTEXT);
+    const input: JobInput = { planId: resolvedPlan.planId, rev: resolvedPlan.rev, baselineOid };
 
-  store.resume();
-  return { jobId: created.job.jobId, taskId: created.taskId as TaskId<null>, job: created.job };
+    const created = await root.commit(async (tx) => {
+      const taskId = await tx.createTask(JobTask, input, {
+        ownership: { kind: "conversation" },
+        conversationId: root.id,
+        // The plan view's conversation stays usable; the job is still scheduled and
+        // still survives a close/reopen.
+        background: true,
+      });
+
+      const job: Job = {
+        jobId: String(taskId),
+        planId: resolvedPlan.planId,
+        rev: resolvedPlan.rev,
+        baselineOid,
+        phase: "red",
+        attempts: [],
+      };
+      const draft = await tx.doc(JobDoc, taskId);
+      assignJson(draft, job);
+      return { taskId, job };
+    }, BACKGROUND_CONTEXT);
+
+    store.resume();
+    return { jobId: created.job.jobId, taskId: created.taskId as TaskId<null>, job: created.job };
+  } catch (error) {
+    workflowRuntimeState = previous;
+    throw error;
+  }
 }
 
 async function assertSlotFree(store: Store): Promise<void> {
@@ -266,7 +295,13 @@ function resolveBaseline(projectDir: string, branch: string): Promise<string> {
       stderr += chunk.toString();
     });
     child.once("error", (error: Error) => {
-      reject(new EspecError(ERROR_CODES.notFound, `cannot run git to resolve the baseline: ${error.message}`, error));
+      reject(
+        new EspecError(
+          GIT_SPAWN_FAILED,
+          `cannot run git to resolve the baseline: ${error.message}`,
+          error,
+        ),
+      );
     });
     child.once("close", (code: number | null) => {
       if (code === 0 && stdout.trim().length > 0) {
@@ -656,7 +691,7 @@ async function gate(
       runtime,
       context,
       work,
-      `spec approval mismatch: approved ${state.value.specCommitOid}, captured ${attempt.capturedOid ?? "(none)"}`,
+      `spec approval mismatch: approved ${state.value.specCommitOid}, captured ${attempt.capturedOid ?? "(none)"}; recovery: /retry red`,
     );
     return;
   }
@@ -665,6 +700,7 @@ async function gate(
     const draft = await draftJob(tx, task.id);
     draft.phase = "green";
     draft.reason = undefined;
+    draft.note = undefined;
     return {
       status: "running",
       checkpoint: {
@@ -926,6 +962,8 @@ async function proveJob(
     baselineOid: job.baselineOid,
     specPaths: config.specPaths,
     checks: config.checks.prove,
+    signal: runtime.signal,
+    timeoutMs: config.timeouts?.checks ?? CHECK_TIMEOUT_MS,
   });
 
   const passed = result.proof.verdict === "passed";
@@ -943,6 +981,7 @@ async function proveJob(
     const draft = await draftJob(tx, task.id);
     draft.phase = passed ? "proved" : "needs_human";
     draft.reason = passed ? undefined : oneLine(result.reason ?? "PROVE failed");
+    if (passed) draft.note = undefined;
     return {
       status: "sleeping",
       // A failed PROVE parks retryable; a passed one waits for its promote request.
@@ -1009,7 +1048,13 @@ async function promoteProved(
     ).promoted;
   } catch (error) {
     if (!(error instanceof EspecError)) throw error;
-    await parkNeedsHuman(task, runtime, context, work, `${error.code}: ${error.message}`);
+    await parkNeedsHuman(
+      task,
+      runtime,
+      context,
+      work,
+      `${error.code}: ${error.message}; recovery: /retry green or /abort`,
+    );
     return;
   }
 
@@ -1025,6 +1070,7 @@ async function promoteProved(
   await runtime.commit(async (tx) => {
     const draft = await draftJob(tx, task.id);
     draft.phase = "done";
+    draft.note = undefined;
     return { status: "terminal", outcome: { status: "completed", result: null } };
   }, context);
 }
@@ -1051,13 +1097,11 @@ async function parkNeedsHuman(
   context: Context,
   work: JobWork,
   reason: string,
-  mutate?: (job: Job) => void,
 ): Promise<void> {
   await runtime.commit(async (tx) => {
     const draft = await draftJob(tx, task.id);
     draft.phase = "needs_human";
     draft.reason = oneLine(reason);
-    mutate?.(draft);
     const keys = retryKeys(draft);
     return {
       status: "sleeping",
@@ -1197,7 +1241,7 @@ async function retryOrPark(
   await runtime.commit(async (tx) => {
     const draft = await draftJob(tx, task.id);
     draft.reason = undefined;
-    if (note !== undefined) draft.note = oneLine(note);
+    draft.note = note === undefined ? undefined : oneLine(note);
     // The index the new attempt will occupy: attempts are add-only.
     const attemptIndex = draft.attempts.length;
     if (decision.kind === "retry-red") {
@@ -1269,10 +1313,13 @@ export const RedStageTask = defineTask<RedStageInput, RedStageState, RedStageRes
       );
     },
     checks: async (task, runtime, context) => {
+      const config = runtimeConfig();
       const checks = await runRedChecks({
         stageDir: task.input.stageDir,
         checks: task.input.checks,
         logDir: join(task.input.projectDir, ".espec", "logs", String(task.id)),
+        signal: runtime.signal,
+        timeoutMs: config.timeouts?.checks ?? CHECK_TIMEOUT_MS,
       });
       await runtime.commit(
         () => ({

@@ -137,9 +137,19 @@ export class DashboardView implements Component {
     return this.rows[this.selected];
   }
 
+  selectedIndex(): number {
+    return this.selected;
+  }
+
   select(index: number): void {
     if (index < 0 || index >= this.rows.length) return;
     this.selected = index;
+  }
+
+  /** Move the selection by `delta`, clamped to the current rows. */
+  moveSelection(delta: number): void {
+    if (this.rows.length === 0) return;
+    this.selected = Math.min(this.rows.length - 1, Math.max(0, this.selected + delta));
   }
 
   setNotice(notice: string | undefined): void {
