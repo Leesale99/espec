@@ -1,6 +1,7 @@
 # espec — lean design
 
 > Status: accepted design (consolidated — supersedes the earlier MVP and MVP-v2 drafts). This document is intentionally short: the loop is the product, everything else is a client of it.
+> Stage: the MVP is concluded — M0–M3 (plan Phases 0–4) are implemented and tested, and the CLI runs locally via `pnpm add -g .`. Packaging and registry distribution are deliberately deferred (`DISTRIBUTION.md`, plan Phase 5); this document remains the design authority, unchanged.
 
 ## 1. Stance
 

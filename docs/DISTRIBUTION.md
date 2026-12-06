@@ -1,6 +1,6 @@
 # Distribution — how `espec` reaches a machine
 
-> **Status:** decided. A record of the shipping decision, not a description of implemented behaviour. Nothing here is built; `npm i -g espec` fails until the first publish. Terminology, error codes, prompt assets and milestone IDs follow [`MVP.md`](MVP.md) (§4 configuration, §5 errors, §12 milestones).
+> **Status:** decided. A record of the shipping decision, not a description of implemented behaviour. Nothing here is built; `npm i -g espec` fails until the first publish, and that registry publish is deferred out of the MVP — until it resumes the CLI is installed locally with `pnpm add -g .` (pnpm 12's replacement for the removed `link --global`; the `bin` field and shebang are already in the repo), so this document stays the plan for when distribution work restarts. Terminology, error codes, prompt assets and milestone IDs follow [`MVP.md`](MVP.md) (§4 configuration, §5 errors, §12 milestones).
 >
 > **Context:** the repo is public at `github.com/Leesale99/espec` (`git@github.com:Leesale99/espec.git`), so the owner is spelled out in the URLs below; `<version>` remains a placeholder. Registry and toolchain state at decision time: npm 12.2.3 (npm 12 GA 2026-07), pnpm 12.26.0, Node 24.22.2 current, `24.15.0` the app floor. Package counts and sizes in §7 were measured on the 1.7.0 dependency tree, not re-measured since the move to 1.8.0.
 

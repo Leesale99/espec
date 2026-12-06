@@ -236,6 +236,8 @@ A retry the workflow refuses itself — a hand-rolled signal naming a stage the 
 
 ## Phase 5 — Release plumbing
 
+**Status (post-implementation).** Phase 5 is deferred out of the MVP: Phases 0–4 shipped, and the CLI is enabled locally only — a `bin` entry in `package.json`, a `#!/usr/bin/env node` shebang in `dist/cli.js`, and `pnpm setup` + `pnpm add -g .` to put the command on PATH. The release manifest items below (exact pins, `files`, `engines`, open guards) stay deferred until distribution work resumes (`DISTRIBUTION.md`).
+
 **Goal.** Make `espec` installable with `npm i -g espec` on a clean macOS or Linux machine running Node ≥ 24.15.0. No milestone ID (`DISTRIBUTION.md` §10) — this blocks the first teammate install, not the proof loop.
 
 **Demo / acceptance.** `npm i -g espec` with no flags, `espec --version` printing its three lines, `npm pack --dry-run` listing only `dist` and `prompts`, a simulated old Node exiting non-zero, a newer store refused with no writes, `espec doctor` identifying the tree, a non-TTY start failing typed instead of hanging, and a newcomer installing from the README without asking.
