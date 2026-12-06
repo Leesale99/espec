@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 /**
  * CLI entry point and exit codes (MVP.md §5, §9, §11). Phase 1: no arguments
  * boots the app, `espec status [--json]` takes a read-only snapshot beside the
@@ -6,8 +7,9 @@
  * prints one job's stored proof and check logs. `reportError` prints typed and
  * untyped failures alike as `espec: ...` with a non-zero exit.
  */
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { formatJobRow } from "./app/views/dashboard.ts";
 import { ERROR_CODES, EspecError } from "./domain/errors.ts";
@@ -211,9 +213,20 @@ export function reportError(error: unknown, stderr: Output = process.stderr): nu
   return 1;
 }
 
+/**
+ * True when Node loaded this file as the entry point. A `bin` shim execs the
+ * installed path, which is a symlink into the working tree, while Node reports
+ * `import.meta.url` as the resolved real path — so compare resolved paths, not
+ * the raw argv string, or the CLI installs into a shim that does nothing.
+ */
 function isDirectRun(): boolean {
   const entry = process.argv[1];
-  return entry !== undefined && import.meta.url === pathToFileURL(entry).href;
+  if (entry === undefined) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return import.meta.url === pathToFileURL(entry).href;
+  }
 }
 
 if (isDirectRun()) {
