@@ -25,16 +25,16 @@ approve                          SpecApproval signal → spec-gate wakes; JobDoc
 promote                          PromoteRequest signal → PromoteTask (git effect, memo-keyed) → terminal
 ```
 
-Every workflow verb is one atomic commit. Every workflow-made submission carries a deterministic `requestId`. Every gate is a typed signal with a deterministic key.
+Every workflow verb is one atomic commit — except the recorded abort pair (`abortJob`/`cancelPlan`), which commits its intent entry and then calls `harness.abortTask` because 1.8.0 has no `tx.abortTask`; the engine's abort cascade is the outcome (design record §7(e), rule 8's effect sandwich). Every workflow-made submission carries a deterministic `requestId`. Every gate is a typed signal with a deterministic key.
 
 ## Zones
 
 | Zone | Directory | Owns | May import |
 |---|---|---|---|
-| Admission & machine | `src/composition/` | session lock + storage open, registry assembly, `Harness.open`, the fixed verb set (controller), env callback, live settings | pi-durable (incl. storage), state, workflow, context, ui boundary types |
-| Vocabulary | `src/state/` | doc families, signal tokens, entry tokens — the typed truth | pi-durable DSL only |
+| Admission & machine | `src/composition/` | session lock + storage open, registry assembly, `Harness.open`, the fixed verb set (controller), env callback, live settings | pi-durable (incl. storage and its `env` types), pi-schema, `node:*` builtins, `proper-lockfile`, state, workflow, context, ui boundary types |
+| Vocabulary | `src/state/` | doc families, signal tokens, entry tokens — the typed truth | pi-durable DSL, pi-schema |
 | Workflow | `src/workflow/` | the durable task tree: job, red, green, prove, checks/, promote | state, context, pi-durable DSL |
-| Agent shape | `src/context/` | extensions, sections, role packs, subagent tool, audit wraps | state, pi-durable DSL |
+| Agent shape | `src/context/` | extensions, sections, role packs, audit wraps | state, pi-durable DSL |
 | Projection | `src/ui/` | watches only: view source, dashboard | state types + composition boundary; never the engine |
 
 Import direction is downward only: `composition` → {state, workflow, context, ui-boundary}; `workflow` → {state, context}; `context` → {state}. Nothing outside `composition` imports `pi-durable/storage/*` or calls `Harness.open`. No Harness objects cross into `ui` — plain values and controller methods only.
@@ -42,10 +42,10 @@ Import direction is downward only: `composition` → {state, workflow, context, 
 ## Ownership rules the guards enforce
 
 1. Only `composition/` opens storage, locks the session, and delivers signals or admits plans (`harness.signal`/`tx.signal`/`createTask` at admission appear nowhere else).
-2. **Sole writer per doc family.** `PlanDoc` ← the commitPlan/amendPlan verbs; `JobDoc` ← `workflow/job.ts`; `ProofDoc` ← `workflow/prove.ts`; `SandboxDoc` ← the phase task creating the conversation.
-3. Only `workflow/` defines tasks (names prefixed `espec.`); only `workflow/checks/` runs external verification commands. External effects run between commits, never inside a commit callback.
+2. **Sole writer per doc family.** `PlanDoc` ← the commitPlan/amendPlan verbs; `JobDoc` ← `workflow/job.ts` and its in-zone helpers (`phase-runs.ts`, `needs-human.ts`); `ProofDoc` ← `workflow/prove.ts`; `SandboxDoc` ← the phase task creating the conversation.
+3. Only `workflow/` defines tasks (names prefixed `espec.`); only `workflow/checks/` runs external verification commands. Two exceptions are sanctioned, and neither is verification authority: the `run_tests` tool (`context/run-tests.ts`) runs the plan's declared capture command as a `replay: "safe"` capability call (rule 4), and `PromoteTask` (`workflow/promote.ts`) runs its git command as the one sanctioned non-check external effect, memo-keyed against replay because it must execute in the worktree the phase conversation resolves (the effect key is written first-write-wins before the command, so a crash between effect and outcome cannot re-run the merge). All other external effects run between commits, never inside a commit callback.
 4. Only `context/` defines tools, sections, and hooks. A tool declares `replay: "safe"` only if re-running is harmless; git-mutating and otherwise non-idempotent tools stay unsafe (default). Values that must survive a retry go in `memo()`.
-5. **Evidence checks are child tasks; progress checks are capability calls** (design record D6). A check whose result is gate evidence must be journaled before the gate reads it.
+5. **Evidence checks are child tasks; progress checks are capability calls** (design record D6). A check whose result is gate evidence must be journaled before the gate reads it. One engine constraint follows from 1.8.0: a child task must live in its owner's conversation, so a check that has to run in the phase workspace is journaled **in the phase conversation** (`ownership: { kind: "conversation" }`, `conversationId` = the phase conversation) rather than as an ownership-tree child of the phase task — its aborts still cascade (job → phase task → its conversation → its checks) and `runtime.env()` resolves the phase's `SandboxDoc` because the check runs there.
 6. Phase context is a projection of committed documents, never inherited conversation history. Fresh owned conversation = instantiate a phase role; fork = branch an agent's own work (retries, alternates) — and `SandboxDoc.fork: "current"` keeps the workspace across such forks.
 7. UIs are projections (watches/observers only), and gate actions are verbs; verbs are single commits — therefore no client ever needs anything but a verb.
 8. Writes only inside commits; the effect sandwich is intent → effect → outcome, committed at each step.

@@ -1,6 +1,6 @@
 # Espec v2 — engine-native architecture on pi-durable (design record)
 
-**Status:** proposed. Brainstorm session 2. Supersedes the *wrapper orchestrator* sketch in `docs/DIP_ENGINE_NATIVE.md`: we no longer wrap the engine from `core/`; the workflow is expressed **as** pi-durable primitives — tasks, documents, signals, forks, conversations, extensions, tools, hooks. The platform/machine split from `DIP_ENGINE_NATIVE.md` §3 survives unchanged: the durable *programming model* is platform; storage, `Harness.open`, and resume stay behind the composition root.
+**Status:** implemented — build session 3; design settled in brainstorm session 2. Supersedes the *wrapper orchestrator* sketch in `docs/DIP_ENGINE_NATIVE.md`: we no longer wrap the engine from `core/`; the workflow is expressed **as** pi-durable primitives — tasks, documents, signals, forks, conversations, extensions, tools, hooks. The platform/machine split from `DIP_ENGINE_NATIVE.md` §3 survives unchanged: the durable *programming model* is platform; storage, `Harness.open`, and resume stay behind the composition root.
 
 **Research basis:** `docs/research/pi-durable/` (blog post, v1.0.0 package sources, all 31 test examples, the durable coding-agent experiment, and the full 1.0.0→1.8.0 API delta). Design targets the **installed 1.8.0** vocabulary, not the blog's 1.0.0 vocabulary: signals, parks, `Conversation.watch()`, `admit`, pi-schema, required `checkpointWhen`, required `FileSystem.flushDir`.
 
@@ -181,7 +181,7 @@ Rule: **a check is a child task iff its result is gate evidence; otherwise it is
 ### Agent shape (context/)
 
 - `espec-context` extension — sections rendering `PlanDoc`/`JobDoc`/`ProofDoc` by key into every phase request.
-- Role packs — `espec-red` (read-only tools + `run_tests`, `replay: "safe"`), `espec-green` (coding tools + audit wraps), selected per conversation via `configure()`.
+- Role packs — `espec-red` (audited `read`/`write`/`edit` + `run_tests`), `espec-green` (coding tools + audit wraps), selected per conversation via `configure()`. **Build-session amendment (RED writes its suite):** RED's product IS the failing test suite — the evidence D6 has the human approve — so its pack adds `write`/`edit` under the same audit wrap and `beforeTool` boundary as GREEN, because a read-only RED would force the spec to pre-exist the loop and invert who writes it; the mutating tools stay default-unsafe and only `run_tests` is `replay: "safe"`.
 - `subagent` tool — foreground, replay-safe, task-owned child, `requestId` dedupe (example 22 pattern).
 - Audit wraps (`wrapTool`) — evidence journaling; `beforeTool` boundary enforcement; `onYield` self-verification continuations.
 
@@ -198,3 +198,24 @@ src/
 ```
 
 Import direction: `composition` → {`state`, `workflow`, `context`, `ui`-boundary}; `workflow` → {`state`, `context`}; `context` → {`state`}; `ui` → {`state` types + composition boundary}. Nothing imports `pi-durable/storage/*` except `composition`. No Harness objects cross into `ui`.
+
+## 7. Build-session record (session 3)
+
+The scaffold landed as §6 describes, with these amendments forced by the installed 1.8.0 runtime. Each is a record of what shipped, not a redesign; `AGENTS.md` carries the ones that are ownership rules.
+
+- **(a) Checks and promote are conversation-owned in the phase conversation.** 1.8.0 requires a child task to live in its owner's conversation, so a check (and `PromoteTask`) that must run in the phase workspace is created with `ownership: { kind: "conversation" }` on the phase conversation instead of as an ownership-tree child of the phase task; the abort cascade still reaches it and `runtime.env()` resolves the phase's `SandboxDoc` because the check runs there (AGENTS.md rule 5).
+- **(b) `failFast` composition is sequenced manually.** 1.8.0 refuses `policy: "failFast"` for tasks the waiter does not own, and a check that exits nonzero settles `completed` with `passed: false` — its failure is the evidence, not a task fault — so the fail-fast group is joined one `allSettled` wait at a time with the rest skipped on first failure, while the independent group runs as one wait.
+- **(c) `PromoteTask` is the sole sanctioned non-check external effect, memo-keyed.** It runs its git command in the phase conversation's worktree and writes the effect key first-write-wins before the command, so a crash between effect and outcome cannot re-run the merge (AGENTS.md rule 3).
+- **(d) RED's role pack carries audited `write`/`edit`.** RED's product IS the failing test suite the spec gate approves, so a read-only RED would force the spec to pre-exist the loop and invert who writes it (already amended in §6).
+- **(e) `abortJob`/`cancelPlan` are the one engine-forced two-commit verb.** There is no `tx.abortTask`, so the verb commits its intent `GateDecision` entry and then performs `harness.abortTask()`, whose atomic abort cascade supplies the outcome (AGENTS.md rule 8's intent → effect → outcome).
+
+### Recorded text corrections (P4+P5)
+
+§2 and §6 remain the brainstorm-era target as written; these are the deltas to what actually shipped, each one line, with where the truth lives:
+
+- §2's `fork: "initial"` → shipped `fork: "current"`, per D4 (`src/state/sandbox.ts`).
+- §6's sections line → shipped sections render `PlanDoc` and `JobDoc` only; the proof reaches a phase by reference through the `JobDoc` receipt (`src/context/sections.ts`, `src/workflow/job.ts`).
+- §6's entry inventory omitted `ToolAudit` → it ships conversation-scoped, written in phase conversations (`src/state/entries.ts`, `src/context/audit.ts`).
+- §6's "running jobs are immune to `amendPlan`" → precise only post-approval; before approval `PlanDoc` is still the phase source (`src/workflow/job.ts`'s spec-gate commit, `src/context/sections.ts`).
+- §6's `espec.check.build|tests|lint|diff` names → generalized to plan-declared checks over the one `espec.check.command` task (`src/workflow/prove.ts`, `src/workflow/checks/command.ts`).
+- §6's `subagent` tool and `onYield` continuations remain unbuilt → the latter is deferred with its zone-budget rationale (`docs/HANDOFF.md`, "Deliberately deferred"; `src/context/`).

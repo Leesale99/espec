@@ -13,20 +13,126 @@ commitPlan → start → RED (agent) → approve (spec gate) → GREEN (agent)
            → PROVE (no agent; mechanical) → Proof → promote (promotion gate)
 ```
 
-The harness is built **natively on pi-durable** (`@earendil-works/pi-durable`): the workflow *is* durable task code — a supervisor `JobTask` holding gates and spawn/join decisions, phase tasks owning agent conversations, evidence check tasks, session doc families, and typed signals for every human gate. Humans steer only through signals; agents get context only as sections over committed documents.
+The harness is built **natively on pi-durable** (`@earendil-works/pi-durable@1.8.0`): the workflow *is* durable task code — a supervisor `JobTask` holding gates and spawn/join decisions, phase tasks owning agent conversations, evidence check tasks, session doc families, and typed signals for every human gate. Humans steer only through signals; agents get context only as sections over committed documents.
 
-## What just happened (previous sessions)
+## What just happened (build session 3)
 
-1. The v1 codebase (`src/` layers: domain/execution/operations/workflow/runtime) shipped an MVP but its architecture was unsatisfying — a wrapper orchestrator over the engine, ambient process-globals, a sanctioned import cycle.
-2. Session 1 produced `docs/DIP_ENGINE_NATIVE.md`: go engine-native (platform vs. machine split).
-3. Session 2 (the one that wrote this file) researched pi-durable in depth (blog, package sources, all 31 test examples, the durable coding-agent experiment, the 1.0.0→1.8.0 API delta) and settled six architecture decisions, D1–D6, recorded with rationale in `docs/DIP_ENGINE_NATIVE_V2.md` §4, plus a canonical inventory in its §6. The old `src/` and `tests/` were removed; `AGENTS.md` was rewritten as the v2 contract.
+The v2 scaffold is **complete**. Sessions 1–2 produced the design; session 3 built and proved the tree.
 
-**The decisions, in one breath:** phase conversations are fresh and task-owned, context is projected from committed docs, forks are only for intra-phase retries (D1); a supervisor JobTask plus phase tasks, gates and spawn/join only in the supervisor (D2); the JobTask is created atomically by the `commitPlan` verb and every gate verb is one commit of evidence entry + signal (D3); state is session-scoped doc families with explicit gate receipts instead of as-of reconstruction (D4); local-first single-owner host, verbs are the only gate interface, wire protocol deferred (D5); evidence checks are child tasks, progress checks are capability calls (D6).
+1. Session 1 produced `docs/DIP_ENGINE_NATIVE.md`: go engine-native (platform vs. machine split).
+2. Session 2 researched pi-durable in depth (blog, package sources, all 31 test examples, the durable coding-agent experiment, the 1.0.0→1.8.0 API delta) and settled six architecture decisions, D1–D6, recorded in `docs/DIP_ENGINE_NATIVE_V2.md` §4, plus the canonical inventory in its §6. The old `src/` and `tests/` were removed; `AGENTS.md` was rewritten as the v2 contract.
+3. Session 3 scaffolded all five zones in the planned order — state → supervisor → phase tasks/role packs/capture check → composition → UI → guards — and proved them: **32/32 tests**, the full loop end-to-end on a real git repository, a memo-idempotent promote across a real crash window, the abort cascade, close/reopen durability, and text-proxy guards over the zone boundaries (they are tripwires, not an AST pass: the alias evasions each rule documents are real limits, and AST enforcement is deferred). `prompts/` was deleted in the same session: `src/context/sections.ts` plus the role packs are the context builder that replaced it.
+4. Fix wave P1 added the missing park exit (`controller.intervene`), gave the Harness and the controller one injected clock, made the spec gate read the plan inside the freezing commit, and pinned `run_tests` to the plan's declared capture command (no model-chosen command). **40/40 tests**.
+5. Fix wave P4+P5 hardened the suite and the record: the UI's no-verb check now uses a controller that records *and refuses* every call; transient task waits attach their observation before the triggering signal and fail with a bounded diagnostic instead of hanging; the vacuous per-call-clock stamp assertion is gone; and new tests pin a diverged `main`, `cancelPlan` on the backlog, RED's unanswered attempt, admission/validation refusals, and duplicate same-gate signals. **52/52 tests**; `docs/DIP_ENGINE_NATIVE_V2.md` §7 records the text corrections between the design prose and what shipped.
+
+Amendments the real 1.8.0 runtime forced (recorded in `docs/DIP_ENGINE_NATIVE_V2.md` §7; the ownership-rule ones are in `AGENTS.md`):
+
+- Evidence checks and `PromoteTask` are **conversation-owned in the phase conversation** — 1.8.0 requires a child task to live in its owner's conversation, and `runtime.env()` resolves the worktree because the check runs there (AGENTS rule 5).
+- `failFast` composition is **sequenced manually** — 1.8.0 refuses `failFast` for tasks the waiter does not own, and a check exiting nonzero must settle `completed` with `passed: false` because that outcome *is* the evidence.
+- `PromoteTask` is the **one sanctioned non-check external effect**, memo-keyed (AGENTS rule 3).
+- **RED's role pack carries audited `write`/`edit`** — RED's product *is* the failing suite a human approves (§6 amendment).
+- `abortJob`/`cancelPlan` are **intent entry + `harness.abortTask`** — the one engine-forced two-commit verb, because no `tx.abortTask` exists.
+- The audit-wrap `onYield` self-verification continuation is **deferred** (see "Deliberately deferred" below).
+
+## What exists
+
+### Zones (the contract's map, now real)
+
+```
+src/state/        Vocabulary — the durable shapes; imports only the pi-durable DSL and pi-schema
+  plan.ts         PlanDoc + PlanSeed (validated content, planId → jobTaskId)
+  job.ts          JobDoc (phase, gate receipts incl. frozen approvedPlan, runs, attempts, proof/promotion)
+  proof.ts        ProofDoc (per-check outcomes, verdict)
+  sandbox.ts      SandboxDoc (workspace ref, fork: "current")
+  signals.ts      StartRequest / SpecApproval / PromoteRequest / RetryRequest / HumanIntervention + key derivation
+  entries.ts      GateDecision / PlanEvent / ProofEvent / ToolAudit
+  index.ts        zone barrel
+
+src/workflow/     The durable task tree; imports state, context, the pi-durable DSL
+  job.ts          JobTask supervisor: plan-gate → red → spec-gate → green → prove → promote-gate → promote
+  phase-runs.ts   spawn/join helpers + PhaseRun and run-registry bookkeeping (invoked by the supervisor)
+  needs-human.ts  the park state, round-scoped signal keys, parkForHuman
+  red.ts          RedTask: fresh/forked phase conversation, attempt loop, capture check
+  green.ts        GreenTask: fresh/forked phase conversation, audited coding, run_tests self-verification
+  prove.ts        ProveTask (no agent): plan-declared command checks → ProofDoc verdict
+  promote.ts      PromoteTask: the one external effect, memo-keyed across replay
+  checks/         skeleton.ts (intent → effect → outcome), capture.ts (RED evidence), command.ts (PROVE evidence)
+  index.ts        zone barrel
+
+src/context/      Agent shape; imports state and the pi-durable DSL
+  sections.ts     `espec-context`: `espec-plan` + `espec-job` rendered from committed docs by planId
+  role-pack-red.ts / role-pack-green.ts   capability sets + audit wraps + the beforeTool boundary
+  run-tests.ts    replay-safe progress check: always the plan's declared capture command, never a model argument
+  audit.ts        wrapTool journaling + the beforeTool boundary hook
+  index.ts        zone barrel
+
+src/composition/  Admission & machine; the only importer of storage and the only `Harness.open`
+  main.ts         openEspec: lock → SQLite → registry → Harness → root → controller
+  session.ts      one directory, one exclusive lock, one storage
+  registry.ts     task/extension registry; reinstalls every admitted plan's context on reopen
+  controller.ts   the verb set (each one commit; the abort pair is the documented exception)
+  environment.ts  SandboxDoc → ExecutionEnv, fail closed
+  settings.ts     live-settings holder read at each use
+  dashboard-source.ts   turns watches into the UI zone's plain snapshot/source
+  index.ts        zone barrel
+
+src/ui/           Projection only; never names the engine
+  boundary.ts     plain snapshot/source types + the controller verb names
+  dashboard.ts    pure deterministic renderer
+  main.ts         currentDashboard / followDashboard
+  index.ts        zone barrel
+```
+
+### Test suite map (`pnpm test`, 52 tests in 9 files)
+
+- `tests/workflow-loop.test.ts` (3) — the supervisor loop on durable mechanics alone (parked sleeps, typed signal wakes, spawned children joined on journaled outcomes); a disapproved spec parking the job for a human; a duplicate same-gate signal settling as an idempotent no-op with one receipt and one advance.
+- `tests/red-slice.test.ts` (4) — a fresh phase conversation rendered from the committed plan with its capture evidence journaled before the spec gate; an unanswered attempt terminating immediately instead of retrying; a wrong capture retrying in a fork of the phase's own conversation; an exhausted attempt budget parking.
+- `tests/green-slice.test.ts` (3) — GREEN working from the frozen approved plan with audited coding tools into PROVE; an unanswered attempt retrying in a fork that keeps the same `SandboxDoc` workspace; an exhausted budget parking.
+- `tests/prove-promote.test.ts` (6, real git and real commands) — proving with real commands in the worktree and promoting the branch into main; a diverged `main` failing promotion closed instead of force-merging; a failed proof parking with the journaled check outcomes; a crash between the promotion effect and its outcome commit never merging twice; an abort mid-effect leaving main unpromoted and the job aborted; `failFast` short-circuiting while `allSettled` evidence accumulates.
+- `tests/composition.test.ts` (13) — the real controller and locked SQLite session: admission → RED → frozen approved plan; the env callback failing closed without a `SandboxDoc` ref; early/wrong-gate verbs refused; `cancelPlan` aborting an unstarted backlog job while the plan stays readable; an invalid plan rejected with no document or task; a duplicate `planId` and an unknown-plan gate verb refused cleanly; a retry journaled on the parked round's attempt key; `intervene` answering a park on its own key (twice, so the round scoping is proven) and re-parking; one injected clock stamping both the controller's decisions and the engine's receipts; a parked gate and its receipts surviving close/reopen; concurrent verbs serializing with an abort jumping the queue.
+- `tests/spec-gate-freeze.test.ts` (2) — the real `spec-gate` handler freezes the plan its freezing commit read (an amendment landing at commit time wins, a stale out-of-commit read cannot), and refuses to freeze an uncommitted plan.
+- `tests/run-tests.test.ts` (4) — `run_tests` has no `command` parameter, runs the plan's capture command, prefers the frozen approved plan over an amendment, and fails closed without a command, a plan, or a plan context.
+- `tests/ui.test.ts` (2) — the dashboard rendering the whole loop while holding a controller that records and refuses every verb; follow re-rendering on a committed plan amendment.
+- `tests/guards/architecture.test.ts` (15) — the AGENTS.md boundaries as named text assertions over `src/`: task definitions and names, migrate/version, doc-family writers, signal delivery, storage/Harness imports, per-zone import allowlists, file comments, the 500-line cap, and the one-heading rule.
+
+### Driving a loop by hand
+
+The verbs are the whole human interface; each is one atomic commit except the abort pair (intent entry + engine abort). A host opens the machine and calls them. **Verbs deliver, they do not settle**: a verb commits its signal (or admission/abort) and returns, so a driver waits for the supervisor to park at the next gate before delivering the next verb, and for the terminal receipt after the last one.
+
+```ts
+import { openEspec } from "./src/composition/index.ts";
+
+const machine = await openEspec({ sessionDir, models, context, agent: { model } });
+const { controller } = machine;
+
+const jobId = await controller.commitPlan(planId, {
+  summary: "Add a greeting helper and cover it with a test.",
+  steps: [{ action: "Add greet(name) to src/greet.ts", files: ["src/greet.ts"] }],
+  capture: { command: "pnpm test" },                                  // RED's evidence; omitted ⇒ RED fails closed
+  prove: [{ name: "tests", command: "pnpm test", mode: "failFast" }], // PROVE's evidence; omitted ⇒ re-runs capture
+  workspace: "/path/to/worktree",                                     // where the phase conversations run
+});                                                                     // returns parked in plan-gate
+await controller.start(planId);                                          // wake plan-gate; RED runs
+await parked(machine, jobId, "spec-gate");                               // RED settled; the spec gate is waiting
+await controller.approve(planId, { approved: true });                    // spec gate: freeze plan, spawn GREEN
+await parked(machine, jobId, "promote-gate");                            // GREEN and PROVE settled
+await controller.promote(planId);                                        // promote gate: fast-forward the checkout
+await machine.harness.waitForTask(jobId, context);                       // terminal receipt; the verb only delivered
+
+// Failure paths: controller.retry(planId, "red" | "green" | "prove") journals a retry request;
+// controller.intervene(planId, instruction) journals a human instruction on the key the park sleeps on;
+// controller.abortJob(planId) / controller.cancelPlan(planId) abort the job tree.
+await machine.close();
+```
+
+`parked(machine, jobId, phase)` observes `machine.harness.observeTaskGraph(...)` until the supervisor sleeps in that phase; it is the tests' `parkedIn` helper, not a public API (a real host would use a watch).
+
+A read-only client uses `createDashboardSource(machine)` with the `src/ui/` renderer (`currentDashboard` / `followDashboard`); it receives plain snapshots and verb *names*, never the Harness.
 
 ## Reading order
 
 1. `AGENTS.md` — the v2 contract (zones, ownership rules, file rules).
-2. `docs/DIP_ENGINE_NATIVE_V2.md` — the design record: decisions D1–D6 with rationale, the loop diagram, §6 canonical inventory (this is the build list).
+2. `docs/DIP_ENGINE_NATIVE_V2.md` — the design record: decisions D1–D6 with rationale, §6 canonical inventory, §7 the build-session record.
 3. `docs/research/pi-durable/README.md` — the research index.
 4. `docs/research/pi-durable/06-version-delta-v1-to-v1.8.md` — **the 1.8.0 API vocabulary. Non-negotiable before writing code.**
 5. When stuck on a mechanism, consult the test examples at `/Users/aleksrdvn/Projects/durable-code-agent/packages/durable/test/examples/` (a local clone of the pi repo pinned at v1.0.0 — see the vocabulary traps below before copying anything) and the durable coding-agent at `packages/coding-agent/src/experimental/durable/` in the same clone.
@@ -36,21 +142,22 @@ The harness is built **natively on pi-durable** (`@earendil-works/pi-durable`): 
 - Build against the installed `@earendil-works/pi-durable@1.8.0`. **Vocabulary traps** (blog/examples are 1.0.0-era): tool idempotency is `replay: "safe"` (not `reply`), default `unsafe`; `watchEvents()` was removed — use `Conversation.watch(ctx, window?)` + `ConversationTranscript`; `viewState()`/`documentState()`/`taskGraph()` were removed — use `watchDoc()`/`watchTaskGraph()`/`observe*`; in-commit admission is `admit(tx, draft)`; tool schemas use pi-schema (`obj/str/num`), not TypeBox; `checkpointWhen` is required on every doc; `FileSystem.flushDir` is required; signals + parks are 1.6.0 (`defineSignal`, `harness.signal`, `tx.signal`, sleeping states, `SubmissionDraft.notify` → `SubmissionSettled`); `runtime.sleep()` was removed — commit `{ status: "sleeping", until?, signals? }` or `sleepUntil()`.
 - Tests: faux provider ships in `@earendil-works/pi-ai` (`registerFauxProvider`); `MemoryStorage` in pi-durable's storage; examples 00–31 show the canonical patterns against MemoryStorage.
 - Semantics that bite: external effects never run inside commit callbacks (intent → effect → outcome sandwich); hooks re-run after crashes, so hook decisions go in `memo()`; one process owns a storage at a time — clients attach to the owning process; a slow watch collapses to a full frame after 100 pending frames; `submit()` returns after durable admission, not settlement; a faulting task is blocked after `restartLimit` (5) restarts — this is why the supervisor/phase split exists (D2).
-- `package.json`, `tsconfig.json`, and `pnpm-workspace.yaml` still reference the removed v1 `src/`/`tests/` — reconcile them in the first scaffolding change.
-
-## Suggested scaffold order
-
-1. `src/state/` — the vocabulary: PlanDoc/JobDoc/ProofDoc/SandboxDoc families, signal tokens, entry tokens (inventory §6 of the design record). Pure definitions; compile immediately.
-2. `src/workflow/job.ts` — the supervisor skeleton against faux models + `MemoryStorage`: plan-gate → red → spec-gate phases with stub phase tasks; prove the signal/park/wake loop end-to-end in a test before anything else exists. This is the load-bearing seam of the whole design.
-3. Phase tasks + role packs + the RED capture check (`src/context/`, `src/workflow/checks/`).
-4. `src/composition/` — session lock, registry, controller verb set, env callback (SandboxDoc lookup → ExecutionEnv, fail closed when absent).
-5. `src/ui/` — the projection dashboard (watches only).
-6. The guards, as tests, in the same changes that introduce each boundary crossing.
 
 ## Deliberately deferred (do not design now)
 
-Wire protocol / `--server` mode (D5: pure adapter over the verbs, later); plan-drafting assistance (a plan-mode conversation as a future client of `commitPlan`); compaction threshold policy values; abandoned-plan expiry; retry-scope semantics detail; Cloudflare DO deployment.
+- Retry/intervention routing semantics: a retry or a human intervention is accepted and journaled as a gate receipt, but routing it back into the phase that should re-run is not implemented (`workflow/job.ts`, `needs-human` phase). A gate re-entered by a retry will also need an attempt-scoped key (`workflow/needs-human.ts`).
+- Wire protocol / `--server` mode and the Cloudflare Durable Object shape (D5: pure adapters over the verbs, later).
+- Plan-drafting assistance (a plan-mode conversation as a future client of `commitPlan`).
+- Abandoned-plan expiry.
+- Compaction threshold policy values.
+- Audit-wrap `onYield` self-verification continuations (new in session 3): `onYield` would let a `context/` hook keep a run going, but the stopping rule is the phase task's attempt budget — policy that lives in `workflow/`, which `context/` may not import. An unbudgeted continuation could outlive the phase budget; a budgeted one would cross the zone boundary. GREEN's loop stays the agent's own `run_tests` capability calls, bounded by the phase task, with PROVE as the authoritative gate.
+
+## Known follow-ups
+
+- **RED `ToolAudit` stores full write content verbatim.** The audit entry's `arguments` are the validated tool arguments (a `write` carries the whole file), so evidence size grows with the suite RED writes. Tool output summaries are bounded; argument bodies are not. Decide whether evidence needs the full body or a content hash plus path.
+- **Abort-past-mutation window.** An abort can land after PromoteTask's merge but before its outcome/receipt commit. A landed merge is never silently read as proof — only a *completed* PromoteTask mints a promotion receipt — but the target checkout can then be ahead of the job's durable outcome. A future human-check (or startup reconciliation) could surface that divergent state; today it is not surfaced.
+- **TUI client on `pi-tui` not started.** `src/ui/` is the whole read-side surface (`currentDashboard` / `followDashboard`); `@earendil-works/pi-tui` is installed but nothing imports it. No CLI entrypoint exists either — the v1 `bin` field was removed with the old tree.
 
 ## Archive
 
-The v1 tree is gone. What remains of it: `docs/MVP.md` (original product spec — still the goal statement), `docs/DIP_ENGINE_NATIVE.md` (superseded v1 decision record; its platform/machine split survives), `prompts/` (v1 prompt templates — superseded by sections; delete when the v2 context builder lands), and `docs/IMPLEMENTATION_PLAN.md`/`docs/DISTRIBUTION.md` (v1 planning artifacts, historical).
+The v1 tree is gone. What remains of it: `docs/MVP.md` (original product spec — still the goal statement), `docs/DIP_ENGINE_NATIVE.md` (superseded v1 decision record; its platform/machine split survives), and `docs/IMPLEMENTATION_PLAN.md` / `docs/DISTRIBUTION.md` (v1 planning artifacts, historical — their `prompts/` references describe a tree that no longer exists). `prompts/` (the v1 prompt templates: `red.md`, `green.md`, `plan.md`) was deleted in the v2 build session; `src/context/sections.ts` and the role packs are the context builder that replaced it.

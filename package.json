@@ -6,9 +6,6 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test"
   },
-  "bin": {
-    "espec": "./dist/cli.js"
-  },
   "author": "",
   "license": "ISC",
   "devEngines": {
