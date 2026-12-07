@@ -1,10 +1,12 @@
 # Context, TUI, and application services — research notes
 
+> **Archived — v1-era material.** This document describes the pre-v2 tree that was removed and no longer exists. It is superseded by [`AGENTS.md`](../../../AGENTS.md) (the architecture contract) and [`docs/DESIGN_RECORD.md`](../../DESIGN_RECORD.md) (the v2 design record). Keep it for history only; do not use it as a contract or as an API reference.
+
 Sources:
 
-- Pi Durable README: [Compaction](../../node_modules/@earendil-works/pi-durable/README.md), [Reset and Handoff](../../node_modules/@earendil-works/pi-durable/README.md), [Watching a Conversation](../../node_modules/@earendil-works/pi-durable/README.md)
+- Pi Durable README: [Compaction](../../../node_modules/@earendil-works/pi-durable/README.md), [Reset and Handoff](../../../node_modules/@earendil-works/pi-durable/README.md), [Watching a Conversation](../../../node_modules/@earendil-works/pi-durable/README.md)
 - `@earendil-works/pi-tui` 1.7.0 [`README.md`](/Users/aleksrdvn/.pi/agent/install/releases/1.7.0/node_modules/@earendil-works/pi-tui/README.md)
-- `@earendil-works/chord` 1.7.0 [`README.md`](../../node_modules/@earendil-works/chord/README.md)
+- `@earendil-works/chord` 1.7.0 [`README.md`](../../../node_modules/@earendil-works/chord/README.md)
 - Pi coding agent docs: `tui.md`, `tmux.md`, `containerization.md`, `rpc.md`
 - [`../MVP.md`](../MVP.md) §9 (process, views, verbs — dashboard, plan view, read-only verbs), §6 (human authority), §2 and §7 (promotion)
 

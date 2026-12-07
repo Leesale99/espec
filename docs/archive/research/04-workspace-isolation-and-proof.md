@@ -1,5 +1,7 @@
 # Workspace isolation, integration, and proof identity
 
+> **Archived — v1-era material.** This document describes the pre-v2 tree that was removed and no longer exists. It is superseded by [`AGENTS.md`](../../../AGENTS.md) (the architecture contract) and [`docs/DESIGN_RECORD.md`](../../DESIGN_RECORD.md) (the v2 design record). Keep it for history only; do not use it as a contract or as an API reference.
+
 This is the part of the design where a plausible-looking setup can silently violate the core invariant: **GREEN must not be able to read protected specifications or proof-harness internals**, and **PROVE must verify the exact candidate revision**. Docker Sandboxes' workspace modes and Git's own metadata make this subtle.
 
 Sources:

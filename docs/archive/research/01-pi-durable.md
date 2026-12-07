@@ -1,8 +1,10 @@
 # Pi Durable 1.7.0 — research notes
 
-Source of truth: the installed package [`node_modules/@earendil-works/pi-durable`](../../node_modules/@earendil-works/pi-durable), especially:
+> **Archived — v1-era material.** This document describes the pre-v2 tree that was removed and no longer exists. It is superseded by [`AGENTS.md`](../../../AGENTS.md) (the architecture contract) and [`docs/DESIGN_RECORD.md`](../../DESIGN_RECORD.md) (the v2 design record). Keep it for history only; do not use it as a contract or as an API reference.
 
-- [`README.md`](../../node_modules/@earendil-works/pi-durable/README.md) (≈1,150 lines; the practical guide)
+Source of truth: the installed package [`node_modules/@earendil-works/pi-durable`](../../../node_modules/@earendil-works/pi-durable), especially:
+
+- [`README.md`](../../../node_modules/@earendil-works/pi-durable/README.md) (≈1,150 lines; the practical guide)
 - `dist/*.d.ts` (the exact 1.7.0 API)
 - the normative spec: <https://github.com/earendil-works/pi/blob/v1.7.0/packages/durable/docs/spec.md>
 - examples at `packages/durable/test/examples` (especially 21, 22, 23, 26, 28, 32, 43, 44)

@@ -107,7 +107,8 @@ type Opened = {
 /**
  * Open a machine for one plan. The context extension is installed under the plan's own name and the RED role pack
  * beside it — exactly the two extensions the RED conversation selects, because a stored agent resolves code by
- * name from the registry. Composition will own this wiring; here the test stands in for it.
+ * name from the registry. `src/composition/` owns this wiring in production; the test deliberately duplicates the
+ * registry setup and reaches the internals directly (the guards scan `src/` only).
  */
 async function open(planId: string, runs: readonly ScriptedRun[], steps: readonly FauxResponseStep[]): Promise<Opened> {
   const faux = fauxProvider();

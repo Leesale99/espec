@@ -1,6 +1,6 @@
 # pi-durable research notes — espec v2 architecture
 
-Research round for the espec v2 brainstorm (supersedes the wrapper-orchestrator design in `docs/DIP_ENGINE_NATIVE.md`). Goal: express the espec workflow natively in pi-durable primitives instead of wrapping the engine.
+Research round for the espec v2 brainstorm (supersedes the wrapper-orchestrator design in `docs/archive/DIP_ENGINE_NATIVE.md`). Goal: express the espec workflow natively in pi-durable primitives instead of wrapping the engine.
 
 Sources: blog post https://earendil.com/posts/pi-durable (1.0.0-era), the pi monorepo clone at `/Users/aleksrdvn/Projects/durable-code-agent` (pinned at v1.0.0, includes `packages/durable` and `packages/coding-agent/src/experimental/durable`), and the installed `@earendil-works/pi-durable@1.8.0` typings at `node_modules/@earendil-works/pi-durable/dist`.
 
@@ -26,4 +26,4 @@ Sources: blog post https://earendil.com/posts/pi-durable (1.0.0-era), the pi mon
 | waiting-only parks | Also `sleeping` states with **signals** (1.6.0) — the human-gate primitive |
 | `runtime.sleep()` | Removed in 1.4.0 → committed `{ status: "sleeping", until?, signals? }` or `sleepUntil()` |
 
-The design record for the new architecture is `docs/DIP_ENGINE_NATIVE_V2.md`.
+The design record for the new architecture is `docs/DESIGN_RECORD.md`.

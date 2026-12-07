@@ -1,5 +1,7 @@
 # Planning handoff — executable-spec harness
 
+> **Archived — v1-era material.** This document describes the pre-v2 tree that was removed and no longer exists. It is superseded by [`AGENTS.md`](../../../AGENTS.md) (the architecture contract) and [`docs/DESIGN_RECORD.md`](../../DESIGN_RECORD.md) (the v2 design record). Keep it for history only; do not use it as a contract or as an API reference.
+
 > **Read this first in the next session.** It summarizes the research, states what is verified, recommends a concrete architecture, lists the decisions the human must make, and defines the next spikes. Details are in the sibling documents.
 
 **Suggested next-session opener:**

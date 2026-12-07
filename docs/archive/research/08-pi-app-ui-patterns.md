@@ -1,5 +1,7 @@
 # In-process Pi Durable + pi-tui application — research notes
 
+> **Archived — v1-era material.** This document describes the pre-v2 tree that was removed and no longer exists. It is superseded by [`AGENTS.md`](../../../AGENTS.md) (the architecture contract) and [`docs/DESIGN_RECORD.md`](../../DESIGN_RECORD.md) (the v2 design record). Keep it for history only; do not use it as a contract or as an API reference.
+
 The verified reference pattern for a **single-process** Pi Durable + pi-tui application, from Pi's own coding
 agent: the evidence base for "one process, not a service + client", read rather than executed
 (see [Unverified / caveats](#10-unverified--caveats)).
@@ -11,7 +13,7 @@ Sources:
   `runtime.ts`, `sessions.ts`, `subagent.ts`, `tui.ts`.
   Raw URL form: `https://raw.githubusercontent.com/earendil-works/pi/v1.0.0/packages/coding-agent/src/experimental/durable/<file>`
 - `@earendil-works/pi-tui` v1.0.0 [`README.md`](https://raw.githubusercontent.com/earendil-works/pi/v1.0.0/packages/tui/README.md)
-- `@earendil-works/pi-durable` **1.7.0** installed here: [`README.md`](../../node_modules/@earendil-works/pi-durable/README.md) (1,154 lines)
+- `@earendil-works/pi-durable` **1.7.0** installed here: [`README.md`](../../../node_modules/@earendil-works/pi-durable/README.md) (1,154 lines)
 - [`05-context-tui-and-app-services.md`](05-context-tui-and-app-services.md), [`../MVP.md`](../MVP.md)
 
 Pinned: example repo **v1.0.0**; local `pi-durable` **1.7.0**; local `pi-tui` **1.7.0** (Pi install tree, per

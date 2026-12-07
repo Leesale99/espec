@@ -6,12 +6,12 @@
  * AST dependency on purpose: the guards must run with `node --test` alone, on the same type-stripped
  * sources the tests import.
  *
- * Scope: every `.ts` file under `src/`, read with `fs`. All four zones exist; the admission zone
- * (`composition/`) is the only one that may import storage, take the session lock, open a Harness, or deliver
- * a signal. The agent-shape (`context/`) rules hold as before; external commands are reachable through the task
- * environment in `workflow/checks/` (verification) and, by the two sanctioned exceptions recorded in AGENTS.md
- * rule 3, in `workflow/promote.ts` (the memo-keyed promotion effect) and `context/run-tests.ts` (a replay-safe
- * capability call that runs the plan's own declared capture command).
+ * Scope: every `.ts` file under `src/`, read with `fs`. All five zones exist (composition, state, workflow, context,
+ * ui); the admission zone (`composition/`) is the only one that may import storage, take the session lock, open a
+ * Harness, or deliver a signal. The agent-shape (`context/`) rules hold as before; external commands are reachable
+ * through the task environment in `workflow/checks/` (verification) and, by the two sanctioned exceptions recorded in
+ * AGENTS.md rule 3, in `workflow/promote.ts` (the memo-keyed promotion effect) and `context/run-tests.ts` (a
+ * replay-safe capability call that runs the plan's own declared capture command).
  *
  * These are text proxies, not an AST pass. Two limits are deliberate and documented at their rules: the
  * sole-writer rule recognizes a document value by the variable name the family is bound to (`job`, `proof`, …),
@@ -64,7 +64,7 @@ function sources(): Source[] {
     }));
 }
 
-/** True for a source under the (not yet existing) admission zone. */
+/** True for a source under the admission zone. */
 function isComposition(source: Source): boolean {
   return source.path.startsWith(COMPOSITION + sep);
 }

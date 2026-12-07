@@ -1,5 +1,7 @@
 # espec — lean design
 
+> **Archived — v1-era material.** This document describes the pre-v2 tree that was removed and no longer exists. It is superseded by [`AGENTS.md`](../../AGENTS.md) (the architecture contract) and [`docs/DESIGN_RECORD.md`](../DESIGN_RECORD.md) (the v2 design record). Keep it for history only; do not use it as a contract or as an API reference.
+
 > Status: accepted design (consolidated — supersedes the earlier MVP and MVP-v2 drafts). This document is intentionally short: the loop is the product, everything else is a client of it.
 > Stage: the MVP is concluded — M0–M3 (plan Phases 0–4) are implemented and tested, and the CLI runs locally via `pnpm add -g .`. Packaging and registry distribution are deliberately deferred (`DISTRIBUTION.md`, plan Phase 5); this document remains the design authority.
 > Amended: a post-review fix wave tightened the behaviour recorded here — check and agent deadlines with the optional `timeouts` config, branch validation at load, graceful SIGINT/SIGTERM shutdown, serialized editor submissions, the spec gate's RED-attempt key, promote's clean-worktree sync, job-id and spec-path hardening in export and verify, and `STATE_INVALID` for malformed stored documents. The sections below state the amended behaviour; `IMPLEMENTATION_PLAN.md` records the wave.

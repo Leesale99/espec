@@ -1,5 +1,7 @@
 # Docker Sandboxes (`sbx`) — research notes
 
+> **Archived — v1-era material.** This document describes the pre-v2 tree that was removed and no longer exists. It is superseded by [`AGENTS.md`](../../../AGENTS.md) (the architecture contract) and [`docs/DESIGN_RECORD.md`](../../DESIGN_RECORD.md) (the v2 design record). Keep it for history only; do not use it as a contract or as an API reference.
+
 Primary sources:
 
 - Local CLI: `sbx v0.54.0`, `sbx <cmd> --help`, `sbx diagnose`, `sbx inspect --format json`

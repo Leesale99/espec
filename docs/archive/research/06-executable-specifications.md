@@ -1,5 +1,7 @@
 # Executable specifications — research notes
 
+> **Archived — v1-era material.** This document describes the pre-v2 tree that was removed and no longer exists. It is superseded by [`AGENTS.md`](../../../AGENTS.md) (the architecture contract) and [`docs/DESIGN_RECORD.md`](../../DESIGN_RECORD.md) (the v2 design record). Keep it for history only; do not use it as a contract or as an API reference.
+
 The harness does not own a project's business rules or test suite. It owns the **workflow that makes those checks authoritative**: RED authors them, GREEN implements against them, and an independent PROVE gate runs them against an immutable candidate.
 
 This document is a menu of check types and tools for the project adapter, plus the evidence semantics the harness needs.

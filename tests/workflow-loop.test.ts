@@ -114,7 +114,9 @@ type Opened = {
 
 /**
  * Open a machine over memory storage with the workflow tasks installed. The faux model and the fake command
- * runner are the RED phase's collaborators; the composition root will own both once it exists.
+ * runner are the RED phase's collaborators; this test deliberately wires them itself instead of through
+ * `src/composition/`, reaching the machine internals an admission root owns in production (the guards scan only
+ * `src/`, so test reach is intentional).
  */
 async function open(planId: string): Promise<Opened> {
   const faux = fauxProvider();
@@ -150,7 +152,8 @@ async function open(planId: string): Promise<Opened> {
 
 /**
  * `commitPlan`: one commit stamps PlanDoc, creates the JobTask (conversation-owned), and appends the plan
- * entry. Admission policy beyond this shape belongs to the composition root, not to this test.
+ * entry. This duplicates the admission commit `src/composition/controller.ts` owns; the test deliberately
+ * reaches the internals rather than the verb, since the guards scan `src/` only.
  */
 async function commitPlan(root: Conversation, planId: string, plan: PlanContent): Promise<TaskId> {
   return root.commit(async (tx) => {

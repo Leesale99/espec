@@ -1,17 +1,29 @@
-# Espec v2 — engine-native architecture on pi-durable (design record)
+# espec — v2 design record (engine-native on pi-durable)
 
-**Status:** implemented — build session 3; design settled in brainstorm session 2. Supersedes the *wrapper orchestrator* sketch in `docs/DIP_ENGINE_NATIVE.md`: we no longer wrap the engine from `core/`; the workflow is expressed **as** pi-durable primitives — tasks, documents, signals, forks, conversations, extensions, tools, hooks. The platform/machine split from `DIP_ENGINE_NATIVE.md` §3 survives unchanged: the durable *programming model* is platform; storage, `Harness.open`, and resume stay behind the composition root.
+The design record that `AGENTS.md` enforces; current progress lives in `docs/HANDOFF.md`.
 
-**Research basis:** `docs/research/pi-durable/` (blog post, v1.0.0 package sources, all 31 test examples, the durable coding-agent experiment, and the full 1.0.0→1.8.0 API delta). Design targets the **installed 1.8.0** vocabulary, not the blog's 1.0.0 vocabulary: signals, parks, `Conversation.watch()`, `admit`, pi-schema, required `checkpointWhen`, required `FileSystem.flushDir`.
+## 1. What this project is
 
-## 1. API vocabulary corrections
+**espec** is an "Executable Specification" harness: mechanical boundaries around an agent loop that make the output predictable, deterministic, and provable. The move is from "enhance the agent with capabilities" to "build a system outside the agent loop and mechanically prove the output matches requirements." Rules are code, not markdown suggestions; tests run outside the implementer agent's reach.
 
-- Tool idempotency is `replay: "safe"` (default `unsafe`), not `reply`. A `"safe"` tool call interrupted by a crash reruns from committed intent without re-running `beforeTool`; an `"unsafe"` call is reported to the model as interrupted with its partial output. Values that must survive a retry go in `memo()` (first write wins).
-- `watchEvents()` was removed (1.5.0); observation is `Conversation.watch(ctx, window?)` + `ConversationTranscript`, `watchDoc()`, `watchTaskGraph()`, and synchronous `observeConversation/observeTaskGraph/observeDoc/observeCommits`. There is no `Thread` type — the blog's `thread` is a `Conversation` handle.
-- Signals (1.6.0): `defineSignal({ name, version, schema })`, `harness.signal(taskId, token, key, value)` / `tx.signal()`, tasks park with committed `{ status: "sleeping", signals: [...] }` and read `runtime.readSignal()` on wake. `SubmissionDraft.notify: { taskId, key }` delivers the built-in `SubmissionSettled` signal to a task when its submission settles. These fill the v1.0.0 gap that had no human-gate primitive.
-- Tools can park (`ToolPark`: `{ kind: "sleep", until?, signals? }` / `{ kind: "wait", on, policy }`); `beforeTool` may return `{ sleep: { until?, signals? } }`; hooks can request durable tasks via `hookTask()` from `onYield`/`afterTools`/`afterRun`.
+The system has two parts: the workflow harness (this repo) and specifications in code. The loop:
 
-## 2. The loop as engine code
+```
+commitPlan → start → RED (agent) → approve (spec gate) → GREEN (agent)
+           → PROVE (no agent; mechanical) → Proof → promote (promotion gate)
+```
+
+The harness is built **natively on pi-durable** (`@earendil-works/pi-durable@1.8.0`): the workflow *is* durable task code — a supervisor `JobTask` holding gates and spawn/join decisions, phase tasks owning agent conversations, evidence check tasks, session doc families, and typed signals for every human gate. Humans steer only through signals; agents get context only as sections over committed documents.
+
+## 2. Design lineage and basis
+
+**Lineage.** Supersedes the *wrapper orchestrator* sketch in `docs/archive/DIP_ENGINE_NATIVE.md`: we no longer wrap the engine from `core/`; the workflow is expressed **as** pi-durable primitives — tasks, documents, signals, forks, conversations, extensions, tools, hooks. The platform/machine split from `docs/archive/DIP_ENGINE_NATIVE.md` §3 survives unchanged: the durable *programming model* is platform; storage, `Harness.open`, and resume stay behind the composition root.
+
+**Research basis.** `docs/research/pi-durable/` — blog post, v1.0.0 package sources, all 31 test examples, the durable coding-agent experiment, and the full 1.0.0→1.8.0 API delta. The design targets the **installed 1.8.0** vocabulary, not the blog's 1.0.0 vocabulary; `docs/research/pi-durable/06-version-delta-v1-to-v1.8.md` is the API reference — non-negotiable before writing code or trusting any example or blog snippet.
+
+**Semantics the decisions rely on.** Tool idempotency is `replay: "safe"` (default `unsafe`): a safe call interrupted by a crash reruns from committed intent without re-running `beforeTool`, while an unsafe call is reported to the model as interrupted with its partial output. Values that must survive a retry go in `memo()` (first write wins).
+
+## 3. The loop as engine code
 
 ```
 composition root (per experimental/durable/runtime.ts)
@@ -32,15 +44,19 @@ JobTask (the loop; gates and spawn/join only):
   red         → create RedTask (owns the RED conversation), waiting on it
   spec-gate   → sleeping on SpecApproval signal
   green       → create GreenTask (owns the GREEN conversation), waiting on it
-  prove       → create ProveTask → check grandchildren (Build/Test/Lint/Diff), failFast/allSettled
+  prove       → create ProveTask → plan-declared command checks over the one
+                `espec.check.command` task; failFast joined one allSettled wait
+                at a time, independent evidence as one allSettled wait
   promote-gate → sleeping on PromoteRequest signal
-  promote     → create PromoteTask (git effect, memo-keyed idempotency), waiting
+  promote     → create PromoteTask (git effect, memo-keyed idempotency,
+                conversation-owned), waiting
   terminal    → job proved | needs_human (parks on HumanIntervention signal)
 
 Phase conversations (RED/GREEN): task-owned; context built by sections rendering
-committed PlanDoc/JobDoc/ProofDoc; capabilities via configure() (tools/extensions/
-instructions/cwd); worktree via SandboxDoc (fork: "initial", resolved per tool call
-by the env callback — no sandbox → no environment → tools fail closed).
+committed PlanDoc/JobDoc (proof reaches a phase by reference through the JobDoc
+receipt); capabilities via configure() (tools/extensions/instructions/cwd);
+worktree via SandboxDoc (fork: "current", resolved per tool call by the env
+callback — no sandbox → no environment → tools fail closed).
 Submissions from workflow code always carry deterministic requestIds and
 notify { taskId, key } so the owning task sleeps on SubmissionSettled.
 Human gates are typed signals with deterministic keys — never prompt strings.
@@ -51,16 +67,11 @@ for conversation discovery. One writer process owns the storage; clients attach
 through it (Cloudflare Durable Object shape for remote).
 ```
 
-## 3. Candidate rules (to harden into guards)
+**Checks and `PromoteTask` are conversation-owned.** 1.8.0 requires a child task to live in its owner's conversation, so a check that has to run in the phase workspace (and `PromoteTask`) is created with `ownership: { kind: "conversation" }` on the phase conversation rather than as an ownership-tree child of the phase task. Its aborts still cascade (job → phase task → its conversation → its checks), and `runtime.env()` resolves the phase's `SandboxDoc` because the check runs there.
 
-1. Writes only inside commits; external effects between commits (intent → effect → outcome sandwich). External effects never inside commit callbacks.
-2. Every gate is a typed signal with a deterministic key — never a prompt string the agent interprets.
-3. Every workflow-made submission carries a deterministic `requestId`.
-4. Phase identity is agent configuration (tools/extensions/instructions/cwd) plus SandboxDoc — capabilities, not instructions.
-5. Verification authority is `outcomes()` of check tasks; agent-visible check tools are `replay: "safe"` convenience mirrors, never the source of truth. Non-idempotent tools (git push, promote) omit `replay` (default unsafe).
-6. UIs are projections: watches/observers only; no client names the machine.
-7. A phase agent's context is a projection of committed documents, never inherited conversation history (intra-phase forks for retries/branching are decided — see D1).
-8. Sole writer per doc family survives from v1, now over session-scoped families (see D4): PlanDoc (writer: the commitPlan/amendPlan verbs), JobDoc (writer: JobTask), ProofDoc (writer: ProveTask); SandboxDoc stays conversation-scoped with fork: "current" so intra-phase retry forks keep the workspace.
+**The abort pair is the one two-commit verb.** `abortJob`/`cancelPlan` commit a typed intent `GateDecision` entry, then call `harness.abortTask` (1.8.0 has no `tx.abortTask`); the engine's atomic abort cascade is the outcome.
+
+**`failFast` is sequenced manually.** 1.8.0 refuses `policy: "failFast"` for tasks the waiter does not own, and a check exiting nonzero settles `completed` with `passed: false` — its failure IS the evidence, not a task fault. So the fail-fast group is joined one `allSettled` wait at a time with the rest skipped on first failure, while independent evidence runs as one `allSettled` wait.
 
 ## 4. Decisions
 
@@ -81,7 +92,7 @@ Rules that follow:
 
 ### D2 — Supervisor + phase tasks; JobTask holds gates and spawn/join only (settled)
 
-The loop is a supervisor state machine plus per-phase child tasks: `JobTask` phases are gate phases (sleeping on typed signals) and spawn/join phases (create child, park `waiting`, read `outcome`); `RedTask`/`GreenTask` own their phase conversations and internal retry loops; `ProveTask` spawns check grandchildren; `PromoteTask` wraps the git effect with memo-keyed idempotency.
+The loop is a supervisor state machine plus per-phase child tasks: `JobTask` phases are gate phases (sleeping on typed signals) and spawn/join phases (create child, park `waiting`, read `outcome`); `RedTask`/`GreenTask` own their phase conversations and internal retry loops; `ProveTask` spawns conversation-owned check tasks; `PromoteTask` wraps the git effect with memo-keyed idempotency.
 
 Rationale:
 - Typed outcomes make the old "operations return results; the workflow interprets" contract mechanical: a phase task settles with a typed receipt; JobTask reads `runtime.outcomes()` and decides. Policy stays in one place.
@@ -100,9 +111,9 @@ Mechanics that follow:
 No model mediates any workflow verb. The composition root owns exactly two mechanical acts: opening the machine and admitting plans. Everything after admission is task code.
 
 - `commitPlan(planId, plan)` — controller verb, one atomic commit: validate the plan against its pi-schema seed (plans in code, typed at admission); write `PlanDoc[planId]` including the fresh `jobTaskId`; `tx.createTask(Job, { planId }, { ownership: conversation })` with initial checkpoint `{ phase: "plan-gate" }`, committed sleeping on `StartRequest.key(planId)`.
-- Every other workflow verb (`start`, `approve`, `promote`, `retry`, `abortJob`, `cancelPlan`) is the same fixed mechanical shape: one atomic commit containing a typed data-only evidence entry plus `tx.signal(PlanDoc[planId].jobTaskId, <token>, key, value)`. Controller verbs contain no workflow policy; all interpretation lives in task phases reading signals.
+- Every other workflow verb (`start`, `approve`, `promote`, `retry`) is the same fixed mechanical shape: one atomic commit containing a typed data-only evidence entry plus `tx.signal(PlanDoc[planId].jobTaskId, <token>, key, value)`. The abort pair is the one exception: `abortJob`/`cancelPlan` commit their typed intent `GateDecision` entry and then call `harness.abortTask` (no `tx.abortTask` exists), whose atomic abort cascade supplies the outcome. Controller verbs contain no workflow policy; all interpretation lives in task phases reading signals.
 - Signal resolution: `planId → jobTaskId` via `PlanDoc` (the plan registry doubles as the signal index); keys are derivable from `planId` alone.
-- The parked `plan-gate` phase *is* the plan gate: no work exists before `start`; the task graph shows the committed-but-unstarted plan backlog as a side effect. Abandoned plans exit via `cancelPlan` (`abortTask` → `aborted`) and optionally an expiry policy.
+- The parked `plan-gate` phase *is* the plan gate: no work exists before `start`; the task graph shows the committed-but-unstarted plan backlog as a side effect. Abandoned plans exit via `cancelPlan` (intent entry + `harness.abortTask` → `aborted`) and optionally an expiry policy.
 - One `planId` = one job lifecycle. Re-runs go through the `retry` signal on the existing JobTask (a journaled gate decision); a genuinely changed plan is a new `planId`. `PlanDoc[planId].jobTaskId` stays a stable index with no uniqueness bookkeeping.
 - Plan-*drafting* assistance (a plan-mode conversation) is a future client of `commitPlan`, never a replacement for it.
 
@@ -115,7 +126,7 @@ No model mediates any workflow verb. The composition root owns exactly two mecha
 | `ProofDoc` | session family | `planId` | ProveTask | check outcomes per attempt, proof verdict |
 | `SandboxDoc` | conversation, `latest`, `fork: "current"` | — | phase task at conversation creation | worktree/container per phase conversation |
 
-Rationale: Plan/Job/Proof are session-global facts, not conversation-local state — phase-conversation sections read them by key alone (no conversation id, no ancestry, no `ROOT_ID` constant). Session docs have no fork policy: nothing inherits them; they are read deliberately. As-of reconstruction (`rewindable`/`fork: "asOf"` over the root) is replaced by explicit receipts: the spec-gate commit freezes the approved plan into `JobDoc.approvedPlan`, making the running job immune to `amendPlan` mid-flight; the next job under a new `planId` starts from the new content. The receipt is self-contained evidence in the audit trail — better for this system than derived state. `SandboxDoc.fork: "current"` is a direct consequence of D1's retry-fork rule: attempt N+1 forks attempt N's conversation and must land in the same worktree. No `rewindable` docs are needed; keep the option in reserve for diffable plan history.
+Rationale: Plan/Job/Proof are session-global facts, not conversation-local state — phase-conversation sections read them by key alone (no conversation id, no ancestry, no `ROOT_ID` constant). Session docs have no fork policy: nothing inherits them; they are read deliberately. As-of reconstruction (`rewindable`/`fork: "asOf"` over the root) is replaced by explicit receipts: the spec-gate commit freezes the approved plan into `JobDoc.approvedPlan`, making the approved job immune to `amendPlan` mid-flight (before approval, `PlanDoc` is still the phase source); the next job under a new `planId` starts from the new content. The receipt is self-contained evidence in the audit trail — better for this system than derived state. `SandboxDoc.fork: "current"` is a direct consequence of D1's retry-fork rule: attempt N+1 forks attempt N's conversation and must land in the same worktree. No `rewindable` docs are needed; keep the option in reserve for diffable plan history.
 
 ### D5 — Gate channel: local-first single-owner host; verbs are the only gate interface (settled)
 
@@ -136,26 +147,19 @@ Rule: **a check is a child task iff its result is gate evidence; otherwise it is
 - GREEN's self-verification loop uses progress checks freely (the agent iterating against `run_tests`, `replay: "safe"`) — GREEN's authoritative gate is PROVE, not its own loop.
 - Progress checks: idempotent, keyed by attempt, safe to re-run on resume.
 - Mechanics: check tasks attach to the phase conversation (`TaskOptions.conversationId` = the GREEN conversation) so `runtime.env()` resolves the job's worktree via the SandboxDoc env callback — checks run in the sandbox, never on the host.
+- Engine constraint on the `failFast` tier: 1.8.0 refuses `policy: "failFast"` for tasks the waiter does not own, and a check exiting nonzero settles `completed` with `passed: false` (its failure is the evidence, not a task fault). The fail-fast group is therefore joined one `allSettled` wait at a time, skipping the rest on first failure; independent evidence runs as one `allSettled` wait.
 
-## 5. Open questions (this session)
+## 5. The design inventory
 
-1. ~~Phase conversations: fork vs fresh owned.~~ — settled, see D1.
-2. ~~One JobTask monolith vs supervisor + phase tasks.~~ — settled, see D2.
-3. ~~Who admits start <planId>.~~ — settled, see D3.
-4. ~~Plan storage shape.~~ — settled, see D4.
-5. ~~Human gate channel.~~ — settled, see D5 (local-first; wire deferred; verbs are the only interface).
-6. ~~RED's "tests must fail" check granularity.~~ — settled, see D6 (evidence checks are child tasks).
-7. Version pin: 1.8.0 vocabulary confirmed; blog/v1.0.0 examples are conceptual references only.
-
-## 6. Canonical inventory (v2 target)
+The enforced subset of these rules lives in `AGENTS.md`; the guards in `tests/guards/architecture.test.ts` fail on violations.
 
 ### Controller verbs (composition/controller.ts; each is one atomic commit)
 
 - `commitPlan(planId, plan)` — validate against the pi-schema plan seed; write `PlanDoc[planId]` incl. the fresh `jobTaskId`; plan entry; `tx.createTask(Job, { planId })` parked in plan-gate.
-- `amendPlan(planId, plan)` — rewrite `PlanDoc[planId]` content; running jobs are immune (their gates hold receipts).
+- `amendPlan(planId, plan)` — rewrite `PlanDoc[planId]` content; a job is immune only post-approval, when its spec-gate receipt freezes the plan — before approval `PlanDoc` is still the phase source.
 - `start(planId)` / `approve(planId, payload)` / `promote(planId)` / `retry(planId, scope)` — typed `GateDecision` entry + `tx.signal` to `PlanDoc[planId].jobTaskId`.
-- `abortJob(planId)` — abort the JobTask (cascades through ownership to phase conversations).
-- `cancelPlan(planId)` — `abortTask` on the parked JobTask → `aborted`; backlog cleanup.
+- `abortJob(planId)` — commit the typed intent `GateDecision` entry, then `harness.abortTask` on the JobTask (cascades through ownership to phase conversations); the one two-commit verb.
+- `cancelPlan(planId)` — same intent-entry + `harness.abortTask` shape on the parked JobTask → `aborted`; backlog cleanup.
 
 ### Signals (state/signals.ts)
 
@@ -167,21 +171,21 @@ Rule: **a check is a child task iff its result is gate evidence; otherwise it is
 
 ### Entry tokens (state/entries.ts, data-only audit entries on root)
 
-`GateDecision` — one per verb invocation, referencing the signal key and payload · `PlanEvent` — plan committed/amended · `ProofEvent` — proof outcome announced to the main conversation.
+`GateDecision` — one per verb invocation, referencing the signal key and payload · `PlanEvent` — plan committed/amended · `ProofEvent` — proof outcome announced to the main conversation · `ToolAudit` — conversation-scoped, written in phase conversations by the audit wraps.
 
 ### Tasks (workflow/; all names prefixed `espec.`)
 
 - `JobTask` (`espec.job`) — supervisor: `plan-gate → red → spec-gate → green → prove → promote-gate → promote → terminal | needs-human`. Gates sleep on signals; spawn/join phases create children and park `waiting`. Sole writer of `JobDoc`.
-- `RedTask` (`espec.red`) — owns the RED conversation; per attempt forks its own prior conversation (D1), admits the RED prompt (deterministic `requestId` + `notify` → parks on `SubmissionSettled`), spawns the RED capture check child (D6), loops on typed outcomes until capture passes or budget exhausts.
+- `RedTask` (`espec.red`) — owns the RED conversation; per attempt forks its own prior conversation (D1), admits the RED prompt (deterministic `requestId` + `notify` → parks on `SubmissionSettled`), spawns the RED capture check (D6, conversation-owned), loops on typed outcomes until capture passes or budget exhausts.
 - `GreenTask` (`espec.green`) — same shape with the GREEN pack; GREEN's own loop checks are capability calls.
-- `ProveTask` (`espec.prove`) — spawns check grandchildren attached to the phase conversation (so `env` resolves the worktree), composes `failFast`/`allSettled`, writes `ProofDoc`, settles with the proof verdict.
-- Checks (`espec.check.build|tests|lint|diff`...) — evidence check tasks; external commands via `runtime.env()`; effects between commits.
-- `PromoteTask` (`espec.promote`) — git effect against the main checkout, memo-keyed idempotency; settle → JobTask terminal.
+- `ProveTask` (`espec.prove`) — plan-declared command checks over the one `espec.check.command` task, attached to the phase conversation (so `env` resolves the worktree); joins the fail-fast group one `allSettled` wait at a time (skipping the rest on first failure) and independent evidence as one wait; writes `ProofDoc`, settles with the proof verdict.
+- Checks (`espec.check.command`) — evidence check tasks running the plan-declared commands; external commands via `runtime.env()`; effects between commits.
+- `PromoteTask` (`espec.promote`) — git effect against the main checkout, conversation-owned, memo-keyed idempotency; writes its effect key first-write-wins before the git command, so a crash between effect and outcome cannot re-run the merge; settle → JobTask terminal.
 
 ### Agent shape (context/)
 
-- `espec-context` extension — sections rendering `PlanDoc`/`JobDoc`/`ProofDoc` by key into every phase request.
-- Role packs — `espec-red` (audited `read`/`write`/`edit` + `run_tests`), `espec-green` (coding tools + audit wraps), selected per conversation via `configure()`. **Build-session amendment (RED writes its suite):** RED's product IS the failing test suite — the evidence D6 has the human approve — so its pack adds `write`/`edit` under the same audit wrap and `beforeTool` boundary as GREEN, because a read-only RED would force the spec to pre-exist the loop and invert who writes it; the mutating tools stay default-unsafe and only `run_tests` is `replay: "safe"`.
+- `espec-context` extension — sections rendering `PlanDoc` and `JobDoc` by key into every phase request; proof reaches a phase by reference through the `JobDoc` receipt.
+- Role packs — `espec-red` (audited `read`/`write`/`edit` + `run_tests`), `espec-green` (coding tools + audit wraps), selected per conversation via `configure()`. **RED writes its suite:** RED's product IS the failing test suite — the evidence D6 has the human approve — so its pack adds `write`/`edit` under the same audit wrap and `beforeTool` boundary as GREEN, because a read-only RED would force the spec to pre-exist the loop and invert who writes it; the mutating tools stay default-unsafe and only `run_tests` is `replay: "safe"`.
 - `subagent` tool — foreground, replay-safe, task-owned child, `requestId` dedupe (example 22 pattern).
 - Audit wraps (`wrapTool`) — evidence journaling; `beforeTool` boundary enforcement; `onYield` self-verification continuations.
 
@@ -198,24 +202,3 @@ src/
 ```
 
 Import direction: `composition` → {`state`, `workflow`, `context`, `ui`-boundary}; `workflow` → {`state`, `context`}; `context` → {`state`}; `ui` → {`state` types + composition boundary}. Nothing imports `pi-durable/storage/*` except `composition`. No Harness objects cross into `ui`.
-
-## 7. Build-session record (session 3)
-
-The scaffold landed as §6 describes, with these amendments forced by the installed 1.8.0 runtime. Each is a record of what shipped, not a redesign; `AGENTS.md` carries the ones that are ownership rules.
-
-- **(a) Checks and promote are conversation-owned in the phase conversation.** 1.8.0 requires a child task to live in its owner's conversation, so a check (and `PromoteTask`) that must run in the phase workspace is created with `ownership: { kind: "conversation" }` on the phase conversation instead of as an ownership-tree child of the phase task; the abort cascade still reaches it and `runtime.env()` resolves the phase's `SandboxDoc` because the check runs there (AGENTS.md rule 5).
-- **(b) `failFast` composition is sequenced manually.** 1.8.0 refuses `policy: "failFast"` for tasks the waiter does not own, and a check that exits nonzero settles `completed` with `passed: false` — its failure is the evidence, not a task fault — so the fail-fast group is joined one `allSettled` wait at a time with the rest skipped on first failure, while the independent group runs as one wait.
-- **(c) `PromoteTask` is the sole sanctioned non-check external effect, memo-keyed.** It runs its git command in the phase conversation's worktree and writes the effect key first-write-wins before the command, so a crash between effect and outcome cannot re-run the merge (AGENTS.md rule 3).
-- **(d) RED's role pack carries audited `write`/`edit`.** RED's product IS the failing test suite the spec gate approves, so a read-only RED would force the spec to pre-exist the loop and invert who writes it (already amended in §6).
-- **(e) `abortJob`/`cancelPlan` are the one engine-forced two-commit verb.** There is no `tx.abortTask`, so the verb commits its intent `GateDecision` entry and then performs `harness.abortTask()`, whose atomic abort cascade supplies the outcome (AGENTS.md rule 8's intent → effect → outcome).
-
-### Recorded text corrections (P4+P5)
-
-§2 and §6 remain the brainstorm-era target as written; these are the deltas to what actually shipped, each one line, with where the truth lives:
-
-- §2's `fork: "initial"` → shipped `fork: "current"`, per D4 (`src/state/sandbox.ts`).
-- §6's sections line → shipped sections render `PlanDoc` and `JobDoc` only; the proof reaches a phase by reference through the `JobDoc` receipt (`src/context/sections.ts`, `src/workflow/job.ts`).
-- §6's entry inventory omitted `ToolAudit` → it ships conversation-scoped, written in phase conversations (`src/state/entries.ts`, `src/context/audit.ts`).
-- §6's "running jobs are immune to `amendPlan`" → precise only post-approval; before approval `PlanDoc` is still the phase source (`src/workflow/job.ts`'s spec-gate commit, `src/context/sections.ts`).
-- §6's `espec.check.build|tests|lint|diff` names → generalized to plan-declared checks over the one `espec.check.command` task (`src/workflow/prove.ts`, `src/workflow/checks/command.ts`).
-- §6's `subagent` tool and `onYield` continuations remain unbuilt → the latter is deferred with its zone-budget rationale (`docs/HANDOFF.md`, "Deliberately deferred"; `src/context/`).

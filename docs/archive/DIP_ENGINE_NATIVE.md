@@ -1,5 +1,7 @@
 # Engine-native DIP — architecture design record
 
+> **Archived — v1-era material.** This document describes the pre-v2 tree that was removed and no longer exists. It is superseded by [`AGENTS.md`](../../AGENTS.md) (the architecture contract) and [`docs/DESIGN_RECORD.md`](../DESIGN_RECORD.md) (the v2 design record). Keep it for history only; do not use it as a contract or as an API reference. Its own `Status: proposed. Not implemented.` line below is now false: the v2 design in [`DESIGN_RECORD.md`](../DESIGN_RECORD.md) was implemented instead, carrying forward only this document's platform/machine split (§3).
+
 **Status:** proposed. Not implemented. The current tree does not follow this design
 yet; `AGENTS.md` remains the arbiter until this design is adopted and the
 contract is rewritten in the same change as the code and guards.

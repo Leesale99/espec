@@ -1,5 +1,7 @@
 # Research handoff: executable-spec harness on Pi Durable + Docker Sandboxes
 
+> **Archived — v1-era material.** This document describes the pre-v2 tree that was removed and no longer exists. It is superseded by [`AGENTS.md`](../../../AGENTS.md) (the architecture contract) and [`docs/DESIGN_RECORD.md`](../../DESIGN_RECORD.md) (the v2 design record). Keep it for history only; do not use it as a contract or as an API reference.
+
 > **Purpose:** Give the next planning session enough verified detail to brainstorm and decide architecture without re-reading the packages, CLI help, and vendor docs.
 >
 > **Researched:** 2026-12-01 (local machine)

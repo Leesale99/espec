@@ -7,23 +7,23 @@ Review ${1:-the uncommitted changes (git status --short, git diff, and untracked
 
 Work in this order. Structure and intent come first; implementation lines only when a finding needs confirmation.
 
-1. **Load the contract.** Read `AGENTS.md` in full. It is the arbiter of everything below. `docs/MVP.md` is the design spec; `tests/imports.test.ts` is the mechanical enforcement of the same rules.
+1. **Load the contract.** Read `AGENTS.md` in full. It is the arbiter of everything below and the design authority; `docs/DESIGN_RECORD.md` is the design record that produced it. `tests/guards/architecture.test.ts` is the mechanical enforcement of the same rules.
 
 2. **Establish scope.** List every file the change touches (created, modified, deleted, moved), and for each read only: its path, its top-level intent comment, and its diff. Do not read unchanged code yet.
 
 3. **Draw the flowchart.** From the directory tree, the file names, and the top-level comments alone, reconstruct the affected flow as a Mermaid flowchart:
-   - one subgraph per layer named as in the contract's layer table (domain, config, execution, operations, infrastructure, workflow, interface);
+   - one subgraph per zone named as in the contract's zones table (composition, state, workflow, context, ui);
    - a node per involved file, labeled `name` plus a few words of its intent;
    - edges for the flow the change implements (calls, ownership, data or checkpoint transitions), and mark changed files (e.g. bold or a different shape) so the diff is visible on the map;
    - if the change is a pure refactor with no flow change, the flowchart proves that: draw the flow and show the touched nodes.
 
-4. **Explain it.** In prose, next to the chart: what the change does, why it exists (what the old shape failed to give), which layer owns each step, and how it honors the central idea — the workflow owns the lifecycle, everything else performs one operation on its behalf. A reader of your explanation alone should understand the change without opening the diff.
+4. **Explain it.** In prose, next to the chart: what the change does, why it exists (what the old shape failed to give), which zone owns each step, and how it honors the central idea — the workflow owns the lifecycle, everything else performs one operation on its behalf. A reader of your explanation alone should understand the change without opening the diff.
 
 5. **Audit against the contract**, in this order, checking only what the change touches:
-   - layer boundaries: does every new import point downward per the layer table? Is anything reaching into another module's internals instead of its barrel?
-   - ownership: does anything outside `workflow/job/` assign a phase, outside `workflow/plan.ts` write a plan, outside `operations/prove.ts` write a Proof, outside `runtime/store/` open the harness, outside `git/promote.ts` move `refs/heads/`?
+   - zone boundaries: does every new import point downward per the zones table (`composition` → {`state`, `workflow`, `context`, `ui` boundary}; `workflow` → {`state`, `context`}; `context` → {`state`})? Is anything reaching into another module's internals instead of its barrel, and does anything outside `composition/` open storage, take the session lock, or call `Harness.open`?
+   - ownership: does anything outside `workflow/job.ts` and its in-zone helpers (`phase-runs.ts`, `needs-human.ts`) write a `JobDoc`, outside the admission verbs in `composition/controller.ts` write a `PlanDoc`, outside `workflow/prove.ts` write a `ProofDoc`, outside the phase task creating it write a `SandboxDoc`, outside `workflow/promote.ts` run the memo-keyed promotion effect, or outside `workflow/` define tasks, `context/` define tools and sections, and `composition/controller.ts` deliver signals?
    - file shape: one intent per file, a top-level comment stating purpose/why/dependents, kebab-case naming, no file drifting toward the 500-line ceiling, splits no finer than one intent per file.
-   - guards: should `tests/imports.test.ts` gain a rule for anything this change introduces? If the change breaks a boundary, contract and guards must move in the same change.
+   - guards: should `tests/guards/architecture.test.ts` gain a rule for anything this change introduces? If the change breaks a boundary, contract and guards must move in the same change.
 
 6. **Report**, in this order:
    - the Mermaid flowchart;

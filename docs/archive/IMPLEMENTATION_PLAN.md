@@ -1,5 +1,7 @@
 # Implementation plan
 
+> **Archived — v1-era material.** This document describes the pre-v2 tree that was removed and no longer exists. It is superseded by [`AGENTS.md`](../../AGENTS.md) (the architecture contract) and [`docs/DESIGN_RECORD.md`](../DESIGN_RECORD.md) (the v2 design record). Keep it for history only; do not use it as a contract or as an API reference.
+
 > **Status:** plan, not design. [`MVP.md`](MVP.md) is the design authority and [`DISTRIBUTION.md`](DISTRIBUTION.md) is the shipping decision; this document only decomposes them into ordered, demoable phases. Where this plan and `MVP.md` disagree — names, phases, error codes, module boundaries, milestone IDs — `MVP.md` wins and this plan is the thing that is wrong. No new abstractions are introduced here; every file named below is from `MVP.md` §11.
 
 Phases expand the four milestones of `MVP.md` §12 (`M0`–`M3`) plus the pre-milestone scaffolding needed to demo `M0`, and the release plumbing of `DISTRIBUTION.md` §10. Each phase is independently demoable and lands complete: no phase leaves the loop half-wired.

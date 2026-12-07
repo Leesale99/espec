@@ -1,13 +1,15 @@
 # Execution environments over `sbx` — research notes
 
+> **Archived — v1-era material.** This document describes the pre-v2 tree that was removed and no longer exists. It is superseded by [`AGENTS.md`](../../../AGENTS.md) (the architecture contract) and [`docs/DESIGN_RECORD.md`](../../DESIGN_RECORD.md) (the v2 design record). Keep it for history only; do not use it as a contract or as an API reference.
+
 Pi Durable's tools (`read`, `write`, `edit`, `bash`, and project hooks) touch files and processes **only** through an `ExecutionEnv`. The harness's security and latency therefore depend on how that interface is implemented over Docker Sandboxes.
 
 Relevant sources:
 
-- [`env/index.d.ts`](../../node_modules/@earendil-works/pi-durable/dist/env/index.d.ts) — `ExecutionEnv`, `FileSystem`, `Shell`
-- [Pi Durable README § Environment](../../node_modules/@earendil-works/pi-durable/README.md)
+- [`env/index.d.ts`](../../../node_modules/@earendil-works/pi-durable/dist/env/index.d.ts) — `ExecutionEnv`, `FileSystem`, `Shell`
+- [Pi Durable README § Environment](../../../node_modules/@earendil-works/pi-durable/README.md)
 - [`@earendil-works/pi-env`](https://www.npmjs.com/package/@earendil-works/pi-env) 1.7.0 (README, `docs/protocol.md`, `docs/semantics.md`, `dist/*.d.ts`)
-- [`NodeExecutionEnv`](../../node_modules/@earendil-works/pi-durable/dist/env/node.d.ts) — the reference semantics
+- [`NodeExecutionEnv`](../../../node_modules/@earendil-works/pi-durable/dist/env/node.d.ts) — the reference semantics
 
 ## 1. What `ExecutionEnv` requires
 

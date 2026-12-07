@@ -4,35 +4,24 @@ Read this first. It assumes you know nothing about this project's history.
 
 ## What this project is
 
-**espec** is an "Executable Specification" harness: mechanical boundaries around an agent loop that make the output predictable, deterministic, and provable. The move is from "enhance the agent with capabilities" to "build a system outside the agent loop and mechanically prove the output matches requirements." Rules are code, not markdown suggestions; tests run outside the implementer agent's reach.
-
-The system has two parts: the workflow harness (this repo) and specifications in code. The loop:
+**espec** is an executable-specification harness on pi-durable — the RED/GREEN/PROVE loop as durable engine code; humans steer through typed signals, agents get context as sections over committed documents. The product story and goal live in `docs/DESIGN_RECORD.md` §1.
 
 ```
 commitPlan → start → RED (agent) → approve (spec gate) → GREEN (agent)
            → PROVE (no agent; mechanical) → Proof → promote (promotion gate)
 ```
 
-The harness is built **natively on pi-durable** (`@earendil-works/pi-durable@1.8.0`): the workflow *is* durable task code — a supervisor `JobTask` holding gates and spawn/join decisions, phase tasks owning agent conversations, evidence check tasks, session doc families, and typed signals for every human gate. Humans steer only through signals; agents get context only as sections over committed documents.
-
 ## What just happened (build session 3)
 
 The v2 scaffold is **complete**. Sessions 1–2 produced the design; session 3 built and proved the tree.
 
-1. Session 1 produced `docs/DIP_ENGINE_NATIVE.md`: go engine-native (platform vs. machine split).
-2. Session 2 researched pi-durable in depth (blog, package sources, all 31 test examples, the durable coding-agent experiment, the 1.0.0→1.8.0 API delta) and settled six architecture decisions, D1–D6, recorded in `docs/DIP_ENGINE_NATIVE_V2.md` §4, plus the canonical inventory in its §6. The old `src/` and `tests/` were removed; `AGENTS.md` was rewritten as the v2 contract.
+1. Session 1 produced `docs/archive/DIP_ENGINE_NATIVE.md`: go engine-native (platform vs. machine split).
+2. Session 2 researched pi-durable in depth (blog, package sources, all 31 test examples, the durable coding-agent experiment, the 1.0.0→1.8.0 API delta) and settled six architecture decisions, D1–D6, recorded in `docs/DESIGN_RECORD.md` §4, plus the design inventory in its §5. The old `src/` and `tests/` were removed; `AGENTS.md` was rewritten as the v2 contract.
 3. Session 3 scaffolded all five zones in the planned order — state → supervisor → phase tasks/role packs/capture check → composition → UI → guards — and proved them: **32/32 tests**, the full loop end-to-end on a real git repository, a memo-idempotent promote across a real crash window, the abort cascade, close/reopen durability, and text-proxy guards over the zone boundaries (they are tripwires, not an AST pass: the alias evasions each rule documents are real limits, and AST enforcement is deferred). `prompts/` was deleted in the same session: `src/context/sections.ts` plus the role packs are the context builder that replaced it.
 4. Fix wave P1 added the missing park exit (`controller.intervene`), gave the Harness and the controller one injected clock, made the spec gate read the plan inside the freezing commit, and pinned `run_tests` to the plan's declared capture command (no model-chosen command). **40/40 tests**.
-5. Fix wave P4+P5 hardened the suite and the record: the UI's no-verb check now uses a controller that records *and refuses* every call; transient task waits attach their observation before the triggering signal and fail with a bounded diagnostic instead of hanging; the vacuous per-call-clock stamp assertion is gone; and new tests pin a diverged `main`, `cancelPlan` on the backlog, RED's unanswered attempt, admission/validation refusals, and duplicate same-gate signals. **52/52 tests**; `docs/DIP_ENGINE_NATIVE_V2.md` §7 records the text corrections between the design prose and what shipped.
+5. Fix wave P4+P5 hardened the suite and the record: the UI's no-verb check now uses a controller that records *and refuses* every call; transient task waits attach their observation before the triggering signal and fail with a bounded diagnostic instead of hanging; the vacuous per-call-clock stamp assertion is gone; and new tests pin a diverged `main`, `cancelPlan` on the backlog, RED's unanswered attempt, admission/validation refusals, and duplicate same-gate signals. **52/52 tests**; the design-level amendments between the design prose and what shipped are folded into the design record (§3/§4/§5).
 
-Amendments the real 1.8.0 runtime forced (recorded in `docs/DIP_ENGINE_NATIVE_V2.md` §7; the ownership-rule ones are in `AGENTS.md`):
-
-- Evidence checks and `PromoteTask` are **conversation-owned in the phase conversation** — 1.8.0 requires a child task to live in its owner's conversation, and `runtime.env()` resolves the worktree because the check runs there (AGENTS rule 5).
-- `failFast` composition is **sequenced manually** — 1.8.0 refuses `failFast` for tasks the waiter does not own, and a check exiting nonzero must settle `completed` with `passed: false` because that outcome *is* the evidence.
-- `PromoteTask` is the **one sanctioned non-check external effect**, memo-keyed (AGENTS rule 3).
-- **RED's role pack carries audited `write`/`edit`** — RED's product *is* the failing suite a human approves (§6 amendment).
-- `abortJob`/`cancelPlan` are **intent entry + `harness.abortTask`** — the one engine-forced two-commit verb, because no `tx.abortTask` exists.
-- The audit-wrap `onYield` self-verification continuation is **deferred** (see "Deliberately deferred" below).
+Amendments the real 1.8.0 runtime forced are design record content now: conversation-owned checks and `PromoteTask`, the manual `failFast` sequencing, and the intent-entry abort pair in §3; D3's abort-pair shape and D6's fail-fast constraint in §4; the RED role-pack write/`edit` amendment, the `espec.check.command` task, and `PromoteTask`'s first-write-wins effect key in §5. The ownership-rule ones are in `AGENTS.md` rules 3 and 5. The audit-wrap `onYield` self-verification continuation is **deferred** (see "Deliberately deferred" below).
 
 ## What exists
 
@@ -132,7 +121,7 @@ A read-only client uses `createDashboardSource(machine)` with the `src/ui/` rend
 ## Reading order
 
 1. `AGENTS.md` — the v2 contract (zones, ownership rules, file rules).
-2. `docs/DIP_ENGINE_NATIVE_V2.md` — the design record: decisions D1–D6 with rationale, §6 canonical inventory, §7 the build-session record.
+2. `docs/DESIGN_RECORD.md` — the design record: what the project is (§1), decisions D1–D6 with rationale (§4), the design inventory (§5).
 3. `docs/research/pi-durable/README.md` — the research index.
 4. `docs/research/pi-durable/06-version-delta-v1-to-v1.8.md` — **the 1.8.0 API vocabulary. Non-negotiable before writing code.**
 5. When stuck on a mechanism, consult the test examples at `/Users/aleksrdvn/Projects/durable-code-agent/packages/durable/test/examples/` (a local clone of the pi repo pinned at v1.0.0 — see the vocabulary traps below before copying anything) and the durable coding-agent at `packages/coding-agent/src/experimental/durable/` in the same clone.
@@ -151,6 +140,7 @@ A read-only client uses `createDashboardSource(machine)` with the `src/ui/` rend
 - Abandoned-plan expiry.
 - Compaction threshold policy values.
 - Audit-wrap `onYield` self-verification continuations (new in session 3): `onYield` would let a `context/` hook keep a run going, but the stopping rule is the phase task's attempt budget — policy that lives in `workflow/`, which `context/` may not import. An unbudgeted continuation could outlive the phase budget; a budgeted one would cross the zone boundary. GREEN's loop stays the agent's own `run_tests` capability calls, bounded by the phase task, with PROVE as the authoritative gate.
+- The `subagent` tool (design target in the design inventory §5: foreground, replay-safe, task-owned child, `requestId` dedupe) is not built.
 
 ## Known follow-ups
 
@@ -160,4 +150,4 @@ A read-only client uses `createDashboardSource(machine)` with the `src/ui/` rend
 
 ## Archive
 
-The v1 tree is gone. What remains of it: `docs/MVP.md` (original product spec — still the goal statement), `docs/DIP_ENGINE_NATIVE.md` (superseded v1 decision record; its platform/machine split survives), and `docs/IMPLEMENTATION_PLAN.md` / `docs/DISTRIBUTION.md` (v1 planning artifacts, historical — their `prompts/` references describe a tree that no longer exists). `prompts/` (the v1 prompt templates: `red.md`, `green.md`, `plan.md`) was deleted in the v2 build session; `src/context/sections.ts` and the role packs are the context builder that replaced it.
+The v1 tree is gone. What remains of it: `docs/archive/MVP.md` (original product spec — still the goal statement), `docs/archive/DIP_ENGINE_NATIVE.md` (superseded v1 decision record; its platform/machine split survives), and `docs/archive/IMPLEMENTATION_PLAN.md` / `docs/archive/DISTRIBUTION.md` (v1 planning artifacts, historical — their `prompts/` references describe a tree that no longer exists). `prompts/` (the v1 prompt templates: `red.md`, `green.md`, `plan.md`) was deleted in the v2 build session; `src/context/sections.ts` and the role packs are the context builder that replaced it.
