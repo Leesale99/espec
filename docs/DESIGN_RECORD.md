@@ -39,18 +39,23 @@ commitPlan (controller verb): one atomic commit — validate plan (pi-schema see
 start <planId> (any client): one commit — GateDecision entry on root +
                               tx.signal(PlanDoc[planId].jobTaskId, StartRequest, planId, ...)
 
-JobTask (the loop; gates and spawn/join only):
+JobTask (the loop; gates, spawn/join, and park routing):
   plan-gate   → sleeping on StartRequest signal
   red         → create RedTask (owns the RED conversation), waiting on it
-  spec-gate   → sleeping on SpecApproval signal
+  spec-gate   → sleeping on SpecApproval signal (entry 1 = plan key,
+                a re-opened gate = its entry-scoped key)
   green       → create GreenTask (owns the GREEN conversation), waiting on it
   prove       → create ProveTask → plan-declared command checks over the one
                 `espec.check.command` task; failFast joined one allSettled wait
                 at a time, independent evidence as one allSettled wait
-  promote-gate → sleeping on PromoteRequest signal
+  promote-gate → sleeping on PromoteRequest signal (same entry rule)
   promote     → create PromoteTask (git effect, memo-keyed idempotency,
                 conversation-owned), waiting
-  terminal    → job proved | needs_human (parks on HumanIntervention signal)
+  needs-human → router: RetryRequest{scope} commits gates.retry and re-runs
+                that scope; HumanIntervention commits gates.human and routes
+                to the park's recorded `from` (a phase with feedback,
+                "spec-gate" re-opened, or "promote" re-checked)
+  terminal    → job proved | aborted
 
 Phase conversations (RED/GREEN): task-owned; context built by sections rendering
 committed PlanDoc/JobDoc (proof reaches a phase by reference through the JobDoc
@@ -70,6 +75,10 @@ through it (Cloudflare Durable Object shape for remote).
 **Checks and `PromoteTask` are conversation-owned.** 1.8.0 requires a child task to live in its owner's conversation, so a check that has to run in the phase workspace (and `PromoteTask`) is created with `ownership: { kind: "conversation" }` on the phase conversation rather than as an ownership-tree child of the phase task. Its aborts still cascade (job → phase task → its conversation → its checks), and `runtime.env()` resolves the phase's `SandboxDoc` because the check runs there.
 
 **The abort pair is the one two-commit verb.** `abortJob`/`cancelPlan` commit a typed intent `GateDecision` entry, then call `harness.abortTask` (1.8.0 has no `tx.abortTask`); the engine's atomic abort cascade is the outcome.
+
+**Parks route back into the loop.** `needs-human` is not a sink. On a `RetryRequest { scope }` the supervisor commits `gates.retry { key, scope, at, round+1 }`, sets `phase = scope`, and re-enters that phase; on a `HumanIntervention { instruction }` it commits `gates.human { key, instruction, at, round+1, from }` and routes to the park's own recorded `from`: a phase re-runs with the instruction as feedback, `"spec-gate"` re-opens the gate at its next entry (the human decides again), and `"promote"` re-enters the promote handler, which fails closed into another park when its prerequisites are still missing. The round is derived from the two receipts inside the parking commit, so repeated failures advance monotonically instead of re-sleeping on a consumed key. A supervisor-level re-entry forks the phase's latest registered conversation and seeds its attempt at `attempts[phase] + 1`, which grants a fresh internal budget: the budget bounds one unattended run, and a human-sanctioned re-run starts a new one.
+
+**Gates are entry-scoped.** A gate receipt records the `entry` it answered (absent means 1). The first entry keeps the plan key, so every pre-existing parked gate and every first visit is untouched; a gate a human re-opened sleeps on `attemptSignalKey(planId, entry)`. The sleeping gate and the `approve`/`promote` verb derive the entry from the same committed receipt, so they cannot disagree.
 
 **`failFast` is sequenced manually.** 1.8.0 refuses `policy: "failFast"` for tasks the waiter does not own, and a check exiting nonzero settles `completed` with `passed: false` — its failure IS the evidence, not a task fault. So the fail-fast group is joined one `allSettled` wait at a time with the rest skipped on first failure, while independent evidence runs as one `allSettled` wait.
 
@@ -97,7 +106,7 @@ The loop is a supervisor state machine plus per-phase child tasks: `JobTask` pha
 Rationale:
 - Typed outcomes make the old "operations return results; the workflow interprets" contract mechanical: a phase task settles with a typed receipt; JobTask reads `runtime.outcomes()` and decides. Policy stays in one place.
 - Crash-loop isolation: since 1.4.0 a task faulted `restartLimit` (default 5) times is blocked `restart_limit`. A monolith lets one buggy phase block the entire job machine mid-flight, holding every gate. With split tasks the phase ends `failed` and the supervisor is awake, holding policy: retry, park for a human, or abort.
-- One writer per doc family maps cleanly: retry state (`attempt`, `feedback[]`, `budget`) is the phase task's checkpoint, not fields on a global job checkpoint.
+- One writer per doc family maps cleanly: retry state (`attempt`, `feedback`, `budget`) is the phase task's checkpoint, not fields on a global job checkpoint.
 - Versioning granularity: the loop changes rarely; phase mechanics and checks change often — separate `version`/`migrate` per task.
 - The loop stays legible: JobTask's phase list still reads as the spec (`plan-gate → red → spec-gate → green → prove → promote-gate → promote`); each phase task is one intent per file.
 
@@ -105,6 +114,7 @@ Mechanics that follow:
 - A phase task awaits its conversation by parking on the built-in `SubmissionSettled` signal (`SubmissionDraft.notify: { taskId, key }`), then reading the answer via the submission's `requestId` — no held invocation, crash-safe by construction.
 - Abort cascades through ownership: abort job → abort phase task → abort its conversation.
 - The intra-phase retry-fork rule from D1 lives inside the phase task, which forks its own conversation per attempt.
+- A **supervisor-level re-entry** (a retry, or an intervention routed to a phase) is the same fork rule one level up: the supervisor hands the phase task the previous run's registered conversation as `forkOf`, seeds `startAttempt` from `attempts[phase] + 1`, and passes a human instruction as `feedback`; the phase task folds the instruction into the prompt it composes. Retry state (`attempt`, `feedback`, budget) therefore stays in the phase task's checkpoint, and a re-entry starts a fresh budget.
 
 ### D3 — Job admission: JobTask created atomically at `commitPlan`; the plan gate is JobTask phase 0 (settled)
 
@@ -157,17 +167,17 @@ The enforced subset of these rules lives in `AGENTS.md`; the guards in `tests/gu
 
 - `commitPlan(planId, plan)` — validate against the pi-schema plan seed; write `PlanDoc[planId]` incl. the fresh `jobTaskId`; plan entry; `tx.createTask(Job, { planId })` parked in plan-gate.
 - `amendPlan(planId, plan)` — rewrite `PlanDoc[planId]` content; a job is immune only post-approval, when its spec-gate receipt freezes the plan — before approval `PlanDoc` is still the phase source.
-- `start(planId)` / `approve(planId, payload)` / `promote(planId)` / `retry(planId, scope)` — typed `GateDecision` entry + `tx.signal` to `PlanDoc[planId].jobTaskId`.
+- `start(planId)` / `approve(planId, payload)` / `promote(planId)` / `retry(planId, scope)` — typed `GateDecision` entry + `tx.signal` to `PlanDoc[planId].jobTaskId`. `approve`/`promote` derive their key from the last receipt's `entry` (`gateEntryKey`): first entry = plan key, a re-opened gate = its entry-scoped key. `retry`/`intervene` address the current park round (both new-park exits).
 - `abortJob(planId)` — commit the typed intent `GateDecision` entry, then `harness.abortTask` on the JobTask (cascades through ownership to phase conversations); the one two-commit verb.
 - `cancelPlan(planId)` — same intent-entry + `harness.abortTask` shape on the parked JobTask → `aborted`; backlog cleanup.
 
 ### Signals (state/signals.ts)
 
-`StartRequest { by, at }` · `SpecApproval { approved, note? }` · `PromoteRequest { by }` · `RetryRequest { scope }` · `HumanIntervention { instruction }` — all keyed by `planId` (plus attempt where relevant).
+`StartRequest { by, at }` · `SpecApproval { approved, note? }` · `PromoteRequest { by }` · `RetryRequest { scope }` · `HumanIntervention { instruction }`. Keys are derived, never coordinated: plan-scoped keys for the first entry of every gate, `attemptSignalKey(planId, n)` for a gate's `n`-th entry, a park's round (`humanKey`/`retryKey`), and an attempt's `SubmissionSettled` notification.
 
 ### Doc families (state/)
 
-`PlanDoc` (session, key planId, writer: commitPlan/amendPlan) · `JobDoc` (session, key planId, writer: JobTask — phase, gate receipts incl. frozen `approvedPlan`, conversation/requestId registry, attempts) · `ProofDoc` (session, key planId, writer: ProveTask) · `SandboxDoc` (conversation, `latest`, `fork: "current"`, writer: the phase task creating the conversation).
+`PlanDoc` (session, key planId, writer: commitPlan/amendPlan) · `JobDoc` (session, key planId, writer: JobTask — phase, gate receipts incl. each gate's `entry` and the frozen `approvedPlan`, the park's `human`/`retry` receipts with their `round` and `from`, conversation/requestId registry, attempts) · `ProofDoc` (session, key planId, writer: ProveTask) · `SandboxDoc` (conversation, `latest`, `fork: "current"`, writer: the phase task creating the conversation).
 
 ### Entry tokens (state/entries.ts, data-only audit entries on root)
 
@@ -175,9 +185,9 @@ The enforced subset of these rules lives in `AGENTS.md`; the guards in `tests/gu
 
 ### Tasks (workflow/; all names prefixed `espec.`)
 
-- `JobTask` (`espec.job`) — supervisor: `plan-gate → red → spec-gate → green → prove → promote-gate → promote → terminal | needs-human`. Gates sleep on signals; spawn/join phases create children and park `waiting`. Sole writer of `JobDoc`.
-- `RedTask` (`espec.red`) — owns the RED conversation; per attempt forks its own prior conversation (D1), admits the RED prompt (deterministic `requestId` + `notify` → parks on `SubmissionSettled`), spawns the RED capture check (D6, conversation-owned), loops on typed outcomes until capture passes or budget exhausts.
-- `GreenTask` (`espec.green`) — same shape with the GREEN pack; GREEN's own loop checks are capability calls.
+- `JobTask` (`espec.job`, version 2) — supervisor: `plan-gate → red → spec-gate → green → prove → promote-gate → promote → terminal | needs-human`. Gates sleep on signals (first entry plan-keyed, re-entries entry-scoped); spawn/join phases create children and park `waiting`; `needs-human` routes a retry or a human instruction back to the park's recorded `from`. Sole writer of `JobDoc`; the v2 migration normalizes a parked v1 checkpoint so old parks route (a v1 park has no `from`, which re-opens the spec gate).
+- `RedTask` (`espec.red`, version 2) — owns the RED conversation; per attempt forks its own prior conversation (D1), admits the RED prompt (deterministic `requestId` + `notify` → parks on `SubmissionSettled`), spawns the RED capture check (D6, conversation-owned), loops on typed outcomes until capture passes or budget exhausts. A supervisor-level re-entry supplies `forkOf` (the failed run's registered conversation), `startAttempt` (the supervisor's counter seed, which also bounds a fresh budget), and `feedback` (a routed human instruction, folded into the prompt).
+- `GreenTask` (`espec.green`, version 2) — same shape, seed fields, and fresh-budget rule with the GREEN pack; GREEN's own loop checks are capability calls.
 - `ProveTask` (`espec.prove`) — plan-declared command checks over the one `espec.check.command` task, attached to the phase conversation (so `env` resolves the worktree); joins the fail-fast group one `allSettled` wait at a time (skipping the rest on first failure) and independent evidence as one wait; writes `ProofDoc`, settles with the proof verdict.
 - Checks (`espec.check.command`) — evidence check tasks running the plan-declared commands; external commands via `runtime.env()`; effects between commits.
 - `PromoteTask` (`espec.promote`) — git effect against the main checkout, conversation-owned, memo-keyed idempotency; writes its effect key first-write-wins before the git command, so a crash between effect and outcome cannot re-run the merge; settle → JobTask terminal.

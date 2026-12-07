@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, type FauxResponseStep } from "@earendil-works/pi-ai";
-import type { Conversation, Harness, TaskGraphNode, TaskId } from "@earendil-works/pi-durable";
+import type { Conversation, ConversationRecord, Harness, TaskGraphNode, TaskId } from "@earendil-works/pi-durable";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import {
   createSandboxEnvironment,
@@ -42,6 +42,7 @@ import {
   planSignalKey,
   type PlanContent,
 } from "../src/state/index.ts";
+import { gateEntryKey } from "../src/workflow/index.ts";
 
 const FAUX_MODEL = { provider: "faux", modelId: "faux-1" } as const;
 
@@ -81,6 +82,34 @@ function scriptedEnv(cwd: string): ExecutionEnv {
         { stream: "stdout" },
       );
       return { ok: true as const, value: { exitCode: failing ? 1 : 0 } };
+    },
+  } as unknown as ExecutionEnv;
+}
+
+/**
+ * A command runner whose capture outcome is chosen per call, so one test can make RED capture, fail to capture, and
+ * capture again across supervisor-level re-runs. Every other command (PROVE's) passes.
+ */
+function captureScriptedEnv(cwd: string, captureOutcome: () => "pass" | "fail"): ExecutionEnv {
+  return {
+    id: "espec-composition-red-retry-env",
+    cwd,
+    exec: async (
+      command: string | readonly string[],
+      options: unknown,
+      context: Parameters<ExecutionEnv["exec"]>[2],
+    ) => {
+      const text = Array.isArray(command) ? command.join(" ") : command;
+      const output = options as
+        | { onOutput?: (text: string, ctx: typeof context, info: { stream: "stdout" | "stderr" }) => void }
+        | undefined;
+      const outcome = text === "pnpm test" ? captureOutcome() : "pass";
+      output?.onOutput?.(
+        outcome === "fail" ? "not ok 1 - greet returns a greeting\n" : "ok 1 - greet returns a greeting\n",
+        context,
+        { stream: "stdout" },
+      );
+      return { ok: true as const, value: { exitCode: outcome === "fail" ? 1 : 0 } };
     },
   } as unknown as ExecutionEnv;
 }
@@ -164,6 +193,30 @@ function parkedIn(harness: Harness, id: TaskId, phase: string): Promise<TaskGrap
 async function rootEntries(machine: EspecMachine) {
   const page = await machine.root.entries({ order: "ascending" }, 200, undefined, BACKGROUND_CONTEXT);
   return page.items;
+}
+
+/** The durable records of one task kind, oldest first. */
+async function taskRecords(machine: EspecMachine, kind: string) {
+  const page = await machine.root.commit((tx) => tx.scanTasks({}, 128), BACKGROUND_CONTEXT);
+  return page.items.filter((record) => record.kind === kind);
+}
+
+/** The conversations one task owns, oldest first. */
+async function conversationsOf(machine: EspecMachine, taskId: TaskId) {
+  const page = await machine.root.commit((tx) => tx.scanConversations({}, 128), BACKGROUND_CONTEXT);
+  return page.items.filter((record) => record.owner?.taskId === taskId);
+}
+
+/** The user prompts one conversation was sent, joined. */
+async function userText(machine: EspecMachine, conversationId: ConversationRecord["id"]): Promise<string> {
+  const conversation = await machine.harness.conversation(conversationId, BACKGROUND_CONTEXT);
+  assert.ok(conversation, "the conversation should be reachable");
+  const page = await conversation.entries({ order: "ascending" }, 400, undefined, BACKGROUND_CONTEXT);
+  return page.items
+    .filter((entry) => entry.kind === "pi.user")
+    .flatMap((entry) => entry.model ?? [])
+    .map((message) => (message.role === "user" && typeof message.content === "string" ? message.content : ""))
+    .join("\n");
 }
 
 async function dispose(machine: EspecMachine | undefined, dir: string): Promise<void> {
@@ -412,11 +465,12 @@ test("an environment factory that throws fails the check closed instead of fault
   }
 });
 
-test("a retry is journaled on the parked round's attempt key and re-parks the job", async () => {
+test("a retry routes the parked job into the requested phase and registers a new run", async () => {
   const dir = await mkdtemp(join(tmpdir(), "espec-composition-retry-"));
   const planId = "plan-retry";
   const { machine } = await openMachine(dir, [
     fauxAssistantMessage("Wrote tests/greet.test.ts; the suite fails as the plan requires."),
+    fauxAssistantMessage("Wrote the tests again; the suite fails as the plan requires."),
   ]);
 
   try {
@@ -424,30 +478,45 @@ test("a retry is journaled on the parked round's attempt key and re-parks the jo
     await parkedIn(machine.harness, jobTaskId, "plan-gate");
     await machine.controller.start(planId, { by: "test" });
     await parkedIn(machine.harness, jobTaskId, "spec-gate");
-
     await machine.controller.approve(planId, { approved: false, note: "spec is vague" });
     await parkedIn(machine.harness, jobTaskId, "needs-human");
+
     const rejected = await machine.harness.snapshot(JobDoc, planId, BACKGROUND_CONTEXT);
     assert.equal(rejected?.gates.specApproval?.approved, false);
+    assert.equal(rejected?.gates.specApproval?.entry, 1, "the first spec-gate entry is recorded on the receipt");
+    assert.equal(rejected?.gates.specApproval?.key, planSignalKey(planId));
     assert.equal(rejected?.approvedPlan, null);
 
     assert.equal(await machine.controller.retry(planId, "red"), "delivered");
-    // Round 1 sleeps on planId#1 for a human and planId#2 for a retry; the first park slept on planId.
-    const reParked = await untilTask(
+    // The routed RED re-runs and settles, and the spec gate it reaches is its second entry (the park re-entered it).
+    const reEntered = await untilTask(
       machine.harness,
       jobTaskId,
       (node) =>
         node.state.status === "sleeping" &&
-        node.state.phase === "needs-human" &&
-        node.state.signals?.[0]?.key === `${planId}#1`,
+        node.state.phase === "spec-gate" &&
+        node.state.signals?.[0]?.key === `${planId}#2`,
     );
-    assert.equal(reParked.state.status, "sleeping");
+    assert.equal(reEntered.state.status, "sleeping");
 
     const retried = await machine.harness.snapshot(JobDoc, planId, BACKGROUND_CONTEXT);
-    assert.equal(retried?.phase, "needs-human");
-    assert.equal(retried?.gates.human?.key, `${planId}#1`, "the receipt names the attempt-scoped retry key");
-    assert.equal(retried?.gates.human?.instruction, "retry:red");
-    assert.equal(retried?.gates.human?.round, 1, "the receipt records the round the job re-parked at");
+    assert.equal(retried?.phase, "spec-gate");
+    assert.equal(retried?.gates.retry?.key, `${planId}#1`, "the retry is journaled on the park's round key");
+    assert.equal(retried?.gates.retry?.scope, "red");
+    assert.equal(retried?.gates.retry?.round, 1, "the receipt records the round the job left the park at");
+    assert.equal(retried?.gates.human, undefined, "a retry no longer overloads the human receipt");
+    assert.equal(retried?.attempts.red, 2, "the routed retry spent a supervisor-level RED attempt");
+
+    const redRuns = (retried?.runs ?? []).filter((run) => run.phase === "red");
+    assert.equal(redRuns.length, 2, "a new RED run is registered");
+    assert.equal(redRuns[1]?.attempt, 2);
+    assert.equal(redRuns[1]?.requestId, `espec.red:${planId}:2`);
+    assert.ok(redRuns[1]?.conversationId !== undefined);
+    assert.notEqual(redRuns[1]?.conversationId, redRuns[0]?.conversationId, "the retry does not reuse the first run's conversation");
+
+    const entry = (retried?.gates.specApproval?.entry ?? 0) + 1;
+    assert.equal(entry, 2);
+    assert.equal(gateEntryKey(planId, entry), `${planId}#2`, "the verb derives the key the gate slept on");
 
     const retryEntry = (await rootEntries(machine)).filter(GateDecision.is).find((entry) => entry.data.verb === "retry");
     assert.ok(retryEntry);
@@ -458,11 +527,111 @@ test("a retry is journaled on the parked round's attempt key and re-parks the jo
   }
 });
 
-test("intervene answers a needs-human park on its own key and re-parks on the next round's key", async () => {
+test("intervene routes the park into its phase with feedback and re-parks on the next round key", async () => {
   const dir = await mkdtemp(join(tmpdir(), "espec-composition-intervene-"));
   const planId = "plan-intervene";
   const { machine } = await openMachine(dir, [
     fauxAssistantMessage("Wrote tests/greet.test.ts; the suite fails as the plan requires."),
+    // The first GREEN run spends its budget unanswered and parks from "green".
+    fauxAssistantMessage("Partial implementation.", { stopReason: "error", errorMessage: "scripted model failure" }),
+    fauxAssistantMessage("Still no answer.", { stopReason: "error", errorMessage: "scripted model failure" }),
+    // The routed re-run gets a fresh budget and also fails, so the second park must move one round out.
+    fauxAssistantMessage("Partial on instruction.", { stopReason: "error", errorMessage: "scripted model failure" }),
+    fauxAssistantMessage("Still no answer on instruction.", { stopReason: "error", errorMessage: "scripted model failure" }),
+  ]);
+
+  try {
+    const jobTaskId = await machine.controller.commitPlan(planId, PLAN);
+    await parkedIn(machine.harness, jobTaskId, "plan-gate");
+    await machine.controller.start(planId, { by: "test" });
+    await parkedIn(machine.harness, jobTaskId, "spec-gate");
+    await machine.controller.approve(planId, { approved: true, note: "looks right" });
+    await parkedIn(machine.harness, jobTaskId, "needs-human");
+
+    const firstPark = await machine.harness.snapshot(JobDoc, planId, BACKGROUND_CONTEXT);
+    assert.equal(firstPark?.phase, "needs-human");
+    assert.equal(firstPark?.gates.human, undefined);
+    assert.equal(firstPark?.gates.retry, undefined);
+
+    const firstGreen = (await taskRecords(machine, "espec.green"))[0];
+    assert.ok(firstGreen, "the failed GREEN run is a task record");
+    const firstGreenConversations = await conversationsOf(machine, firstGreen.id);
+    assert.equal(firstGreenConversations.length, 2, "the first run spent its budget, the second attempt a fork");
+    const failedConversation = firstGreenConversations.at(-1);
+    assert.ok(failedConversation, "the phase named the conversation it failed in");
+
+    const instruction = "guard the empty name before greeting";
+    assert.equal(await machine.controller.intervene(planId, instruction), "delivered");
+
+    // The re-run fails again, and this park is one round further out: human key planId#1, retry key planId#2.
+    const secondPark = await untilTask(
+      machine.harness,
+      jobTaskId,
+      (node) =>
+        node.state.status === "sleeping" &&
+        node.state.phase === "needs-human" &&
+        node.state.signals?.[0]?.key === `${planId}#1`,
+    );
+    assert.equal(secondPark.state.status, "sleeping");
+    if (secondPark.state.status !== "sleeping") throw new Error("the job should be parked");
+    assert.deepEqual(
+      secondPark.state.signals?.map((signal) => signal.key),
+      [`${planId}#1`, `${planId}#2`],
+      "the round advanced instead of re-sleeping on a consumed key",
+    );
+
+    const parked = await machine.harness.snapshot(JobDoc, planId, BACKGROUND_CONTEXT);
+    assert.equal(parked?.phase, "needs-human");
+    assert.equal(parked?.gates.human?.key, planSignalKey(planId), "the receipt names the key the first park slept on");
+    assert.equal(parked?.gates.human?.instruction, instruction);
+    assert.equal(parked?.gates.human?.from, "green", "the receipt records where the park came from");
+    assert.equal(parked?.gates.human?.round, 1);
+    assert.equal(parked?.gates.retry, undefined);
+    assert.equal(parked?.attempts.green, 2, "the routed intervention spent a supervisor-level GREEN attempt");
+
+    const greenTasks = await taskRecords(machine, "espec.green");
+    assert.equal(greenTasks.length, 2, "the intervention spawned a new GREEN task");
+    const rerun = greenTasks[1];
+    assert.ok(rerun);
+    assert.equal(rerun.input.startAttempt, 2, "the re-run's attempt counter seeds at the supervisor's next attempt");
+    assert.equal(rerun.input.forkOf, failedConversation.id, "the re-run forks the conversation that failed");
+    assert.equal(rerun.input.feedback, instruction);
+
+    const rerunConversations = await conversationsOf(machine, rerun.id);
+    const firstRerunConversation = rerunConversations[0];
+    assert.ok(firstRerunConversation);
+    assert.equal(
+      firstRerunConversation.parent?.conversationId,
+      failedConversation.id,
+      "the fresh phase conversation is a fork of the previous GREEN run",
+    );
+    assert.deepEqual(
+      await machine.harness.snapshot(SandboxDoc, firstRerunConversation.id, BACKGROUND_CONTEXT),
+      await machine.harness.snapshot(SandboxDoc, failedConversation.id, BACKGROUND_CONTEXT),
+      "the fork keeps the same SandboxDoc workspace",
+    );
+    assert.match(await userText(machine, firstRerunConversation.id), new RegExp(instruction), "the prompt carries the instruction");
+
+    const interventions = (await rootEntries(machine))
+      .filter(GateDecision.is)
+      .filter((entry) => entry.data.verb === "intervene");
+    assert.deepEqual(
+      interventions.map((entry) => entry.data.key),
+      [planSignalKey(planId)],
+      "the intervention is journaled on the key of the park it answered",
+    );
+    assert.deepEqual(interventions[0]?.data.payload, { instruction });
+  } finally {
+    await dispose(machine, dir);
+  }
+});
+
+test("a human intervention on a spec-gate park re-opens the gate at its next entry", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "espec-composition-spec-reopen-"));
+  const planId = "plan-spec-reopen";
+  const { machine } = await openMachine(dir, [
+    fauxAssistantMessage("Wrote tests/greet.test.ts; the suite fails as the plan requires."),
+    fauxAssistantMessage("Implemented greet; the suite is green."),
   ]);
 
   try {
@@ -473,9 +642,73 @@ test("intervene answers a needs-human park on its own key and re-parks on the ne
     await machine.controller.approve(planId, { approved: false, note: "spec is vague" });
     await parkedIn(machine.harness, jobTaskId, "needs-human");
 
-    // The first park listens on the plan key; the verb must deliver on exactly that key.
-    assert.equal(await machine.controller.intervene(planId, "write the failing test first"), "delivered");
-    const firstWake = await untilTask(
+    assert.equal(await machine.controller.intervene(planId, "narrow the assertion"), "delivered");
+    // Decision A(i): the human re-opens their own gate; the instruction is journaled and visible, and the next
+    // approve decides. The gate's next entry (2) cannot sleep on the plan key its first signal already used.
+    const reopened = await untilTask(
+      machine.harness,
+      jobTaskId,
+      (node) =>
+        node.state.status === "sleeping" &&
+        node.state.phase === "spec-gate" &&
+        node.state.signals?.[0]?.key === `${planId}#2`,
+    );
+    assert.equal(reopened.state.status, "sleeping");
+
+    const before = await machine.harness.snapshot(JobDoc, planId, BACKGROUND_CONTEXT);
+    assert.equal(before?.phase, "spec-gate");
+    assert.equal(before?.approvedPlan, null, "re-opening the gate approves nothing");
+    assert.equal(before?.gates.specApproval?.entry, 1, "the rejected first entry is still the receipt");
+    assert.equal(before?.gates.human?.from, "spec-gate");
+    assert.equal(before?.gates.human?.instruction, "narrow the assertion");
+    assert.equal(before?.gates.human?.round, 1);
+
+    assert.equal(await machine.controller.approve(planId, { approved: true, note: "now it is precise" }), "delivered");
+    await parkedIn(machine.harness, jobTaskId, "promote-gate");
+
+    const approved = await machine.harness.snapshot(JobDoc, planId, BACKGROUND_CONTEXT);
+    assert.equal(approved?.gates.specApproval?.entry, 2, "the approval answers the gate's second entry");
+    assert.equal(approved?.gates.specApproval?.key, `${planId}#2`);
+    assert.equal(approved?.approvedPlan?.key, `${planId}#2`, "the freeze records the entry-scoped key it was approved under");
+    assert.deepEqual(approved?.approvedPlan?.plan, PLAN);
+  } finally {
+    await dispose(machine, dir);
+  }
+});
+
+test("a retried RED re-runs with a fresh budget, forks its failed run, and re-enters the spec gate at entry two", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "espec-composition-red-retry-"));
+  const planId = "plan-red-retry";
+  // Capture call 1 (the first run) and call 4 (the final run) carry the failing evidence; calls 2 and 3 (the first
+  // retried run's two attempts) show the wrong evidence, so that run spends its whole budget and parks.
+  let captures = 0;
+  const { machine } = await openMachine(
+    dir,
+    [
+      fauxAssistantMessage("Wrote tests/greet.test.ts; the suite fails as the plan requires."),
+      fauxAssistantMessage("The capture did not show the plan's failure; narrow the tests."),
+      fauxAssistantMessage("Still the wrong evidence; try the other assertion."),
+      fauxAssistantMessage("Wrote the failing tests; the suite fails as the plan requires."),
+      fauxAssistantMessage("Implemented greet; the suite is green."),
+    ],
+    undefined,
+    (path) => captureScriptedEnv(path, () => {
+      captures += 1;
+      return captures === 2 || captures === 3 ? "pass" : "fail";
+    }),
+  );
+
+  try {
+    const jobTaskId = await machine.controller.commitPlan(planId, PLAN);
+    await parkedIn(machine.harness, jobTaskId, "plan-gate");
+    await machine.controller.start(planId, { by: "test" });
+    await parkedIn(machine.harness, jobTaskId, "spec-gate");
+    await machine.controller.approve(planId, { approved: false, note: "spec is vague" });
+    await parkedIn(machine.harness, jobTaskId, "needs-human");
+
+    assert.equal(await machine.controller.retry(planId, "red"), "delivered");
+    // The first retried RED run exhausts its fresh budget and parks from "red", one round out.
+    await untilTask(
       machine.harness,
       jobTaskId,
       (node) =>
@@ -483,39 +716,66 @@ test("intervene answers a needs-human park on its own key and re-parks on the ne
         node.state.phase === "needs-human" &&
         node.state.signals?.[0]?.key === `${planId}#1`,
     );
-    assert.equal(firstWake.state.status, "sleeping");
+    const exhausted = await machine.harness.snapshot(JobDoc, planId, BACKGROUND_CONTEXT);
+    assert.equal(exhausted?.gates.retry?.scope, "red");
+    assert.equal(exhausted?.gates.retry?.round, 1);
+    assert.equal(exhausted?.attempts.red, 2);
 
-    const afterFirst = await machine.harness.snapshot(JobDoc, planId, BACKGROUND_CONTEXT);
-    assert.equal(afterFirst?.phase, "needs-human");
-    assert.equal(afterFirst?.gates.human?.key, planSignalKey(planId), "the receipt names the key the park slept on");
-    assert.equal(afterFirst?.gates.human?.instruction, "write the failing test first");
-    assert.equal(afterFirst?.gates.human?.round, 1, "the receipt records the round the job re-parked at");
-
-    // The re-park listens on planId#1, so the next intervention must resolve the current round, not reuse the
-    // plan key (a consumed key cannot be slept on again).
-    assert.equal(await machine.controller.intervene(planId, "still vague: narrow the assertion"), "delivered");
+    assert.equal(await machine.controller.retry(planId, "red"), "delivered");
     await untilTask(
       machine.harness,
       jobTaskId,
       (node) =>
         node.state.status === "sleeping" &&
-        node.state.phase === "needs-human" &&
+        node.state.phase === "spec-gate" &&
         node.state.signals?.[0]?.key === `${planId}#2`,
     );
-    const afterSecond = await machine.harness.snapshot(JobDoc, planId, BACKGROUND_CONTEXT);
-    assert.equal(afterSecond?.gates.human?.key, `${planId}#1`, "the second wake consumed the round-1 key");
-    assert.equal(afterSecond?.gates.human?.instruction, "still vague: narrow the assertion");
-    assert.equal(afterSecond?.gates.human?.round, 2);
 
-    const interventions = (await rootEntries(machine))
-      .filter(GateDecision.is)
-      .filter((entry) => entry.data.verb === "intervene");
-    assert.deepEqual(
-      interventions.map((entry) => entry.data.key),
-      [planSignalKey(planId), `${planId}#1`],
-      "each intervention is journaled on the key of the park it answered",
+    const job = await machine.harness.snapshot(JobDoc, planId, BACKGROUND_CONTEXT);
+    assert.equal(job?.attempts.red, 3, "each supervisor-level re-entry spends one attempt counter value");
+    const redTasks = await taskRecords(machine, "espec.red");
+    assert.equal(redTasks.length, 3, "the failed runs and the re-entry are distinct task records");
+
+    const failed = redTasks[1];
+    const rerun = redTasks[2];
+    assert.ok(failed);
+    assert.ok(rerun);
+    assert.equal(failed.state.status, "terminal");
+    assert.equal(failed.state.outcome.status, "failed", "the first retried run exhausted its budget");
+    if (failed.state.outcome.status === "failed") {
+      assert.equal(
+        (failed.state.outcome.error.detail as { attempt?: number } | undefined)?.attempt,
+        3,
+        "the re-entry started at attempt 2 and spent a second attempt (a fresh budget), not the absolute budget",
+      );
+    }
+    const failedConversations = await conversationsOf(machine, failed.id);
+    assert.equal(failedConversations.length, 2, "the retried run's fresh budget spent attempts 2 and 3");
+    const failedConversation = failedConversations.at(-1);
+    assert.ok(failedConversation, "the exhausted run registered the conversation it failed in");
+
+    assert.equal(rerun.input.startAttempt, 3, "the re-run seeds its attempt at the supervisor's counter");
+    assert.equal(rerun.input.forkOf, failedConversation.id, "the re-run forks the previous RED run");
+    const rerunConversations = await conversationsOf(machine, rerun.id);
+    const rerunConversation = rerunConversations[0];
+    assert.ok(rerunConversation);
+    assert.equal(
+      rerunConversation.parent?.conversationId,
+      failedConversation.id,
+      "the fresh phase conversation is a fork of the failed RED conversation",
     );
-    assert.deepEqual(interventions[0]?.data.payload, { instruction: "write the failing test first" });
+    assert.deepEqual(
+      await machine.harness.snapshot(SandboxDoc, rerunConversation.id, BACKGROUND_CONTEXT),
+      await machine.harness.snapshot(SandboxDoc, failedConversation.id, BACKGROUND_CONTEXT),
+      "the fork keeps the same SandboxDoc workspace",
+    );
+
+    assert.equal(await machine.controller.approve(planId, { approved: true, note: "now it is precise" }), "delivered");
+    await parkedIn(machine.harness, jobTaskId, "promote-gate");
+    const approved = await machine.harness.snapshot(JobDoc, planId, BACKGROUND_CONTEXT);
+    assert.equal(approved?.gates.specApproval?.entry, 2);
+    assert.equal(approved?.gates.specApproval?.key, `${planId}#2`, "the approval answers the gate's second entry");
+    assert.equal(approved?.approvedPlan?.key, `${planId}#2`);
   } finally {
     await dispose(machine, dir);
   }

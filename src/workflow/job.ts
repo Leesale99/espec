@@ -9,11 +9,18 @@
  * (decision D4) even when the amendment races the approval.
  *
  * Every phase is one of two shapes. A **gate** commits `{ status: "sleeping", signals: [...] }` on a
- * deterministic signal key and reads that signal with `runtime.readSignal()` on wake. A **spawn/join** phase
- * creates a child and parks `waiting` in the same commit through `phase-runs`, so creation and the wait are
- * atomic; after the wake it reads the child's outcome and decides: advance, park for a human, or finish.
- * `terminal` is an outcome, not a phase, so it is absent from the checkpoint union. A join also records the receipt
- * it joined (the PROVE verdict, the PROMOTE receipt): a parked human gets evidence by reference, never recomputed.
+ * deterministic signal key and reads that signal with `runtime.readSignal()` on wake. Its first entry sleeps on the
+ * plan key; a gate a human re-opened sleeps on an entry-scoped key, and the verb that answers it derives the same
+ * key from the same receipt. A **spawn/join** phase creates a child and parks `waiting` in the same commit through
+ * `phase-runs`, so creation and the wait are atomic; after the wake it reads the child's outcome and decides:
+ * advance, park for a human, or finish. `terminal` is an outcome, not a phase, so it is absent from the checkpoint
+ * union. A join also records the receipt it joined (the PROVE verdict, the PROMOTE receipt): a parked human gets
+ * evidence by reference, never recomputed.
+ *
+ * The `needs-human` handler is the park's router. It writes one typed receipt (a retry scope or a human
+ * instruction, both with the next round) and returns to the phase the park recorded: a phase re-runs, a spec gate
+ * re-opens at its next entry, and a promotion handler re-checks its prerequisites (failing closed into a park if
+ * they are still missing).
  *
  * Depends on: the state barrel's JobDoc/PlanDoc/signal vocabulary and the phase task definitions beside it.
  * Consumers: the composition root's `commitPlan` verb creates it; projections watch it via the task graph.
@@ -37,7 +44,17 @@ import {
   type PlanProveCheck,
 } from "../state/index.ts";
 import { GreenTask, type GreenSession } from "./green.ts";
-import { humanKey, needsHumanSleep, parkForHuman, retryKey } from "./needs-human.ts";
+import {
+  gateEntryKey,
+  humanKey,
+  needsHumanSleep,
+  nextEntry,
+  normalizeNeedsHumanCheckpoint,
+  parkForHuman,
+  retryKey,
+  routeParkedJob,
+  routedFeedback,
+} from "./needs-human.ts";
 import {
   advancePhase,
   joinOrPark,
@@ -76,7 +93,12 @@ export type JobCheckpoint =
   | { phase: "prove"; child?: TaskId<ProveResult> }
   | { phase: "promote-gate" }
   | { phase: "promote"; child?: TaskId<PromoteResult> }
-  | { phase: "needs-human"; round: number };
+  /**
+   * `round` scopes the two exit keys; `from` is the phase (or gate) the park came from, recorded with the sleep so
+   * the wake routes without guessing. Absent `from` is a park stored before routing existed; it re-opens the spec
+   * gate, the one gate a human can legitimately decide to revisit.
+   */
+  | { phase: "needs-human"; round: number; from?: JobPhaseName };
 
 /** What a finished job settles with; the JobDoc carries the same verdict as its receipt. */
 export type JobResult = {
@@ -92,7 +114,7 @@ function signalled<T>(state: { kind: "value"; value: T } | { kind: "expired" } |
 
 export const JobTask = defineTask<JobInput, JobCheckpoint, JobResult>({
   name: "espec.job",
-  version: 1,
+  version: 2,
   initial: () => ({ phase: "plan-gate" }),
   phases: {
     /** Gate 0: nothing runs until `start` signals the plan key. */
@@ -125,12 +147,23 @@ export const JobTask = defineTask<JobInput, JobCheckpoint, JobResult>({
           phase: "red",
           run: "red",
           checkpoint: (red) => ({ phase: "red", child: red }),
-          create: (tx) =>
-            tx.createTask(RedTask, phaseFacts(task.input), { ownership: { kind: "task", taskId: task.id } }),
+          create: (tx, facts) => {
+            const feedback = routedFeedback(facts.job, "red");
+            return tx.createTask(
+              RedTask,
+              {
+                ...phaseFacts(task.input),
+                startAttempt: facts.attempt,
+                ...(facts.forkOf === undefined ? {} : { forkOf: facts.forkOf }),
+                ...(feedback === undefined ? {} : { feedback }),
+              },
+              { ownership: { kind: "task", taskId: task.id } },
+            );
+          },
         });
         return;
       }
-      const capture = await joinOrPark(runtime, context, planId, child);
+      const capture = await joinOrPark(runtime, context, planId, "red", child);
       if (capture === undefined) return;
       // The phase hands its conversation and requestId up in the outcome; the supervisor is the sole JobDoc writer.
       await advancePhase(runtime, context, planId, {
@@ -140,18 +173,30 @@ export const JobTask = defineTask<JobInput, JobCheckpoint, JobResult>({
       });
     },
 
-    /** Gate 1: a human approves or rejects the RED evidence; approval freezes the plan into the JobDoc. */
+    /**
+     * Gate 1: a human approves or rejects the RED evidence; approval freezes the plan into the JobDoc. Each entry
+     * of the gate sleeps on its own key: the first keeps the plan key, a human re-opening their own gate gets the
+     * next entry-scoped key, derived from the receipt the last decision wrote.
+     */
     "spec-gate": async (task, runtime, context) => {
       const planId = task.input.planId;
-      const key = planSignalKey(planId);
       if (task.state.wake?.reason !== "signal") {
         await runtime.commit(async (tx) => {
           const job = await tx.doc(JobDoc, planId, { planId });
+          const entry = nextEntry(job.gates.specApproval);
           job.phase = "spec-gate";
-          return { status: "sleeping", checkpoint: { phase: "spec-gate" }, signals: [SpecApproval.key(key)] };
+          return {
+            status: "sleeping",
+            checkpoint: { phase: "spec-gate" },
+            signals: [SpecApproval.key(gateEntryKey(planId, entry))],
+          };
         }, context);
         return;
       }
+      // The receipt the last decision wrote is the entry's only source, so the sleep and this read derive one key.
+      const job = await runtime.snapshot(JobDoc, planId, context);
+      const entry = nextEntry(job?.gates.specApproval);
+      const key = gateEntryKey(planId, entry);
       const approval = signalled(
         await runtime.readSignal(SpecApproval, key, context),
         `espec.job ${task.id} spec-gate`,
@@ -159,13 +204,14 @@ export const JobTask = defineTask<JobInput, JobCheckpoint, JobResult>({
       const at = runtime.now();
       const approvalReceipt = {
         key,
+        entry,
         approved: approval.approved,
         ...(approval.note === undefined ? {} : { note: approval.note }),
         at,
       };
       if (!approval.approved) {
-        await parkForHuman(runtime, planId, 0, context, (job) => {
-          job.gates.specApproval = approvalReceipt;
+        await parkForHuman(runtime, planId, "spec-gate", context, (current) => {
+          current.gates.specApproval = approvalReceipt;
         });
         return;
       }
@@ -192,12 +238,23 @@ export const JobTask = defineTask<JobInput, JobCheckpoint, JobResult>({
           phase: "green",
           run: "green",
           checkpoint: (green) => ({ phase: "green", child: green }),
-          create: (tx) =>
-            tx.createTask(GreenTask, phaseFacts(task.input), { ownership: { kind: "task", taskId: task.id } }),
+          create: (tx, facts) => {
+            const feedback = routedFeedback(facts.job, "green");
+            return tx.createTask(
+              GreenTask,
+              {
+                ...phaseFacts(task.input),
+                startAttempt: facts.attempt,
+                ...(facts.forkOf === undefined ? {} : { forkOf: facts.forkOf }),
+                ...(feedback === undefined ? {} : { feedback }),
+              },
+              { ownership: { kind: "task", taskId: task.id } },
+            );
+          },
         });
         return;
       }
-      const session = await joinOrPark(runtime, context, planId, child);
+      const session = await joinOrPark(runtime, context, planId, "green", child);
       if (session === undefined) return;
       await advancePhase(runtime, context, planId, {
         next: "prove",
@@ -215,31 +272,28 @@ export const JobTask = defineTask<JobInput, JobCheckpoint, JobResult>({
         const conversationId = job === undefined ? undefined : latestConversation(job, "green");
         if (conversationId === undefined) {
           // Without GREEN's conversation there is no worktree to verify, so no proof can be honest.
-          await parkForHuman(runtime, planId, 0, context);
+          await parkForHuman(runtime, planId, "prove", context);
           return;
         }
         await spawnPhase<ProveResult>(runtime, context, planId, {
           phase: "prove",
           run: "prove",
           checkpoint: (prove) => ({ phase: "prove", child: prove }),
-          create: async (tx) => {
-            // The attempt is read and spent in this same commit; the helper increments it after creation.
-            const attempt = (await tx.doc(JobDoc, planId, { planId })).attempts.prove + 1;
-            return tx.createTask(
+          create: (tx, facts) =>
+            tx.createTask(
               ProveTask,
               {
                 ...phaseFacts(task.input),
-                attempt,
+                attempt: facts.attempt,
                 conversationId,
                 ...(task.input.prove === undefined ? {} : { suite: task.input.prove }),
               },
               { ownership: { kind: "task", taskId: task.id } },
-            );
-          },
+            ),
         });
         return;
       }
-      const proof = await joinOrPark(runtime, context, planId, child);
+      const proof = await joinOrPark(runtime, context, planId, "prove", child);
       if (proof === undefined) return;
       const at = runtime.now();
       const receipt = {
@@ -251,7 +305,7 @@ export const JobTask = defineTask<JobInput, JobCheckpoint, JobResult>({
       };
       if (proof.verdict !== "passed") {
         // The proof is the fact a human is handed: it is referenced in the receipt, never recomputed (D6).
-        await parkForHuman(runtime, planId, 0, context, (job) => {
+        await parkForHuman(runtime, planId, "prove", context, (job) => {
           job.proof = receipt;
         });
         return;
@@ -266,23 +320,30 @@ export const JobTask = defineTask<JobInput, JobCheckpoint, JobResult>({
       });
     },
 
-    /** Gate 2: a human authorises the one external effect a job performs. */
+    /** Gate 2: a human authorises the one external effect a job performs. Its entries scope keys like the spec gate. */
     "promote-gate": async (task, runtime, context) => {
       const planId = task.input.planId;
-      const key = planSignalKey(planId);
       if (task.state.wake?.reason !== "signal") {
         await runtime.commit(async (tx) => {
           const job = await tx.doc(JobDoc, planId, { planId });
+          const entry = nextEntry(job.gates.promote);
           job.phase = "promote-gate";
-          return { status: "sleeping", checkpoint: { phase: "promote-gate" }, signals: [PromoteRequest.key(key)] };
+          return {
+            status: "sleeping",
+            checkpoint: { phase: "promote-gate" },
+            signals: [PromoteRequest.key(gateEntryKey(planId, entry))],
+          };
         }, context);
         return;
       }
+      const job = await runtime.snapshot(JobDoc, planId, context);
+      const entry = nextEntry(job?.gates.promote);
+      const key = gateEntryKey(planId, entry);
       const request = signalled(
         await runtime.readSignal(PromoteRequest, key, context),
         `espec.job ${task.id} promote-gate`,
       );
-      const receipt: GateReceipt = { key, by: request.by, at: runtime.now() };
+      const receipt: GateReceipt = { key, entry, by: request.by, at: runtime.now() };
       await runtime.commit(async (tx) => {
         const job = await tx.doc(JobDoc, planId, { planId });
         job.phase = "promote";
@@ -301,7 +362,7 @@ export const JobTask = defineTask<JobInput, JobCheckpoint, JobResult>({
         const workspace = task.input.workspace;
         if (conversationId === undefined || workspace === undefined) {
           // The effect needs the worktree and the conversation that resolves it; without both a human decides.
-          await parkForHuman(runtime, planId, 0, context);
+          await parkForHuman(runtime, planId, "promote", context);
           return;
         }
         await spawnPhase<PromoteResult>(runtime, context, planId, {
@@ -317,7 +378,7 @@ export const JobTask = defineTask<JobInput, JobCheckpoint, JobResult>({
         });
         return;
       }
-      const receipt = await joinOrPark(runtime, context, planId, child);
+      const receipt = await joinOrPark(runtime, context, planId, "promote", child);
       if (receipt === undefined) return;
       await runtime.commit(async (tx) => {
         const job = await tx.doc(JobDoc, planId, { planId });
@@ -336,36 +397,9 @@ export const JobTask = defineTask<JobInput, JobCheckpoint, JobResult>({
       }, context);
     },
 
-    /**
-     * The single handler for a park's two exits: record the decision (a retry's scope or a human instruction) and
-     * listen again on the next round's keys. Both are accepted mechanically as a receipt now; routing either back
-     * into the phase that should re-run is deliberately deferred (docs/HANDOFF.md, "Deliberately deferred").
-     */
+    /** The park's router; the routing lives in `needs-human.ts` with the keys and the sleep it answers. */
     "needs-human": async (task, runtime, context) => {
-      const planId = task.input.planId;
-      const round = task.state.checkpoint.round;
-      const human = await runtime.readSignal(HumanIntervention, humanKey(planId, round), context);
-      const retry = await runtime.readSignal(RetryRequest, retryKey(planId, round), context);
-      const decision =
-        human?.kind === "value"
-          ? { key: humanKey(planId, round), instruction: human.value.instruction }
-          : retry?.kind === "value"
-            ? { key: retryKey(planId, round), instruction: `retry:${retry.value.scope}` }
-            : undefined;
-      if (decision === undefined) {
-        // The park's keys are the only way to wake it; a wake without a value is a corrupt checkpoint, and re-sleeping
-        // on the same round's consumed key is what the engine refuses. Name the invariant instead of looping.
-        throw new Error(
-          `espec.job ${task.id}: woke at phase needs-human (round ${round}) without a decision value — session state is inconsistent`,
-        );
-      }
-      const at = runtime.now();
-      await runtime.commit(async (tx) => {
-        const job = await tx.doc(JobDoc, planId, { planId });
-        job.phase = "needs-human";
-        job.gates.human = { key: decision.key, instruction: decision.instruction, at, round: round + 1 };
-        return needsHumanSleep(planId, round + 1);
-      }, context);
+      await routeParkedJob(task, runtime, context);
     },
   },
   /** Abort settles the job visibly and records the outcome in the same commit. */
@@ -379,11 +413,12 @@ export const JobTask = defineTask<JobInput, JobCheckpoint, JobResult>({
     }, context);
   },
   /**
-   * Version 1 is the first definition, so nothing older can be stored; a version bump replaces this with the
-   * real conversion, which is why every task carries `migrate` from the start (see AGENTS.md).
+   * Version 2 routes park wakes. The phase variants are unchanged; a parked `needs-human` checkpoint is normalized
+   * to carry a valid round and, when one was recorded, its `from`. A version-1 park has no `from`, which is exactly
+   * what the routing handler treats as "re-open the spec gate", so an old park resumes instead of dead-keying.
    */
   migrate: (input, checkpoint) => ({
     input: input as unknown as JobInput,
-    checkpoint: checkpoint as JobCheckpoint,
+    checkpoint: normalizeNeedsHumanCheckpoint(checkpoint),
   }),
 });

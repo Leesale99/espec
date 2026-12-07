@@ -21,7 +21,9 @@
  * workspace (decision D6).
  *
  * External effects happen only where a phase runs between commits: this task makes none of its own
- * (the check runs the only command). Reads inside commits go through `tx`.
+ * (the check runs the only command). Reads inside commits go through `tx`. A supervisor-level re-entry
+ * grants a fresh internal attempt budget: the budget bounds one unattended run, so a human-sanctioned
+ * re-run starts a new one instead of inheriting the failed run's spent attempts.
  *
  * Depends on: pi-durable's task DSL and `configure`, the state barrel's `SandboxDoc`/signal keys,
  * the context barrel's RED role pack and context sections, and the capture check beside it.
@@ -59,6 +61,15 @@ export type RedInput = {
    * composition root assigns one; the environment callback must then fail closed.
    */
   workspace?: SandboxRef;
+  /**
+   * The supervisor's previous RED conversation, when this task is a supervisor-level re-entry: the first
+   * attempt forks it instead of starting fresh (decision D1: a fork branches the agent's own work).
+   */
+  forkOf?: ConversationId;
+  /** The attempt counter's seed, from the supervisor's `attempts.red`; absent means the first run (1). */
+  startAttempt?: number;
+  /** A human instruction routed into this re-run; it is folded into every attempt prompt of the run. */
+  feedback?: string;
 };
 
 /**
@@ -96,9 +107,9 @@ function redRequestId(planId: string, attempt: number): string {
 }
 
 /** What RED is asked, as deterministic structured input extracted by the workflow (never history). */
-function redPrompt(planId: string, attempt: number): string {
+function redPrompt(planId: string, attempt: number, startAttempt: number, feedback: string | undefined): string {
   const opening =
-    attempt === 1
+    attempt === startAttempt
       ? `Write the failing tests for plan "${planId}".`
       : `Attempt ${attempt}: the slice of this conversation above is your previous attempt, whose capture check did not show tests failing for the plan's reason. Continue from there and fix the tests.`;
   return [
@@ -106,6 +117,9 @@ function redPrompt(planId: string, attempt: number): string {
     "The committed plan is the `espec-plan` section and the job's receipts are `espec-job`.",
     "Write tests only; do not change the implementation. The suite must fail because the behaviour the plan asks for",
     "is missing.",
+    ...(feedback === undefined
+      ? []
+      : ["", `A human reviewed the previous run and left this instruction for this one: ${feedback}`]),
   ].join("\n");
 }
 
@@ -161,13 +175,17 @@ async function forkFromLatestEntry(tx: Tx, parent: ConversationId, taskId: TaskI
 
 export const RedTask = defineTask<RedInput, RedCheckpoint, RedCapture>({
   name: "espec.red",
-  version: 1,
-  initial: () => ({ phase: "brief", attempt: 1 }),
+  version: 2,
+  initial: (input) => ({ phase: "brief", attempt: input.startAttempt ?? 1 }),
   phases: {
     /** Commit the attempt's conversation and its agent shape, then move on to prompting it. */
     brief: async (task, runtime, context) => {
       const planId = task.input.planId;
-      const { attempt, forkOf } = task.state.checkpoint;
+      const { attempt } = task.state.checkpoint;
+      // The initial checkpoint is seeded from the supervisor's counter; an internal retry overrides it. The first
+      // attempt of a supervisor-level re-entry forks the conversation that run was handed; later attempts fork
+      // this task's own previous attempt.
+      const forkOf = task.state.checkpoint.forkOf ?? task.input.forkOf;
       const capture = task.input.capture;
       if (capture === undefined) {
         // No command means no evidence, so nothing may run: a plan that declares no capture fails closed here
@@ -217,7 +235,7 @@ export const RedTask = defineTask<RedInput, RedCheckpoint, RedCapture>({
       await conversation.submit(
         {
           type: "input",
-          content: redPrompt(planId, attempt),
+          content: redPrompt(planId, attempt, task.input.startAttempt ?? 1, task.input.feedback),
           requestId,
           notify: { taskId: task.id, key },
         },
@@ -260,7 +278,12 @@ export const RedTask = defineTask<RedInput, RedCheckpoint, RedCapture>({
                 status: "failed",
                 error: {
                   message: `RED conversation of attempt ${checkpoint.attempt} was not answered: ${settledAnswer.reason}`,
-                  detail: { planId, attempt: checkpoint.attempt, requestId: checkpoint.requestId },
+                  detail: {
+                    planId,
+                    attempt: checkpoint.attempt,
+                    requestId: checkpoint.requestId,
+                    conversationId: checkpoint.conversationId,
+                  },
                 },
               },
             }),
@@ -306,7 +329,12 @@ export const RedTask = defineTask<RedInput, RedCheckpoint, RedCapture>({
               status: "failed",
               error: {
                 message: `The RED capture check of attempt ${checkpoint.attempt} did not complete`,
-                detail: { planId, attempt: checkpoint.attempt, check },
+                detail: {
+                  planId,
+                  attempt: checkpoint.attempt,
+                  check,
+                  conversationId: checkpoint.conversationId,
+                },
               },
             },
           }),
@@ -336,7 +364,10 @@ export const RedTask = defineTask<RedInput, RedCheckpoint, RedCapture>({
         return;
       }
 
-      if (checkpoint.attempt < RED_ATTEMPT_BUDGET) {
+      // The budget bounds this run, not the phase's lifetime: a re-entry seeded at attempt 3 still gets a full
+      // budget, so the comparison is attempts spent in this run, not the absolute counter.
+      const spent = checkpoint.attempt - (task.input.startAttempt ?? 1) + 1;
+      if (spent < RED_ATTEMPT_BUDGET) {
         await runtime.commit(
           () => ({
             status: "running",
@@ -361,6 +392,7 @@ export const RedTask = defineTask<RedInput, RedCheckpoint, RedCapture>({
               detail: {
                 planId,
                 attempt: checkpoint.attempt,
+                conversationId: checkpoint.conversationId,
                 failures: evidence.failures,
                 matchedSpec: evidence.matchedSpec,
               },
@@ -374,9 +406,18 @@ export const RedTask = defineTask<RedInput, RedCheckpoint, RedCapture>({
   abort: async (_task, runtime, context) => {
     await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
   },
-  /** Version 1 is the first definition; a bump replaces these casts with a real conversion. */
-  migrate: (input, checkpoint) => ({
-    input: input as RedInput,
-    checkpoint: checkpoint as RedCheckpoint,
-  }),
+  /**
+   * Version 2 adds the supervisor seed and routing fields. A parked version-1 input gets its attempt counter from
+   * the checkpoint it already reached (the run it is in), and no fork point or feedback: those fields did not
+   * exist, so inventing one would be a lie about the run's history.
+   */
+  migrate: (input, checkpoint) => {
+    const stored = input as RedInput;
+    const storedCheckpoint = checkpoint as RedCheckpoint;
+    const existingAttempt = "attempt" in storedCheckpoint ? storedCheckpoint.attempt : 1;
+    return {
+      input: { ...stored, startAttempt: stored.startAttempt ?? existingAttempt },
+      checkpoint: { ...storedCheckpoint },
+    };
+  },
 });

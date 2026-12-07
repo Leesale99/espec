@@ -82,8 +82,12 @@ async function driveApproval(plan: PlanContent | undefined): Promise<Driven> {
   const runtime = {
     now: () => 99,
     readSignal: async () => ({ kind: "value", value: { approved: true } }),
-    // The racy read the fix removes: it always answers with the pre-amendment plan.
-    snapshot: async () => {
+    // The phase's non-materializing read: a JobDoc snapshot for the gate's entry count (no committed receipt means
+    // entry 1), and the racy PlanDoc answer the fix removes, which the freezing commit must not use.
+    snapshot: async (token: { definition: { kind: string } }) => {
+      if (token.definition.kind === JobDoc.definition.kind) {
+        return { ...committed, gates: {} };
+      }
       outOfCommitPlanReads += 1;
       return plan === undefined
         ? undefined

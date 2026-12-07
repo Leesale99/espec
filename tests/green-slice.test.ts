@@ -262,6 +262,7 @@ test("GREEN implements the frozen approved plan with audited coding tools and ha
       planId,
       capture: { command: CAPTURE_COMMAND },
       workspace: { kind: "worktree", path: worktree },
+      startAttempt: 1,
     });
     assert.equal(greenTask.state.status, "terminal");
 

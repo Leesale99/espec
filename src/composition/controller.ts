@@ -18,9 +18,9 @@
  * one from its seed and composition is not a JobDoc writer (rule 2). A signal to a non-sleeping task is stored by
  * the engine and latched for a later wake, so an early `approve` would otherwise authorise the spec gate without a
  * human ever seeing RED's evidence. A wrong phase is a typed `WrongGateError` and writes nothing; a duplicate signal
- * to the gate that is actually parked stays the engine's idempotent duplicate. The park exits also read the current
- * round from the same snapshot, and derive their keys with `needs-human.ts`, so the verb and the park cannot
- * disagree about which round is being addressed.
+ * to the gate that is actually parked stays the engine's idempotent duplicate. The park exits read the current round
+ * from the same snapshot, and `approve`/`promote` derive their key from the same last gate receipt the sleeping gate
+ * read, so verb and task cannot disagree about which round or gate entry is being addressed.
  *
  * `abortJob`/`cancelPlan` are the engine-forced exception to "entry plus signal in one commit": pi-durable has
  * no `tx.abortTask`, so the verb records its intent entry and then performs `harness.abortTask()`, which is
@@ -60,7 +60,7 @@ import {
   type RetryScope,
   type SignalPayload,
 } from "../state/index.ts";
-import { JobTask, humanKey, retryKey, type JobInput } from "../workflow/index.ts";
+import { JobTask, gateEntryKey, humanKey, parkedRound, retryKey, type JobInput } from "../workflow/index.ts";
 
 /** The Harness context parameter, named once so this module imports no Chord type. */
 type RunContext = Parameters<Harness["root"]>[0];
@@ -180,14 +180,6 @@ function jobInput(planId: string, plan: PlanContent): JobInput {
   };
 }
 
-/**
- * The current `needs-human` round, from the last receipt. Absent means the first park; older receipts that
- * predate `round` also mean the first park. Both park exits derive their key from it with `needs-human.ts`.
- */
-function parkedRound(job: JobDocValue): number {
-  return job.gates.human?.round ?? 0;
-}
-
 /** The JobDoc seed's phase: an absent member is a job that has not committed its first receipt yet. */
 const INITIAL_PHASE: JobPhase = "plan-gate";
 
@@ -236,20 +228,29 @@ export function createController(options: ControllerOptions): Controller {
    * here is the receipt the supervisor committed for the gate the delivered signal addresses. An absent member is
    * the seed's phase (`plan-gate`) with the first park's round.
    */
-  async function jobStateOf(planId: string): Promise<{ phase: JobPhase; round: number }> {
+  async function jobStateOf(
+    planId: string,
+  ): Promise<{ phase: JobPhase; job: JobDocValue | undefined; round: number }> {
     const job = await harness.snapshot(JobDoc, planId, context);
-    return { phase: job?.phase ?? INITIAL_PHASE, round: job === undefined ? 0 : parkedRound(job) };
+    return {
+      phase: job?.phase ?? INITIAL_PHASE,
+      job,
+      round: job === undefined ? 0 : parkedRound(job),
+    };
   }
 
-  /** Refuse a verb whose gate is not the phase the job is parked at, before any write is staged. */
+  /**
+   * Refuse a verb whose gate is not the phase the job is parked at, before any write is staged. The returned
+   * snapshot is the committed JobDoc the verb derives its delivery key from.
+   */
   async function requirePhase(
     verb: GateVerb,
     planId: string,
     expected: GatePhaseExpectation,
-  ): Promise<number> {
+  ): Promise<{ job: JobDocValue | undefined; round: number }> {
     const state = await jobStateOf(planId);
     if (state.phase !== expected) throw new WrongGateError(verb, planId, expected, state.phase);
-    return state.round;
+    return { job: state.job, round: state.round };
   }
 
   let jumpTail: Promise<void> = Promise.resolve();
@@ -285,11 +286,12 @@ export function createController(options: ControllerOptions): Controller {
     planId: string,
     expected: GatePhaseExpectation,
     token: SignalToken<T>,
-    key: string,
+    keyOf: (job: JobDocValue | undefined) => string,
     value: T,
   ): Promise<SignalResult> {
     return enqueue(async () => {
-      await requirePhase(verb, planId, expected);
+      const { job } = await requirePhase(verb, planId, expected);
+      const key = keyOf(job);
       return root.commit(async (tx) => {
         const jobTaskId = await jobTaskOf(tx, planId);
         const delivered = await tx.signal(jobTaskId, token, key, value);
@@ -354,7 +356,7 @@ export function createController(options: ControllerOptions): Controller {
 
     start(planId: string, request?: Partial<{ by: string; at: number }>): Promise<SignalResult> {
       const value = { by: request?.by ?? "human", at: request?.at ?? clock() };
-      return gate("start", planId, "plan-gate", StartRequest, planSignalKey(planId), value);
+      return gate("start", planId, "plan-gate", StartRequest, () => planSignalKey(planId), value);
     },
 
     approve(planId: string, decision: { approved: boolean; note?: string }): Promise<SignalResult> {
@@ -362,18 +364,32 @@ export function createController(options: ControllerOptions): Controller {
         approved: decision.approved,
         ...(decision.note === undefined ? {} : { note: decision.note }),
       };
-      return gate("approve", planId, "spec-gate", SpecApproval, planSignalKey(planId), value);
+      // The sleeping spec gate derived its entry from this same receipt: first entry = plan key, a re-opened gate =
+      // the next entry-scoped key.
+      return gate(
+        "approve",
+        planId,
+        "spec-gate",
+        SpecApproval,
+        (job) => gateEntryKey(planId, (job?.gates.specApproval?.entry ?? 0) + 1),
+        value,
+      );
     },
 
     promote(planId: string, request?: Partial<{ by: string }>): Promise<SignalResult> {
-      return gate("promote", planId, "promote-gate", PromoteRequest, planSignalKey(planId), {
-        by: request?.by ?? "human",
-      });
+      return gate(
+        "promote",
+        planId,
+        "promote-gate",
+        PromoteRequest,
+        (job) => gateEntryKey(planId, (job?.gates.promote?.entry ?? 0) + 1),
+        { by: request?.by ?? "human" },
+      );
     },
 
     retry(planId: string, scope: RetryScope): Promise<SignalResult> {
       return enqueue(async () => {
-        const round = await requirePhase("retry", planId, "needs-human");
+        const { round } = await requirePhase("retry", planId, "needs-human");
         return root.commit(async (tx) => {
           const jobTaskId = await jobTaskOf(tx, planId);
           const key = retryKey(planId, round);
@@ -387,7 +403,7 @@ export function createController(options: ControllerOptions): Controller {
 
     intervene(planId: string, instruction: string): Promise<SignalResult> {
       return enqueue(async () => {
-        const round = await requirePhase("intervene", planId, "needs-human");
+        const { round } = await requirePhase("intervene", planId, "needs-human");
         return root.commit(async (tx) => {
           const jobTaskId = await jobTaskOf(tx, planId);
           const key = humanKey(planId, round);

@@ -31,6 +31,7 @@ export {
   type PhaseRun,
   type PromoteReceipt,
   type ProofReceipt,
+  type RetryReceipt,
   type SpecApprovalReceipt,
 } from "./job.ts";
 export {

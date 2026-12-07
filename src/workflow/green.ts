@@ -5,9 +5,10 @@
  * Why: GREEN owns its own worktree conversation and its own loop, so its result reaches the supervisor as a
  * child task's typed outcome rather than as shared mutable state (decision D2). The machine mirrors RED's:
  *
- *   brief   commit the attempt's conversation — fresh on the first attempt, a fork of this phase's own prior
- *           conversation afterwards (decision D1), with `SandboxDoc.fork: "current"` carrying the workspace —
- *           plus its sections, role pack, and instructions
+ *   brief   commit the attempt's conversation — a fork of the supervisor's previous GREEN run when a human
+ *           routed one, a fork of this phase's own prior attempt afterwards, fresh otherwise (decision D1),
+ *           with `SandboxDoc.fork: "current"` carrying the workspace — plus its sections, role pack, and
+ *           instructions
  *   prompt  admit the GREEN prompt with a deterministic `requestId` and `notify`, then park sleeping on the
  *           built-in `SubmissionSettled` signal — no held invocation
  *   answer  read the settled submission; settle the typed session, retry in a fork on an unanswered attempt,
@@ -19,7 +20,8 @@
  *
  * The conversation's context is the `espec-context` sections, and the plan section prefers
  * `JobDoc.approvedPlan` — so GREEN works from the version frozen at spec approval, not from a later
- * `PlanDoc` amendment (decision D4).
+ * `PlanDoc` amendment (decision D4). A supervisor-level re-entry grants a fresh internal attempt budget:
+ * the budget bounds one unattended run, so a human-sanctioned re-run starts a new one.
  *
  * Depends on: pi-durable's task DSL and `configure`, the state barrel's `SandboxDoc`/signal keys, the context
  * barrel's GREEN role pack and context sections. Consumers: the JobTask's `green` phase spawns it and joins
@@ -49,6 +51,15 @@ export type GreenInput = {
    * assigns one; the environment callback then fails closed.
    */
   workspace?: SandboxRef;
+  /**
+   * The supervisor's previous GREEN conversation, when this task is a supervisor-level re-entry: the first
+   * attempt forks it instead of starting fresh (decision D1: a fork branches the agent's own work).
+   */
+  forkOf?: ConversationId;
+  /** The attempt counter's seed, from the supervisor's `attempts.green`; absent means the first run (1). */
+  startAttempt?: number;
+  /** A human instruction routed into this re-run; it is folded into every attempt prompt of the run. */
+  feedback?: string;
 };
 
 /**
@@ -90,9 +101,9 @@ function greenRequestId(planId: string, attempt: number): string {
 }
 
 /** What GREEN is asked, as deterministic structured input extracted by the workflow (never history). */
-function greenPrompt(planId: string, attempt: number): string {
+function greenPrompt(planId: string, attempt: number, startAttempt: number, feedback: string | undefined): string {
   const opening =
-    attempt === 1
+    attempt === startAttempt
       ? `Implement the approved plan "${planId}" in this phase's workspace.`
       : `Attempt ${attempt}: the conversation above is your previous attempt, which did not complete. Continue implementing the approved plan from where it stopped.`;
   return [
@@ -103,6 +114,9 @@ function greenPrompt(planId: string, attempt: number): string {
     "declared test command — as you go; do not stop while the suite is failing. Do not run git, commit, push, or change",
     "files outside the plan.",
     "Finish your turn with a short report of the files you changed and the final test result.",
+    ...(feedback === undefined
+      ? []
+      : ["", `A human reviewed the previous run and left this instruction for this one: ${feedback}`]),
   ].join("\n");
 }
 
@@ -184,13 +198,17 @@ async function sessionSummary(tx: Tx, conversationId: ConversationId): Promise<G
 
 export const GreenTask = defineTask<GreenInput, GreenCheckpoint, GreenSession>({
   name: "espec.green",
-  version: 1,
-  initial: () => ({ phase: "brief", attempt: 1 }),
+  version: 2,
+  initial: (input) => ({ phase: "brief", attempt: input.startAttempt ?? 1 }),
   phases: {
     /** Commit the attempt's conversation and its agent shape, then move on to prompting it. */
     brief: async (task, runtime, context) => {
       const planId = task.input.planId;
-      const { attempt, forkOf } = task.state.checkpoint;
+      const { attempt } = task.state.checkpoint;
+      // The initial checkpoint is seeded from the supervisor's counter; an internal retry overrides it. The first
+      // attempt of a supervisor-level re-entry forks the conversation that run was handed; later attempts fork
+      // this task's own previous attempt.
+      const forkOf = task.state.checkpoint.forkOf ?? task.input.forkOf;
       const now = runtime.now();
       await runtime.commit(async (tx) => {
         const conversationId = await createAttemptConversation(tx, task.id, planId, forkOf, task.input, now);
@@ -213,7 +231,7 @@ export const GreenTask = defineTask<GreenInput, GreenCheckpoint, GreenSession>({
       await conversation.submit(
         {
           type: "input",
-          content: greenPrompt(planId, attempt),
+          content: greenPrompt(planId, attempt, task.input.startAttempt ?? 1, task.input.feedback),
           requestId,
           notify: { taskId: task.id, key },
         },
@@ -267,7 +285,10 @@ export const GreenTask = defineTask<GreenInput, GreenCheckpoint, GreenSession>({
         return;
       }
 
-      if (checkpoint.attempt < GREEN_ATTEMPT_BUDGET) {
+      // The budget bounds this run, not the phase's lifetime: a re-entry seeded at attempt 3 still gets a full
+      // budget, so the comparison is attempts spent in this run, not the absolute counter.
+      const spent = checkpoint.attempt - (task.input.startAttempt ?? 1) + 1;
+      if (spent < GREEN_ATTEMPT_BUDGET) {
         await runtime.commit(
           () => ({
             status: "running",
@@ -305,9 +326,18 @@ export const GreenTask = defineTask<GreenInput, GreenCheckpoint, GreenSession>({
   abort: async (_task, runtime, context) => {
     await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
   },
-  /** Version 1 is the first definition; a bump replaces these casts with a real conversion. */
-  migrate: (input, checkpoint) => ({
-    input: input as GreenInput,
-    checkpoint: checkpoint as GreenCheckpoint,
-  }),
+  /**
+   * Version 2 adds the supervisor seed and routing fields. A parked version-1 input gets its attempt counter from
+   * the checkpoint it already reached (the run it is in), and no fork point or feedback: those fields did not
+   * exist, so inventing one would be a lie about the run's history.
+   */
+  migrate: (input, checkpoint) => {
+    const stored = input as GreenInput;
+    const storedCheckpoint = checkpoint as GreenCheckpoint;
+    const existingAttempt = "attempt" in storedCheckpoint ? storedCheckpoint.attempt : 1;
+    return {
+      input: { ...stored, startAttempt: stored.startAttempt ?? existingAttempt },
+      checkpoint: { ...storedCheckpoint },
+    };
+  },
 });

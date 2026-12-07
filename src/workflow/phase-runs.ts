@@ -11,7 +11,7 @@
  * Depends on: pi-durable's task/transaction DSL, the state barrel's `JobDoc`/`PhaseRun` vocabulary, the park
  * helper, and the supervisor's input/checkpoint/result types. Consumers: the JobTask's spawn/join phases.
  */
-import type { ConversationId, NextTaskState, TaskId, TaskRuntime, Tx } from "@earendil-works/pi-durable";
+import type { ConversationId, NextTaskState, TaskId, TaskRuntime, TaskOutcome, Tx } from "@earendil-works/pi-durable";
 import { JobDoc, type JobDocValue, type PhaseRun, type SandboxRef } from "../state/index.ts";
 import type { JobCheckpoint, JobInput, JobPhaseName, JobResult } from "./job.ts";
 import { parkForHuman } from "./needs-human.ts";
@@ -55,8 +55,20 @@ export type PhaseSpawn<Result, Checkpoint extends JobCheckpoint> = {
   run?: PhaseRun["phase"];
   /** The waiting checkpoint; it must carry the child this helper just created. */
   checkpoint: (child: TaskId<Result>) => Checkpoint;
-  /** Create the child with `tx.createTask()`, including the ownership the phase needs. */
-  create: (tx: Tx) => Promise<TaskId<Result>>;
+  /**
+   * Create the child with `tx.createTask()`, including the ownership the phase needs. The facts are the ones the
+   * creating commit resolved: `attempt` is the run's attempt number (0 for an uncounted phase), `forkOf` is the
+   * phase's newest registered conversation (the fork point of a supervisor-level re-entry), and `job` is the
+   * committed account the same commit read.
+   */
+  create: (tx: Tx, facts: PhaseSpawnFacts) => Promise<TaskId<Result>>;
+};
+
+/** What the creating commit resolved for one child: its attempt, its fork point, and the JobDoc it read. */
+export type PhaseSpawnFacts = {
+  attempt: number;
+  forkOf?: ConversationId;
+  job: JobDocValue;
 };
 
 /** One advance: the commit that stores the next phase and closes the run it just joined. */
@@ -73,7 +85,8 @@ export type PhaseAdvance<Checkpoint extends JobCheckpoint> = {
 /**
  * Spawn a phase child and park `waiting` on it in one commit: creation and the wait cannot be separated by a
  * restart, so a rerun never creates a duplicate child. Counted phases also spend one attempt and push the
- * `PhaseRun` the join later closes.
+ * `PhaseRun` the join later closes. The attempt is the supervisor's counter plus one, and the fork point is the
+ * phase's newest registered conversation, so a supervisor-level re-entry branches the previous run's own work.
  */
 export async function spawnPhase<Result, Checkpoint extends JobCheckpoint = JobCheckpoint>(
   runtime: JobRuntime,
@@ -83,12 +96,18 @@ export async function spawnPhase<Result, Checkpoint extends JobCheckpoint = JobC
 ): Promise<void> {
   const at = runtime.now();
   await runtime.commit(async (tx) => {
-    const child = await spawn.create(tx);
     const job = await tx.doc(JobDoc, planId, { planId });
+    const attempt = spawn.run === undefined ? 0 : job.attempts[spawn.run] + 1;
+    const forkOf = spawn.run === undefined ? undefined : latestConversation(job, spawn.run);
+    const child = await spawn.create(tx, {
+      attempt,
+      ...(forkOf === undefined ? {} : { forkOf }),
+      job,
+    });
     job.phase = spawn.phase;
     if (spawn.run !== undefined) {
-      job.attempts[spawn.run] += 1;
-      job.runs.push({ phase: spawn.run, attempt: job.attempts[spawn.run], startedAt: at });
+      job.attempts[spawn.run] = attempt;
+      job.runs.push({ phase: spawn.run, attempt, startedAt: at });
     }
     return {
       status: "waiting",
@@ -99,31 +118,50 @@ export async function spawnPhase<Result, Checkpoint extends JobCheckpoint = JobC
   }, context);
 }
 
-/** Read a woken child's journaled outcome: its result, or `undefined` when it did not complete. */
-export async function joinPhase<Result>(
-  runtime: JobRuntime,
-  context: JobContext,
-  child: TaskId<Result>,
-): Promise<Result | undefined> {
-  const [outcome] = await runtime.outcomes<Result>([child], context);
-  return outcome?.status === "completed" ? outcome.result : undefined;
+/** A spawn/join phase that can park: the counted phases and PROMOTE. */
+export type JoinPhase = PhaseRun["phase"] | "promote";
+
+/** Whether a parking phase keeps a `PhaseRun` (PROMOTE registers none). */
+function isRunPhase(phase: JoinPhase): phase is PhaseRun["phase"] {
+  return phase === "red" || phase === "green" || phase === "prove";
+}
+
+/** The conversation a failed phase task named in its typed failure detail, when it reached one. */
+function failureConversation<Result>(outcome: TaskOutcome<Result> | undefined): ConversationId | undefined {
+  if (outcome?.status !== "failed") return undefined;
+  const detail = outcome.error.detail;
+  if (detail === undefined || detail === null || typeof detail !== "object" || Array.isArray(detail)) {
+    return undefined;
+  }
+  const value = (detail as { [key: string]: unknown })["conversationId"];
+  return typeof value === "number" ? (value as ConversationId) : undefined;
 }
 
 /**
  * Join a woken child and park the job for a human when it did not complete: the one response every spawn/join
- * phase has to a missing verdict. `receipt` is the phase's own JobDoc write, if it has one; the supervisor still
- * decides what a park means and which phase follows a completed join.
+ * phase has to a missing verdict. The failed run's conversation (when the phase named one) is registered on the
+ * newest `PhaseRun` in the same park commit, so a re-entry can fork the work that failed. `receipt` is the phase's
+ * own JobDoc write, if it has one; the supervisor still decides what a park means and which phase follows a
+ * completed join.
  */
 export async function joinOrPark<Result>(
   runtime: JobRuntime,
   context: JobContext,
   planId: string,
+  from: JoinPhase,
   child: TaskId<Result>,
   receipt?: (job: JobDocValue) => void,
 ): Promise<Result | undefined> {
-  const result = await joinPhase(runtime, context, child);
-  if (result === undefined) await parkForHuman(runtime, planId, 0, context, receipt);
-  return result;
+  const [outcome] = await runtime.outcomes<Result>([child], context);
+  if (outcome?.status === "completed") return outcome.result;
+  const conversationId = failureConversation(outcome);
+  await parkForHuman(runtime, planId, from, context, (job) => {
+    if (conversationId !== undefined && isRunPhase(from)) {
+      closePhaseRun(job, from, runtime.now(), { conversationId });
+    }
+    receipt?.(job);
+  });
+  return undefined;
 }
 
 /** The conversation a phase run registered, newest first: the workspace PROVE and PROMOTE must resolve. */

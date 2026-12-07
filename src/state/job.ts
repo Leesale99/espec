@@ -4,9 +4,12 @@
  * Why: the JobTask is the only writer, so every gate that opened, every plan it approved, and
  * every phase conversation it spawned is durable evidence, not reconstructed state. Gate receipts
  * freeze what a human decided (notably `approvedPlan`, verbatim at spec approval), which makes a
- * running job immune to `amendPlan` (decision D4). The `runs` registry is how UIs discover phase
- * conversations without ancestry (decision D1). The `proof`/`promotion` receipts are additive optional
- * fields, so a value stored before they existed still reads (as absent): no migration, no version bump.
+ * running job immune to `amendPlan` (decision D4), and count the gate's entry so a re-opened gate and
+ * the verb that answers it derive one key. A park's two exits are separate receipts — a human
+ * instruction and a retry scope — and each records the round and the phase it routes to. The `runs`
+ * registry is how UIs discover phase conversations without ancestry (decision D1). The `proof`,
+ * `promotion`, `entry`, `from`, and `retry` fields are additive optional fields, so a value stored
+ * before they existed still reads (as absent): no migration, no version bump.
  *
  * Depends on: the PlanDoc content type, pi-durable's document DSL. Consumers: the JobTask (sole
  * writer), phase sections, the controller verbs, and UI watchers.
@@ -14,6 +17,7 @@
 import { defineDocFamily, type ConversationId } from "@earendil-works/pi-durable";
 import type { PlanContent } from "./plan.ts";
 import type { ProofVerdict } from "./proof.ts";
+import type { RetryScope } from "./signals.ts";
 
 /** The job state machine, in loop order: gates, spawn/join phases, and the two exits. */
 export const JOB_PHASES = [
@@ -37,6 +41,11 @@ export type JobOutcome = "proved" | "aborted";
 export type GateReceipt = {
   /** Deterministic key the gate signal was delivered under. */
   key: string;
+  /**
+   * Which entry of that gate this decision answered. Absent means the first entry: receipts stored before gates
+   * became re-enterable (a spec gate a human re-opened) carry no count, so absent stays valid and means 1.
+   */
+  entry?: number;
   /** Who decided, when the signal carries an actor. */
   by?: string;
   at: number;
@@ -58,6 +67,22 @@ export type HumanInterventionReceipt = {
    * means the first park.
    */
   round?: number;
+  /**
+   * The phase (or gate) the park came from. The park checkpoint recorded it; the wake routes to it and copies it
+   * here. Absent on parks stored before routing existed, which fall back to re-opening the spec gate.
+   */
+  from?: string;
+};
+
+/** A retry's decision on a park: which phase to re-run, on which round, under which key. */
+export type RetryReceipt = {
+  /** Deterministic key the retry request was delivered under. */
+  key: string;
+  /** The phase the retry re-runs. */
+  scope: RetryScope;
+  at: number;
+  /** The `needs-human` round the wake re-parked at; absent means the first park. */
+  round?: number;
 };
 
 export type GateReceipts = {
@@ -65,6 +90,7 @@ export type GateReceipts = {
   specApproval?: SpecApprovalReceipt;
   promote?: GateReceipt;
   human?: HumanInterventionReceipt;
+  retry?: RetryReceipt;
 };
 
 /** The plan frozen verbatim at spec approval; the running job reads this, never PlanDoc again. */

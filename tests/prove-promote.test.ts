@@ -33,7 +33,7 @@ import type { ConversationRecord, Harness, TaskGraphNode, TaskId } from "@earend
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openEspec, type EspecMachine } from "../src/composition/index.ts";
-import { JobDoc, ProofDoc, ToolAudit, type PlanContent } from "../src/state/index.ts";
+import { JobDoc, ProofDoc, ToolAudit, planSignalKey, type PlanContent } from "../src/state/index.ts";
 
 const run = promisify(execFile);
 const FAUX_MODEL = { provider: "faux", modelId: "faux-1" } as const;
@@ -734,6 +734,96 @@ test("failFast short-circuits its group while allSettled evidence still accumula
     assert.equal(job?.phase, "needs-human");
     assert.equal(job?.proof?.checks, 3, "the receipt counts the two journaled outcomes and the skipped name");
     assert.equal((await history(repo.main, "main")).length, 1, "a failed proof authorises no effect");
+  } finally {
+    await dispose(machine, base);
+  }
+});
+
+/** A unique PROVE command so the test can fail the first proof and let the retried one pass for real. */
+const PROVE_COMMAND = `node -e "require('./src/greet.js'); process.exit(0)"`;
+
+test("a failed proof is retried into a second attempt, then the re-entered promote gate delivers", async () => {
+  const base = await mkdtemp(join(tmpdir(), "espec-prove-retry-"));
+  const sessionDir = join(base, "session");
+  let machine: EspecMachine | undefined;
+
+  try {
+    const repo = await repository(base);
+    // The first PROVE invocation fails; the retried attempt runs the same real command and passes.
+    let proveRuns = 0;
+    const factory = (path: string): ExecutionEnv => {
+      const env = workspaceEnvironment(path);
+      const exec = env.exec.bind(env);
+      return Object.assign(env, {
+        exec: async (
+          command: string | readonly string[],
+          options: Parameters<ExecutionEnv["exec"]>[1],
+          context: Parameters<ExecutionEnv["exec"]>[2],
+        ) => {
+          const text = Array.isArray(command) ? command.join(" ") : command;
+          if (text === PROVE_COMMAND) {
+            proveRuns += 1;
+            if (proveRuns === 1) return { ok: true as const, value: { exitCode: 1 } };
+          }
+          return exec(command, options, context);
+        },
+      });
+    };
+    machine = await open(sessionDir, loopResponses(), factory);
+    const planId = "plan-prove-retry";
+    const plan = planFor(repo.worktree, [{ name: "tests", command: PROVE_COMMAND, mode: "failFast" }]);
+
+    const jobTaskId = await machine.controller.commitPlan(planId, plan);
+    await parkedIn(machine.harness, jobTaskId, "plan-gate");
+    assert.equal(await machine.controller.start(planId, { by: "test" }), "delivered");
+    await parkedIn(machine.harness, jobTaskId, "spec-gate");
+    assert.equal(await machine.controller.approve(planId, { approved: true }), "delivered");
+    await parkedIn(machine.harness, jobTaskId, "needs-human");
+
+    const failedJob = await machine.harness.snapshot(JobDoc, planId, BACKGROUND_CONTEXT);
+    assert.equal(failedJob?.phase, "needs-human", "the failed proof parks the job, it does not advance");
+    assert.equal(failedJob?.gates.retry, undefined, "no decision has been made yet");
+    assert.equal(failedJob?.proof?.verdict, "failed");
+    assert.equal(failedJob?.proof?.attempt, 1);
+
+    // The retry routes PROVE back into the loop: a fresh attempt, real evidence, and the promote gate again.
+    assert.equal(await machine.controller.retry(planId, "prove"), "delivered");
+    const gate = await parkedIn(machine.harness, jobTaskId, "promote-gate");
+    assert.equal(gate.state.status, "sleeping");
+    if (gate.state.status === "sleeping") {
+      assert.equal(
+        gate.state.signals?.[0]?.key,
+        planSignalKey(planId),
+        "the first promote-gate entry keeps the plan key (the derived entry is 1)",
+      );
+    }
+
+    const retried = await machine.harness.snapshot(JobDoc, planId, BACKGROUND_CONTEXT);
+    assert.equal(retried?.gates.retry?.scope, "prove");
+    assert.equal(retried?.gates.retry?.round, 1);
+    assert.equal(retried?.attempts.prove, 2, "the routed retry spent a second PROVE attempt");
+    assert.equal(retried?.proof?.verdict, "passed", "the re-run's proof replaced the failed receipt");
+    assert.equal(retried?.proof?.attempt, 2);
+    const proof = await machine.harness.snapshot(ProofDoc, planId, BACKGROUND_CONTEXT);
+    assert.equal(proof?.verdict?.verdict, "passed");
+    assert.equal(proof?.verdict?.attempt, 2);
+    assert.deepEqual(
+      proof?.checks.filter((check) => check.attempt === 2).map((check) => [check.status, check.exitCode]),
+      [["passed", 0]],
+    );
+
+    assert.equal(await machine.controller.promote(planId, { by: "test" }), "delivered");
+    const settled = await machine.harness.waitForTask(jobTaskId, BACKGROUND_CONTEXT);
+    assert.equal(settled.state.status, "terminal");
+    assert.equal(settled.state.outcome.status, "completed");
+
+    const finished = await machine.harness.snapshot(JobDoc, planId, BACKGROUND_CONTEXT);
+    assert.equal(finished?.phase, "terminal");
+    assert.equal(finished?.outcome, "proved");
+    assert.equal(finished?.gates.promote?.entry, 1);
+    assert.equal(finished?.gates.promote?.key, planSignalKey(planId));
+    assert.ok(finished?.promotion !== undefined, "the one external effect completed");
+    assert.equal((await history(repo.main, "main")).length, 2, "the retry still promotes exactly once");
   } finally {
     await dispose(machine, base);
   }

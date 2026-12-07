@@ -17,8 +17,9 @@ export {
   type RedInput,
 } from "./red.ts";
 export { GreenTask, GREEN_ATTEMPT_BUDGET, type GreenCheckpoint, type GreenInput, type GreenSession, type GreenSummary } from "./green.ts";
-// The park's round-scoped keys: the controller's `retry` and `intervene` verbs address the parked round with them.
-export { humanKey, retryKey } from "./needs-human.ts";
+// The park's round-scoped keys and gate-entry keys: the controller's verbs address the parked round and a
+// re-entered gate with them, so both sides derive one key from one committed receipt.
+export { gateEntryKey, humanKey, parkedRound, retryKey } from "./needs-human.ts";
 export { ProveTask, type ProveCheckpoint, type ProveInput, type ProveResult } from "./prove.ts";
 export { PromoteTask, type PromoteCheckpoint, type PromoteInput, type PromoteResult } from "./promote.ts";
 export {

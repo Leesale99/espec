@@ -20,6 +20,7 @@ The v2 scaffold is **complete**. Sessions 1–2 produced the design; session 3 b
 3. Session 3 scaffolded all five zones in the planned order — state → supervisor → phase tasks/role packs/capture check → composition → UI → guards — and proved them: **32/32 tests**, the full loop end-to-end on a real git repository, a memo-idempotent promote across a real crash window, the abort cascade, close/reopen durability, and text-proxy guards over the zone boundaries (they are tripwires, not an AST pass: the alias evasions each rule documents are real limits, and AST enforcement is deferred). `prompts/` was deleted in the same session: `src/context/sections.ts` plus the role packs are the context builder that replaced it.
 4. Fix wave P1 added the missing park exit (`controller.intervene`), gave the Harness and the controller one injected clock, made the spec gate read the plan inside the freezing commit, and pinned `run_tests` to the plan's declared capture command (no model-chosen command). **40/40 tests**.
 5. Fix wave P4+P5 hardened the suite and the record: the UI's no-verb check now uses a controller that records *and refuses* every call; transient task waits attach their observation before the triggering signal and fail with a bounded diagnostic instead of hanging; the vacuous per-call-clock stamp assertion is gone; and new tests pin a diverged `main`, `cancelPlan` on the backlog, RED's unanswered attempt, admission/validation refusals, and duplicate same-gate signals. **52/52 tests**; the design-level amendments between the design prose and what shipped are folded into the design record (§3/§4/§5).
+6. Retry/intervention routing replaced the `needs-human` sink. `needs-human` now routes a `retry` back into its scope and a human instruction back to the park's recorded `from` (a phase with `feedback`, a re-opened spec gate, or a re-checked promote handler); park rounds derive from the committed receipts inside the parking commit (the old literal round 0 re-slept on a dead key after one wake); gate receipts carry `entry`, so a re-opened gate sleeps on an entry-scoped key both the sleep and the verb derive; supervisor-level re-entries fork the phase's previous run (`forkOf`), seed the attempt counter (`startAttempt`), and grant a fresh internal budget. `JobTask`/`RedTask`/`GreenTask` are version 2 with real migrations; `JobDoc` gained only optional fields (`entry`, `from`, `retry`), so it stays version 1. **56/56 tests in 10 files**; the routing semantics, entry-scoped keys, and D2 feedback flow are folded into the design record (§3/§4/§5).
 
 Amendments the real 1.8.0 runtime forced are design record content now: conversation-owned checks and `PromoteTask`, the manual `failFast` sequencing, and the intent-entry abort pair in §3; D3's abort-pair shape and D6's fail-fast constraint in §4; the RED role-pack write/`edit` amendment, the `espec.check.command` task, and `PromoteTask`'s first-write-wins effect key in §5. The ownership-rule ones are in `AGENTS.md` rules 3 and 5. The audit-wrap `onYield` self-verification continuation is **deferred** (see "Deliberately deferred" below).
 
@@ -30,7 +31,7 @@ Amendments the real 1.8.0 runtime forced are design record content now: conversa
 ```
 src/state/        Vocabulary — the durable shapes; imports only the pi-durable DSL and pi-schema
   plan.ts         PlanDoc + PlanSeed (validated content, planId → jobTaskId)
-  job.ts          JobDoc (phase, gate receipts incl. frozen approvedPlan, runs, attempts, proof/promotion)
+  job.ts          JobDoc (phase, gate receipts incl. entry and frozen approvedPlan, human/retry park receipts, runs, attempts, proof/promotion)
   proof.ts        ProofDoc (per-check outcomes, verdict)
   sandbox.ts      SandboxDoc (workspace ref, fork: "current")
   signals.ts      StartRequest / SpecApproval / PromoteRequest / RetryRequest / HumanIntervention + key derivation
@@ -39,10 +40,10 @@ src/state/        Vocabulary — the durable shapes; imports only the pi-durable
 
 src/workflow/     The durable task tree; imports state, context, the pi-durable DSL
   job.ts          JobTask supervisor: plan-gate → red → spec-gate → green → prove → promote-gate → promote
-  phase-runs.ts   spawn/join helpers + PhaseRun and run-registry bookkeeping (invoked by the supervisor)
-  needs-human.ts  the park state, round-scoped signal keys, parkForHuman
-  red.ts          RedTask: fresh/forked phase conversation, attempt loop, capture check
-  green.ts        GreenTask: fresh/forked phase conversation, audited coding, run_tests self-verification
+  phase-runs.ts   spawn/join helpers + PhaseRun bookkeeping, the fork point, and the failed-run conversation
+  needs-human.ts  the park, round- and entry-scoped keys, parkForHuman, and the wake router
+  red.ts          RedTask (v2): seeded/forked phase conversation, fresh-budget attempt loop, capture check
+  green.ts        GreenTask (v2): seeded/forked phase conversation, audited coding, run_tests self-verification
   prove.ts        ProveTask (no agent): plan-declared command checks → ProofDoc verdict
   promote.ts      PromoteTask: the one external effect, memo-keyed across replay
   checks/         skeleton.ts (intent → effect → outcome), capture.ts (RED evidence), command.ts (PROVE evidence)
@@ -72,16 +73,17 @@ src/ui/           Projection only; never names the engine
   index.ts        zone barrel
 ```
 
-### Test suite map (`pnpm test`, 52 tests in 9 files)
+### Test suite map (`pnpm test`, 56 tests in 10 files)
 
 - `tests/workflow-loop.test.ts` (3) — the supervisor loop on durable mechanics alone (parked sleeps, typed signal wakes, spawned children joined on journaled outcomes); a disapproved spec parking the job for a human; a duplicate same-gate signal settling as an idempotent no-op with one receipt and one advance.
 - `tests/red-slice.test.ts` (4) — a fresh phase conversation rendered from the committed plan with its capture evidence journaled before the spec gate; an unanswered attempt terminating immediately instead of retrying; a wrong capture retrying in a fork of the phase's own conversation; an exhausted attempt budget parking.
 - `tests/green-slice.test.ts` (3) — GREEN working from the frozen approved plan with audited coding tools into PROVE; an unanswered attempt retrying in a fork that keeps the same `SandboxDoc` workspace; an exhausted budget parking.
-- `tests/prove-promote.test.ts` (6, real git and real commands) — proving with real commands in the worktree and promoting the branch into main; a diverged `main` failing promotion closed instead of force-merging; a failed proof parking with the journaled check outcomes; a crash between the promotion effect and its outcome commit never merging twice; an abort mid-effect leaving main unpromoted and the job aborted; `failFast` short-circuiting while `allSettled` evidence accumulates.
-- `tests/composition.test.ts` (13) — the real controller and locked SQLite session: admission → RED → frozen approved plan; the env callback failing closed without a `SandboxDoc` ref; early/wrong-gate verbs refused; `cancelPlan` aborting an unstarted backlog job while the plan stays readable; an invalid plan rejected with no document or task; a duplicate `planId` and an unknown-plan gate verb refused cleanly; a retry journaled on the parked round's attempt key; `intervene` answering a park on its own key (twice, so the round scoping is proven) and re-parking; one injected clock stamping both the controller's decisions and the engine's receipts; a parked gate and its receipts surviving close/reopen; concurrent verbs serializing with an abort jumping the queue.
+- `tests/prove-promote.test.ts` (7, real git and real commands) — proving with real commands in the worktree and promoting the branch into main; a diverged `main` failing promotion closed instead of force-merging; a failed proof parking with the journaled check outcomes; a crash between the promotion effect and its outcome commit never merging twice; an abort mid-effect leaving main unpromoted and the job aborted; `failFast` short-circuiting while `allSettled` evidence accumulates; a failed proof retried into a second PROVE attempt and promoted through the re-entered gate.
+- `tests/composition.test.ts` (15) — the real controller and locked SQLite session: admission → RED → frozen approved plan; the env callback failing closed without a `SandboxDoc` ref; early/wrong-gate verbs refused; `cancelPlan` aborting an unstarted backlog job while the plan stays readable; an invalid plan rejected with no document or task; a duplicate `planId` and an unknown-plan gate verb refused cleanly; a retry routing into RED and re-entering the spec gate at entry two; an intervention routing a GREEN park back with `feedback`, forking the failed conversation, and the next park advancing one round; an intervention re-opening a spec gate and the second `approve` delivering on the entry-2 key; a retried RED spending a fresh budget, forking its failed run, and re-entering the spec gate at entry two; one injected clock stamping both the controller's decisions and the engine's receipts; a parked gate and its receipts surviving close/reopen; concurrent verbs serializing with an abort jumping the queue.
 - `tests/spec-gate-freeze.test.ts` (2) — the real `spec-gate` handler freezes the plan its freezing commit read (an amendment landing at commit time wins, a stale out-of-commit read cannot), and refuses to freeze an uncommitted plan.
 - `tests/run-tests.test.ts` (4) — `run_tests` has no `command` parameter, runs the plan's capture command, prefers the frozen approved plan over an amendment, and fails closed without a command, a plan, or a plan context.
 - `tests/ui.test.ts` (2) — the dashboard rendering the whole loop while holding a controller that records and refuses every verb; follow re-rendering on a committed plan amendment.
+- `tests/migration.test.ts` (1) — a real SQLite session seeded with a version-1 `espec.job` (a test-only stand-in that parks exactly as v1 did), reopened under v2: a legacy `needs-human` park routes through `retry`, a legacy `spec-gate` park still sleeps on the plan key (`entry` absent ⇒ 1) and `approve` delivers; both task records end at version 2.
 - `tests/guards/architecture.test.ts` (15) — the AGENTS.md boundaries as named text assertions over `src/`: task definitions and names, migrate/version, doc-family writers, signal delivery, storage/Harness imports, per-zone import allowlists, file comments, the 500-line cap, and the one-heading rule.
 
 ### Driving a loop by hand
@@ -108,8 +110,9 @@ await parked(machine, jobId, "promote-gate");                            // GREE
 await controller.promote(planId);                                        // promote gate: fast-forward the checkout
 await machine.harness.waitForTask(jobId, context);                       // terminal receipt; the verb only delivered
 
-// Failure paths: controller.retry(planId, "red" | "green" | "prove") journals a retry request;
-// controller.intervene(planId, instruction) journals a human instruction on the key the park sleeps on;
+// Failure paths: controller.retry(planId, "red" | "green" | "prove") routes that phase back into the loop;
+// controller.intervene(planId, instruction) routes the park's recorded phase (a phase re-runs with the
+// instruction as feedback, a spec-gate park re-opens the gate, a promote park re-checks its prerequisites);
 // controller.abortJob(planId) / controller.cancelPlan(planId) abort the job tree.
 await machine.close();
 ```
@@ -134,7 +137,6 @@ A read-only client uses `createDashboardSource(machine)` with the `src/ui/` rend
 
 ## Deliberately deferred (do not design now)
 
-- Retry/intervention routing semantics: a retry or a human intervention is accepted and journaled as a gate receipt, but routing it back into the phase that should re-run is not implemented (`workflow/job.ts`, `needs-human` phase). A gate re-entered by a retry will also need an attempt-scoped key (`workflow/needs-human.ts`).
 - Wire protocol / `--server` mode and the Cloudflare Durable Object shape (D5: pure adapters over the verbs, later).
 - Plan-drafting assistance (a plan-mode conversation as a future client of `commitPlan`).
 - Abandoned-plan expiry.
