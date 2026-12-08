@@ -18,9 +18,10 @@ and there is **no built-in approval primitive** — gates are assembled from sig
 validation found no wrong turns, so this is a **restatement from zero plus seven hardening deltas**, not a
 redesign; constructs that were argued from the blog now cite a first-party example by number.
 
-**Evidence basis.** `docs/research/pi-durable/`: the 1.8.0 delta (file `06`), the canonical examples 32–47 verified
-against HEAD `b09d0d9` on 2026-12-08 (file `07`), and the corpus README's Upstream status. The upstream durable
-coding-agent experiment is deleted; examples 32–47 are the living reference and nothing here rests on 1.0.0.
+**Evidence basis.** `docs/research/pi-durable/`: the 1.8.0 delta (file `06`), the canonical examples 00–47 verified
+at tag `v1.8.0` (commit `867444aa`, 2026-12-03) in files `07`–`09`, and the corpus README's Upstream status. The
+upstream durable coding-agent experiment is deleted; examples 00–47 are the living reference and nothing here rests
+on 1.0.0.
 
 **Decision ledger.** Carried unchanged (restated in the body, cited by their old ids): D1 fresh task-owned phase
 conversations, forks for intra-phase branching; D2 supervisor + phase tasks; D3 admission and the verb set; D4
@@ -45,7 +46,7 @@ workflow verbs, and any gate whose decision is prose rather than a typed payload
 
 ## 3. Engine facts the design depends on
 
-Pinned once here so no later section re-derives them. Corpus references are to file `07` unless noted; its
+Pinned once here so no later section re-derives them. Corpus references are to file `09` unless noted; its
 constraints (a)–(f) are the ones the v2 build learned the hard way.
 
 - **Effect sandwich, and idempotency by replay flag.** Intent → effect → outcome, each committed separately; an

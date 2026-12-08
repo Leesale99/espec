@@ -128,12 +128,12 @@ A read-only client uses `createDashboardSource(machine)` with the `src/ui/` rend
 2. `docs/DESIGN_RECORD.md` — the design record: what the project is (§1), decisions D1–D6 with rationale (§4), the design inventory (§5), the session-4 decisions D7–D21 (§6), and the December 2026 research basis (§7).
 3. `docs/research/pi-durable/README.md` — the research index.
 4. `docs/research/pi-durable/06-version-delta-v1-to-v1.8.md` — **the 1.8.0 API vocabulary. Non-negotiable before writing code.**
-5. When stuck on a mechanism, read `docs/research/pi-durable/07-examples-32-47.md` (canonical examples verified at HEAD `b09d0d9`) before reaching for any older snippet.
+5. When stuck on a mechanism, read `docs/research/pi-durable/07`–`09` (all 48 canonical examples, verified at tag `v1.8.0`, commit `867444aa`) and then the real sources at `/Users/aleksrdvn/Projects/pi-v1.8.0/packages/durable/test/examples` before reaching for any older snippet.
 
 ## Pinned facts (do not re-derive)
 
 - Build against the installed `@earendil-works/pi-durable@1.8.0`. **Vocabulary traps** (blog/examples are 1.0.0-era): tool idempotency is `replay: "safe"` (not `reply`), default `unsafe`; `watchEvents()` was removed — use `Conversation.watch(ctx, window?)` + `ConversationTranscript`; `viewState()`/`documentState()`/`taskGraph()` were removed — use `watchDoc()`/`watchTaskGraph()`/`observe*`; in-commit admission is `admit(tx, draft)`; tool schemas use pi-schema (`obj/str/num`), not TypeBox; `checkpointWhen` is required on every doc; `FileSystem.flushDir` is required; signals + parks are 1.6.0 (`defineSignal`, `harness.signal`, `tx.signal`, sleeping states, `SubmissionDraft.notify` → `SubmissionSettled`); `runtime.sleep()` was removed — commit `{ status: "sleeping", until?, signals? }` or `sleepUntil()`.
-- Tests: faux provider ships in `@earendil-works/pi-ai` (`registerFauxProvider`); `MemoryStorage` in pi-durable's storage; examples 32–47 (see file `07`) show the canonical patterns.
+- Tests: faux provider ships in `@earendil-works/pi-ai` (`registerFauxProvider`); `MemoryStorage` in pi-durable's storage; examples 00–47 (see files `07`–`09`) show the canonical patterns.
 - Semantics that bite: external effects never run inside commit callbacks (intent → effect → outcome sandwich); hooks re-run after crashes, so hook decisions go in `memo()`; one process owns a storage at a time — clients attach to the owning process; a slow watch collapses to a full frame after 100 pending frames; `submit()` returns after durable admission, not settlement; a faulting task is blocked after `restartLimit` (5) restarts — this is why the supervisor/phase split exists (D2).
 
 ## Deliberately deferred (do not design now)

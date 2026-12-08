@@ -20,5 +20,10 @@ Which documents are current. Everything else has been deleted: the repo is being
    upstream status.
 7. [`research/pi-durable/06-version-delta-v1-to-v1.8.md`](research/pi-durable/06-version-delta-v1-to-v1.8.md) —
    **the 1.8.0 API reference.**
-8. [`research/pi-durable/07-examples-32-47.md`](research/pi-durable/07-examples-32-47.md) — the canonical
-   examples 32–47 (signals, parks, gates, failure-as-evidence) verified at HEAD `b09d0d9`.
+8. [`research/pi-durable/07-examples-00-15.md`](research/pi-durable/07-examples-00-15.md) — examples 00–15, the
+   layers underneath (sessions, documents, forks, watches, the Harness, tasks, recovery).
+9. [`research/pi-durable/08-examples-16-31.md`](research/pi-durable/08-examples-16-31.md) — examples 16–31 (tools,
+   inbox, subagents, child tasks, compaction, plan mode, reviewer, sandbox, transcript).
+10. [`research/pi-durable/09-examples-32-47.md`](research/pi-durable/09-examples-32-47.md) — examples 32–47, the
+    signal/park/gate wave. Every example is pinned to tag `v1.8.0` (`867444aa`, 2026-12-03) in the checkout
+    `/Users/aleksrdvn/Projects/pi-v1.8.0`.

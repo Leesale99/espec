@@ -9,7 +9,7 @@ are not here (see Out of scope).
 **Precedence.** `docs/DESIGN_FROM_ZERO.md` is authoritative. Where this plan and the design doc could drift — names,
 signal keys, commit contents, zone boundaries, deadlines, digest, reconciliation — the design doc wins and this file
 is corrected in the same change. `AGENTS.md` is authoritative on ownership and file shape. `docs/HANDOFF.md`'s test
-suite map and `docs/research/pi-durable/07-examples-32-47.md` are the coverage bar and the recipe source.
+suite map and `docs/research/pi-durable/09-examples-32-47.md` are the coverage bar and the recipe source.
 
 ## How to read a phase
 
