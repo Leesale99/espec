@@ -8,8 +8,9 @@ are not here (see Out of scope).
 
 **Precedence.** `docs/DESIGN_FROM_ZERO.md` is authoritative. Where this plan and the design doc could drift — names,
 signal keys, commit contents, zone boundaries, deadlines, digest, reconciliation — the design doc wins and this file
-is corrected in the same change. `AGENTS.md` is authoritative on ownership and file shape. `docs/HANDOFF.md`'s test
-suite map and `docs/research/pi-durable/09-examples-32-47.md` are the coverage bar and the recipe source.
+is corrected in the same change. `AGENTS.md` is authoritative on ownership and file shape. The v2 coverage bar is
+the table at the end of this file (the v2 suite survives at tag `v2-final`), and
+`docs/research/pi-durable/09-examples-32-47.md` is the recipe source.
 
 ## How to read a phase
 
@@ -430,7 +431,7 @@ death, duplicate storms, reopen, deadline expiry, and a store written under a bu
 
 The v2 tree met the bar below (56 tests, 10 files). Each row names where this plan re-establishes it.
 
-| v2 item (`docs/HANDOFF.md`) | Tests | Phase |
+| v2 item (tag `v2-final`) | Tests | Phase |
 |---|---|---|
 | `workflow-loop.test.ts` — parked sleeps, signal wakes, journaled joins, disapproval, duplicate signal | 3 | P2 (4 with the retry-entry case) |
 | `red-slice.test.ts` — fresh conversation, capture journaled, unanswered, wrong capture fork, budget park | 4 | P3 |
@@ -457,7 +458,7 @@ key test (P2); and the new guard rules 6–11, two of them AST-based (P6/P7/P9).
 Nothing in `docs/DESIGN_FROM_ZERO.md` §13 is part of this plan; a change that adds one needs its own design doc
 first, not a phase here.
 
-- Spec kits, the `/spec` boundary, the CTRF envelope, the F2P/P2P baseline (DESIGN_RECORD D7–D17).
+- Spec kits, the `/spec` boundary, the CTRF envelope, the F2P/P2P baseline (DECISION_LEDGER D7–D17).
 - Sandbox tiers and the `WorkspaceBackend` port (the env callback is the seam).
 - Remote tier: Durable Object control plane, branch-as-work-boundary, push notifications.
 - TUI/CLI client (a future renderer over `boundary.ts`), plan-drafting assistance.

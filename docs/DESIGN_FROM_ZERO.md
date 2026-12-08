@@ -1,8 +1,9 @@
 # espec — from-zero design for the local MVP
 
-The target design for a clean-room rebuild of the pure harness half. `docs/DESIGN_RECORD.md` is the **historical
-v2 record** of the tree in `src/`; this file is what a fresh build should produce, hardened by the December 2026
-research session. The existing `src/` stays untouched as the reference implementation.
+The target design for a clean-room rebuild of the pure harness half. The v2 tree this replaces (`src/` at the time
+of the rebuild) survives as git tag `v2-final`; its settled decisions live in `docs/DECISION_LEDGER.md`. This file
+is what a fresh build should produce, hardened by the December 2026 research session. The v2 tree was tagged
+`v2-final` before removal; it is history, not a reference to copy from.
 
 ## 1. What this is
 
@@ -190,7 +191,7 @@ consumed signal memo cannot wake a second sleep — which is why a re-park moves
 | `GateDecision` | root, one per verb | `planId`, `verb`, `key`, `payload`, **`planDigest`** (Z3) |
 | `PlanEvent` | root | `planId`, `committed \| amended`, `at` |
 | `ProofEvent` | root | `planId`, verdict, attempt, `at` |
-| `ToolAudit` | phase conversation | tool name, arguments, outcome, `at` (the arguments are verbatim in the MVP; collapsing them to `{ path, sha, size }` is DESIGN_RECORD D12, deferred) |
+| `ToolAudit` | phase conversation | tool name, arguments, outcome, `at` (the arguments are verbatim in the MVP; collapsing them to `{ path, sha, size }` is DECISION_LEDGER D12, deferred) |
 | `ReconciliationEvent` | root | `planId`, `kind`, `targetHead`, `receiptTip?`, `sourceTip?`, `at` (Z4) |
 
 ## 6. Workflow
@@ -492,9 +493,9 @@ so nobody re-litigates them from a blog post.
 
 | Deferred | Why / where the recipe lives |
 |---|---|
-| Spec kits, `/spec` boundary, CTRF envelope, F2P/P2P baseline | DESIGN_RECORD §6 D7–D17; unchanged by this document |
-| Sandbox tiers, `WorkspaceBackend` port, T0/T1 scoping | DESIGN_RECORD D13; the MVP env callback is its seam |
-| Remote tier: Durable Object per job, branch as work boundary, push notifications | DESIGN_RECORD D18–D21; the nine verbs are the whole wire protocol |
+| Spec kits, `/spec` boundary, CTRF envelope, F2P/P2P baseline | DECISION_LEDGER D7–D17; unchanged by this document |
+| Sandbox tiers, `WorkspaceBackend` port, T0/T1 scoping | DECISION_LEDGER D13; the MVP env callback is its seam |
+| Remote tier: Durable Object per job, branch as work boundary, push notifications | DECISION_LEDGER D18–D21; the nine verbs are the whole wire protocol |
 | TUI/CLI client | `src/ui/` is the read side; a `pi-tui` renderer over `boundary.ts` needs no engine access |
 | Plan-drafting assistance | a future client of `commitPlan` (D3), never a replacement |
 | Abandoned-plan expiry; re-arming a parked job's deadline | a new verb (`expireJob`/`armDeadline`) writing a `JobDoc` field — needs a writer decision |

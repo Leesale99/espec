@@ -7,7 +7,7 @@ Review ${1:-the uncommitted changes (git status --short, git diff, and untracked
 
 Work in this order. Structure and intent come first; implementation lines only when a finding needs confirmation.
 
-1. **Load the contract.** Read `AGENTS.md` in full. It is the arbiter of everything below and the design authority; `docs/DESIGN_RECORD.md` is the design record that produced it. `docs/DESIGN_FROM_ZERO.md` is the authoritative target design for the rebuild. `tests/guards/architecture.test.ts` is the mechanical enforcement of the same rules.
+1. **Load the contract.** Read `AGENTS.md` in full. It is the arbiter of everything below and the design authority; `docs/DECISION_LEDGER.md` records the settled decisions behind it, and `docs/DESIGN_FROM_ZERO.md` is the authoritative target design for the rebuild. `tests/guards/architecture.test.ts` is the mechanical enforcement of the same rules.
 
 2. **Establish scope.** List every file the change touches (created, modified, deleted, moved), and for each read only: its path, its top-level intent comment, and its diff. Do not read unchanged code yet.
 
