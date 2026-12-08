@@ -87,7 +87,7 @@ Rule: **a check is a child task iff its result is gate evidence; otherwise it is
 
 `PlanSeed` gains a `spec` section: rules `{id, statement, category, authority}` — `category` names what kind of rule it is (invariant, policy, orchestration, interface, boundary) and `authority` names the single decision owner where it is enforced — plus business-language scenarios. `steps` is demoted to optional change-surface hints; a plan without `spec` keeps today's generic RED.
 
-Rationale: the AgentTrust reruns (November 2026) measured the difference. With a detailed spec, zero false greens in 180 runs and the automated gate fired zero times in 210 guarded runs; with a vague spec, 41% of runs admitted "another valid reading". Spec precision is the highest-leverage artifact in the system; test tooling is secondary to it. The plan conversation — the future drafting client of `commitPlan` (§4 D3) — translates the domain-expert document into this vocabulary.
+Rationale: the AgentTrust reruns (November 2026) measured the difference. With a detailed spec, zero false greens in 180 runs and the automated gate fired zero times in 210 guarded runs; with a vague spec, 41% of runs admitted "another valid reading". Spec precision is the highest-leverage artifact in the system; test tooling is secondary to it. The plan conversation — the future drafting client of `commitPlan` (D3, above) — translates the domain-expert document into this vocabulary.
 
 ### D8 — Plan-assigned rule ids; the kit's structural check guards collisions and format (settled — designed, unbuilt)
 
