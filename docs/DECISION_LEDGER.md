@@ -3,7 +3,8 @@
 The forward-looking half of the v2 design record: every decision this project has settled, with its rationale and
 status. The architectural contract is `AGENTS.md`; the target design is `DESIGN_FROM_ZERO.md` (which defers the
 out-of-scope rows to this file); the build order is `PLAN_FROM_ZERO.md`. D7–D21 are not built and are not part of
-the local MVP.
+the local MVP; D22 is MVP scope and lands with Phases 2 and 6; D23's port and its host backend are MVP scope (they
+amend the workspace model of Phases 3–6), while D23's sandbox backends and D24 are post-MVP, designed and unbuilt.
 
 ## The loop decisions (D1–D6, settled and built in v2)
 
@@ -50,6 +51,16 @@ No model mediates any workflow verb. The composition root owns exactly two mecha
 - One `planId` = one job lifecycle. Re-runs go through the `retry` signal on the existing JobTask (a journaled gate decision); a genuinely changed plan is a new `planId`. `PlanDoc[planId].jobTaskId` stays a stable index with no uniqueness bookkeeping.
 - Plan-*drafting* assistance (a plan-mode conversation) is a future client of `commitPlan`, never a replacement for it.
 
+**Amendment (December 2026): the job is a background anchor.** `commitPlan` creates the `JobTask` with
+`background: true`. Engine facts: background is legal only for conversation-owned tasks (children are engine-forced
+non-background) and removes the task from the root conversation's abort traversal and idle waits — while
+`harness.abortTask(jobTaskId)`, which is exactly what `abortJob`/`cancelPlan` call, still reaches the job and
+cascades through its whole ordinary subtree (job → phase → conversation → checks, rule 5/11). The effect: the main
+conversation's lifecycle never kills a job; the verbs remain the only way to end one, and
+`Conversation.abort({ background: true })` stays the deliberate host-side kill-everything escape hatch. Guard rule 11
+reshapes to: `background: true` appears exactly once in the system — the controller's `commitPlan` `createTask` of
+`espec.job` — and nowhere else.
+
 ### D4 — State: session-scoped doc families + explicit gate receipts (settled)
 
 | Doc | Scope | Key | Sole writer | Contains |
@@ -80,6 +91,12 @@ Rule: **a check is a child task iff its result is gate evidence; otherwise it is
 - GREEN's self-verification loop uses progress checks freely (the agent iterating against `run_tests`, `replay: "safe"`) — GREEN's authoritative gate is PROVE, not its own loop.
 - Progress checks: idempotent, keyed by attempt, safe to re-run on resume.
 - Mechanics: check tasks attach to the phase conversation (`TaskOptions.conversationId` = the GREEN conversation) so `runtime.env()` resolves the job's worktree via the SandboxDoc env callback — checks run in the sandbox, never on the host.
+
+**Amendment (December 2026, with D23): PROVE owns its conversation.** The two-worktree job model splits RED's `/spec`
+from GREEN's `/src`, so PROVE must verify the union. `ProveTask` therefore creates its own task-owned conversation
+whose `SandboxDoc` references the backend's union workspace, and its checks are conversation-owned in PROVE's
+conversation — replacing the earlier "checks attach to the GREEN conversation" mechanics, which assumed one shared
+worktree. The abort cascade is unchanged in shape: job → PROVE → its conversation → its checks.
 
 ## The project-side decisions (D7–D21, settled — designed, unbuilt)
 
@@ -149,6 +166,133 @@ The phase-boundary pipeline: RED settles → the composition reaper exports `/sp
 
 A composition-owned observer over committed phase receipts: when a phase settles (including a needs-human park), it exports evidence and closes the workspace — between commits, idempotent by workspace key, keyed by phase so intra-phase retries keep the workspace. It replays committed docs on host open/recovery, reaping anything whose phase settled while the host was down; the cloud TTL (`15s–24h`, `on-timeout: delete`) is the unconditional backstop. It is an observer rather than a workflow task because a teardown task would be a third sanctioned external-effect exception; the intent (phase settled) is already committed by the workflow, and the effect is machine-level, like env provisioning.
 
+## The verification decisions (D22, settled — designed, unbuilt, MVP scope)
+
+### D22 — TLA+ mechanism specs for the gate machine and promote; lockstep and mutation discipline (settled — designed, unbuilt)
+
+Two crash-critical mechanisms carry plain-TLA+ specs, exhaustively model-checked with TLC. Adopted from the
+pi-durable-bot ("Pots") precedent, where a spec of exactly this shape found a real bug before shipping: a crash
+between taking a wake and journaling its decision produced a different wake ID on restart, and the engine admitted a
+second submission — an interleaving the drill suite sampled but did not prove. espec's equivalent hazards — gate
+receipts under verb/crash interleavings, and the promote effect sandwich — are today drill-tested (design doc
+§10.2) and sampled, not proven.
+
+- **`spec/Gates.tla`** (lands with Phase 2, when the mechanism exists): the gate machine — gate sleep on derived
+  keys, duplicate delivery, the re-opened gate's entry counting, the needs-human park, deadline expiry routing,
+  and `CrashAndRestart`. Invariants in the Pots shape: one receipt per key, the entry counter never regresses, a
+  consumed signal cannot wake a second sleep; liveness: an admitted decision eventually routes.
+- **`spec/Promote.tla`** (lands with Phase 6): the promote effect sandwich in the Pots `Outbox.tla` shape — the
+  memo → effect → receipt program counter, `CrashAndRestart` in every window, and read-only verification
+  (`merge-base --is-ancestor`) as the `findSent` analog. Invariants: no second merge after a landed effect, a
+  receipt only after a completed effect, divergence fails closed.
+- **Lockstep** (the `AGENTS.md` amendment, same change): a change to a modeled mechanism — the wake router, the
+  park helpers, gate key derivation, promote recovery — changes its spec in the same change, and the TLC run is part
+  of that change's verification. The spec lands with the first code, not after — the same timing rule as the guards.
+- **Mutation validation on introduction**: each spec is once deliberately broken (duplicate delivery accepted; the
+  entry counted from an uncommitted read; a re-merge without verification) and TLC must fail — the same discipline
+  the guard suite applies to its negative samples.
+- **Honest boundaries in each spec header**, in the Pots convention (their Outbox header names exactly which
+  platforms cannot be exactly-once): `Gates.tla` does not model the agents or conversation mechanics;
+  `Promote.tla` does not model git's own failures, only our windows around it.
+- **Tooling**: `scripts/tlc.ts` in the Pots shape — Java 11+, `tla2tools.jar` at `$TLA2TOOLS` or `.tla/`, one TLC
+  run per `spec/*.cfg` with `-workers auto`, wired as `pnpm tla`. TLC is **not** part of `pnpm test`: no phase exit
+  bar changes; CI runs it where a JDK exists. State spaces stay small by construction (bounded constants,
+  `CHECK_DEADLOCK FALSE`) — the Pots range is hundreds to low millions of states.
+- **Property-test mirror**: where a spec invariant is a pure function of committed facts (key derivation, digest
+  determinism, the deadline memo's first-write-wins), the ordinary `node --test` suite asserts it. Adopt
+  `fast-check` as an exact-pinned devDependency only when the first such property test lands, never as a standing
+  requirement.
+- **Explicitly not adopted from Pots**: `background: true` children (their child agents are deliberately outside
+  abort cascades; ours is load-bearing — rule 11, reshaped by the D3 amendment so the job itself is the one
+  background anchor and nothing below it is background); the absence of `migrate` functions (their hand-coded
+  old-checkpoint compatibility is the trap Z7 exists to avoid); the built-ins-only durable surface (two tasks and
+  one doc family cannot express a spec-gated loop); the long-lived root conversation (D1 rules).
+- **Relation to D17**: D17's "formal methods (TLA+/Kani) are opt-in for protocol invariants" governs what the kit
+  recommends to *user projects*; D22 is about espec's own mechanisms and changes nothing in D17.
+
+Rationale:
+- The duplicate-signal storm drill samples one interleaving out of many; TLC exhausts all of them at this state
+  machine's size. The Pots wake bug is the existence proof that this hazard class hides in interleavings drills miss.
+- Promote is the one external effect where "crash-safe by first-write-wins memo" is a claim about every crash
+  window — exactly what a program-counter spec states, and what R-10.2's real-kill drill samples.
+
+## The workspace and landing decisions (D23–D24, settled — the port and host backend are MVP scope; the sandbox backends and runner-mode are designed, unbuilt)
+
+### D23 — The job backend port: one per-job backend for workspaces, landing, and recovery mode (settled — port and host backend are MVP scope)
+
+One backend per job, selected at `commitPlan` (default `host`) and frozen into the `JobTask` input with the derived
+branch and declared target — never re-chosen mid-job. The backend owns every job-level external effect except
+checks: workspace provisioning, env resolution, the landing, read-only verification, teardown. Git appears in exactly
+one file: `composition/backend-git.ts`, the host backend's implementation. The `JobBackend` interface is state
+vocabulary (`state/backend.ts`); workflow task definitions are factories parameterized by it, assembled by the
+composition registry (a downward import); `workflow/promote.ts` keeps only the durable sandwich — memo key →
+`backend.land(spec)` → receipt, verify-by-read on resume, `effectStatus` in the abort handler — and `reconcile.ts`
+calls `backend.verify` and stays the sole `ReconciliationEvent` writer. Guard rules 5 and 6 reshape accordingly. The
+D22 `Promote.tla` spec is unchanged: it models the sandwich and the crash windows, which are backend-agnostic by
+construction.
+
+The job workspace model: `prepareJob` provisions a fresh feature branch (name deterministic from `planId`) and two
+worktrees at the job's base commit — git refuses two worktrees on one branch, so both sit detached at the base; RED
+is scoped to the project's `/spec`, GREEN to its `/src` — plus the union view PROVE's checks run against (the host
+backend materializes a third checkout with both diffs applied). On the host backend the "mounts" are D13's T0
+tool-level path scoping (`ScopedExecutionEnv`); on sandbox backends they are real mounts. Landing applies each
+worktree's diff to the feature branch in `/spec`-then-`/src` order, then merges the branch to the declared target —
+conflict-free by construction, which is the point of the separation: D9's `/spec` boundary and D13's T0 scoping made
+physical, and the landing trivially safe.
+
+The backend contract (D13's semantics lifted to job level): `prepareJob(spec)` idempotent by job workspace key,
+reattach by name plus content check, fail closed on mismatch; `envFor(ref)`; `land(spec)`; `verify(spec)`, read-only;
+`close(ref)`. Recovery mode is **declared by the backend** and follows agent placement, not file placement:
+
+| backend | execution env | agent placement | recovery | status |
+|---|---|---|---|---|
+| `host` | host worktrees, path-scoped (T0) | host-driven | clean (R-3.5 rules: attempt charged, park, fork + reattach) | **MVP** |
+| `sbx` | local microVM, `/spec` + `/src` mounts | host-driven via `pi-env` (D20) | clean — the sandbox persists across host death; fork + reattach by name | designed, unbuilt |
+| `sbx-detached` | local microVM, mounts | detached runner | runner-mode (D24) | designed, unbuilt |
+| `remote` | cloud microVM, `sbx --cloud cp` in/out | detached runner | runner-mode (D24) + branch-as-boundary | designed, unbuilt |
+
+`sbx-detached` deserves its honest note: it buys no local capability the host-driven `sbx` shape lacks; its value is
+**parity** — the runner-mode recovery path exercised locally, before the remote tier depends on it.
+
+Remote durability: the branch is the work boundary (D18/D19) — the detached runner pushes its worktree to the job
+branch and espec awaits the push; the sandbox and its copy-out are never load-bearing for durability, which turns
+the D21 TTL into hygiene rather than a correctness hazard. The runner needs model credentials inside the sandbox
+(`sbx settings` is the seam; the pi-durable-bot precedent recorded a similar secret-masking gap — carry the
+annotation).
+
+Rationale:
+- Two worktrees make the RED/GREEN boundary physical and the landing conflict-free by construction — the boundary
+  stops being a convention GREEN could blur and becomes something the backend enforces.
+- The port is the env-callback pattern applied to the last remaining effect in a generic zone; D13 already promised
+  "the harness speaks a backend-neutral contract and never sees the row it runs in" — D23 is that contract's concrete
+  shape, and D18's remote tier needs it anyway.
+- One recovery rule (agent placement) replaces per-backend ad-hoc reasoning, and it kills a tempting future mistake:
+  a local detached runner for CPU isolation buys runner-mode complexity and gains nothing the host shape does not
+  already provide — except deliberate parity.
+
+### D24 — Runner-mode phase admission for detached agents (settled — designed, unbuilt, post-MVP)
+
+Applies when the backend's agent placement is detached (`sbx-detached`, `remote`). The phase admission changes shape:
+the `brief` commit memoizes a launch id (first-write-wins) and launches the detached runner instead of admitting a
+submission; the phase parks on a typed `PhaseReported` signal keyed by `(planId, phase, attempt)`; the runner
+reports to the owning host's inbound edge — signals are the engine's only inbound edge, the pi-durable webhook-wait
+pattern — and the host handler delivers the signal. A parked sleep is durable: a host death while the runner works is
+recovered by the park resuming, still sleeping on the same key, and the runner's (retrying) report waking it.
+
+Recovery by probe, not relaunch: a rerun finds the memoized launch id and probes read-only — is the runner alive, did
+it write its result, did it push the branch? — before any relaunch. This is the promote pattern verbatim (memo →
+effect → receipt) with the probe as the `findSent` analog from the pi-durable-bot outbox. The runner pushes its
+worktree to the job branch (branch as the durable boundary), so copy-out and sandbox deletion are hygiene, not
+correctness.
+
+Honest limits to carry:
+- An abort of the phase cannot kill the detached process — the cascade aborts the task, not the OS process; a backend
+  `stop()` is D21 reaper territory.
+- A crash between the runner's report and the signal commit is recovered by the runner's report retry or the probe on
+  rerun — the same `landed-unreceipted` window promote already carries.
+- The MVP is unchanged: host-driven phases never create the orphan. But the phase admission goes through one helper
+  (never inline submission code), so runner-mode is a later admission mode, not a rewrite.
+
 **Honest annotations the design must carry.**
 
 - RED/GREEN separation is an architectural bet, not an established result. No published ablation isolates a dedicated test-authoring agent as the win; HarnessTax (December 2026: harness choice moves cost more than success; Pi's four-tool set sits on the Pareto frontier; subagents cost 3× with no gain) supports the shape without proving it. Plan an ablation: a job mode where one conversation does both, measured by the same PROVE evidence.
@@ -158,3 +302,5 @@ A composition-owned observer over committed phase receipts: when a phase settles
 - NIST CAISI: passing tests ≠ intent — an agent passed by commenting out an in-code assertion. The human spec gate stays load-bearing forever.
 - Docker's cloud API is explicitly experimental: no completion webhooks (polling plus idempotency keys), no published regions, default quotas (10 concurrent); GitHub's gh-aw retired the docker-sbx runtime. The cloud adapter must stay swappable behind the port (E2B and Daytona are drop-in alternatives).
 - Cloudflare containers are GA but `durable_object` scheduling and snapshots are public beta; the legacy `Container`/`Sandbox` classes end 2026-12-31 (use `ctx.container`); DO alarms are at-least-once, made safe by keyed idempotent signals.
+- **The mechanism specs (D22) prove the machine's interleavings, never the agents' behavior.** `Gates.tla` and `Promote.tla` say nothing about RED/GREEN output quality; the human spec gate stays load-bearing, and the drills remain the acceptance bar.
+- **Recovery mode follows agent placement, not file placement (D23).** Host-driven agents over remote-looking sandboxes still recover cleanly; only detached runners need D24's await machinery — and `sbx-detached` exists for parity with the remote tier, not for any local need.

@@ -9,7 +9,9 @@ are not here (see Out of scope).
 **Precedence.** `docs/DESIGN_FROM_ZERO.md` is authoritative. Where this plan and the design doc could drift — names,
 signal keys, commit contents, zone boundaries, deadlines, digest, reconciliation — the design doc wins and this file
 is corrected in the same change. `AGENTS.md` is authoritative on ownership and file shape. The v2 coverage bar is
-the table at the end of this file (the v2 suite survives at tag `v2-final`), and
+the table at the end of this file (the v2 suite survives at tag `v2-final`, which a builder should consult only if a
+row of that table needs more detail than this plan and `docs/DESIGN_FROM_ZERO.md` already give — not as a source to
+reach for while building, since the rebuild is clean-room and v2 is history, not a pattern to copy), and
 `docs/research/pi-durable/09-examples-32-47.md` is the recipe source.
 
 ## How to read a phase
@@ -21,6 +23,8 @@ the table at the end of this file (the v2 suite survives at tag `v2-final`), and
   `node:assert/strict`, `BACKGROUND_CONTEXT`, a scripted faux model, and observation through the Harness
   (`observeTaskGraph`, `snapshot`, `entries`) rather than sleeps. Helpers live in `tests/helpers/` and are
   deliberately reachable by tests only.
+- The TLA+ mechanism specs (D22) change in the same change as the mechanism they model; TLC (`pnpm tla`, Java 11+)
+  is not part of a phase's exit bar — it is the spec's own verification, run where a JDK exists.
 - **Guard timing (deviates from a single Phase-9 guard drop; forced by AGENTS.md).** AGENTS.md requires the guard
   for a boundary in the same change as the first code that crosses it. So each phase adds its assertion(s) to
   `tests/guards/architecture.test.ts`; Phase 9 completes the suite (import allowlists, comments, line ceiling,
@@ -84,7 +88,7 @@ tokens with derived keys, and the five entry tokens. Pure vocabulary — no task
 **Requirements.**
 - **R-1.1** The four families declare exactly the design doc §5 kind/scope/key: `PlanDoc`/`JobDoc`/`ProofDoc` are session families keyed by `planId`; `SandboxDoc` is conversation-scoped with `latest` and `fork: "current"`.
 - **R-1.2** Every family declares `checkpointWhen`; the test asserts presence on all four and that each returns a boolean for a sample value (the predicate is pure — no reads, no clock).
-- **R-1.3** `PlanSeed` validates `PlanContent`: required non-empty `summary`; ≥1 step, each with `action` (and optional `files`); optional `capture` whose `command` is non-empty when present (omitted ⇒ RED fails closed); optional `prove[]` entries with `name`, non-empty `command`, and `mode` ∈ `failFast` | `allSettled` (default `allSettled`; omitted suite ⇒ PROVE re-runs capture); optional `workspace` (omitted ⇒ the env callback fails closed); unknown fields rejected. `PlanContent` is exported from this module.
+- **R-1.3** `PlanSeed` validates `PlanContent`: required non-empty `summary`; ≥1 step, each with `action` (and optional `files`); optional `capture` whose `command` is non-empty when present (omitted ⇒ RED fails closed); optional `prove[]` entries with `name`, non-empty `command`, and `mode` ∈ `failFast` | `allSettled` (default `allSettled`; omitted suite ⇒ PROVE re-runs capture); optional `workspace { backend?: "host", target }` — the backend selection frozen into the `JobTask` input at admission (default `host`; the sandbox backends are post-MVP vocabulary the seed accepts but the MVP refuses), `target` names the landing target, and the job branch is derived deterministically from `planId`; omitted ⇒ the host backend fails closed at landing and the env callback resolves nothing; unknown fields rejected. `PlanContent` is exported from this module.
 - **R-1.4** `planSignalKey(planId)` and `attemptSignalKey(planId, n)` are pure (same inputs ⇒ same key; no clock, no randomness), contain the planId, distinguish distinct planIds and distinct `n`, and satisfy `attemptSignalKey(planId, 1) === planSignalKey(planId)`. No other file in `src/` concatenates a gate key.
 - **R-1.5** The five signals declare `espec.*` names, `version: 1`, and payloads exactly as §5: `StartRequest {by, at}`; `SpecApproval {approved, note?, planDigest}` (**`planDigest` required**); `PromoteRequest {by}`; `RetryRequest {scope: "red" | "green" | "prove"}`; `HumanIntervention {instruction}`.
 - **R-1.6** Entries: `GateDecision` requires `planId`, `verb` (the nine verb names), `key`, `payload`, `planDigest`; `ReconciliationEvent` requires `planId`, `kind` ∈ `consistent | landed-unreceipted | target-diverged | unknown`, `targetHead`, optional `receiptTip`/`sourceTip`, `at`; `ToolAudit` carries tool name, verbatim arguments, outcome, `at`.
@@ -117,6 +121,10 @@ not exist yet.
 - `src/workflow/checks/skeleton.ts` — intent → effect → outcome sandwich, memoized effect key, streamed output counter.
 - `src/workflow/checks/index.ts`, `src/workflow/index.ts` — barrels.
 - `tests/helpers/plan.ts` — the test-local `commitPlan` commit the controller will own in Phase 7 (documented as test-only, mirrors v2).
+- `spec/Gates.tla`, `spec/Gates.cfg` — the gate-machine mechanism spec (D22): gate sleep on derived keys,
+  duplicate delivery, re-opened-gate entry counting, the needs-human park, deadline expiry, `CrashAndRestart`.
+- `scripts/tlc.ts` — `pnpm tla`: one TLC run per `spec/*.cfg` (Java 11+, `tla2tools.jar` at `$TLA2TOOLS` or
+  `.tla/`); excluded from `pnpm test`.
 
 **Requirements.**
 - **R-2.1** `JobTask` declares `version: 1`, `initial: () => ({ phase: "plan-gate" })`, and exactly the eight checkpoint phases (`plan-gate`, `red`, `spec-gate`, `green`, `prove`, `promote-gate`, `promote`, `needs-human`); `terminal` is an outcome, not a phase. Every gate sleep and every park commits through `gateSleep`/`parkForHuman` — no other workflow sleeping state carries `signals` (guard rule 9).
@@ -127,7 +135,12 @@ not exist yet.
 - **R-2.6** Wake routing: a `signal` wake reads `runtime.readSignal`; a gate whose answer is absent, or whose state is `{ kind: "expired" }`, or whose `task.state.wake.reason === "expired"`, parks in `needs-human` with reason `expired`; a retry wake routes to `routedCheckpoint(scope)` and spends the next attempt; a human wake routes to the park's `from`. A re-opened gate takes `entry + 1`.
 - **R-2.7** The check skeleton exposes `commandCheck({ key, input, probe })`: the intent commit stores the effect key, the effect runs only after the intent commit returns, and the outcome commit stores `{ passed, exit, outputRef? }`; the key is a pure function of `(planId, checkName, attempt)`.
 - **R-2.8** `JobDoc` is written only by `job.ts` and its in-zone helpers (`phase-runs.ts`, `needs-human.ts`) — guard rule 2's assertion for this family lands here.
-- **R-2.9** No task or conversation-owned check is created with `background: true`: the engine excludes background tasks from ordinary abort cascades and conversation aborts, which would silently break the job → phase → conversation → checks cascade rule 5 depends on (design doc §3). Guard rule 11 asserts the absence.
+- **R-2.9** `background: true` appears exactly once in the system — the controller's `commitPlan` `createTask` of `espec.job` (R-7.2), the sanctioned anchor detaching the job tree from the root conversation's lifecycle; no phase, check, or any other creation is background (the engine forbids background children outright, and conversation-owned checks must cascade). Guard rule 11 asserts exactly that shape.
+- **R-2.10** `spec/Gates.tla` (D22) models the gate machine — committed receipts, the entry counter, the park
+  round, the deadline as state; delivery, expiry, retry routing, and `CrashAndRestart` as actions — with
+  invariants one-receipt-per-key, entry monotonicity, no second wake from a consumed signal, and liveness for an
+  admitted decision. The header names its unmodelled parts and the code methods it mirrors; the spec is
+  mutation-validated on introduction (a broken variant must fail TLC). TLC is not part of `pnpm test`.
 
 **Acceptance** (`tests/workflow-loop.test.ts`, `tests/deadline.test.ts`, `tests/checks.test.ts`).
 - given a hand-admitted plan, when `StartRequest` is delivered on the plan key, then RED is spawned and joined on its journaled outcome and the spec gate sleeps on the same key.
@@ -138,8 +151,10 @@ not exist yet.
 - given the same park invoked twice (or a registry publication), when the phase runs again, then the committed `until` is unchanged.
 - given no `gateTimeoutMs`, when the job parks, then `harness.wake(taskId)` is `active: false` with no `at`.
 - given the skeleton key for one attempt, when derived twice, then equal; another attempt differs.
+- given the Gates spec, when TLC runs (`pnpm tla`), then every `spec/*.cfg` reports ok; given the deliberately
+  broken variant, then TLC fails.
 
-**Exit.** `pnpm test` green. Guard assertions for rules 1 (task definitions, `espec.` names, `version` + `migrate`), 2 (JobDoc writers), 5 (no external command outside `checks/` and the two sanctioned sites), 9 (park helpers), and 11 (no `background: true`) land in this phase.
+**Exit.** `pnpm test` green. Guard assertions for rules 1 (task definitions, `espec.` names, `version` + `migrate`), 2 (JobDoc writers), 5 (no external command outside `checks/` and the two sanctioned sites), 9 (park helpers), and 11 (exactly one `background: true`, the `espec.job` anchor) land in this phase. The Gates spec's TLC run reports ok (Java 11+; not part of `pnpm test`).
 **Depends on.** Phase 1.
 
 ---
@@ -155,13 +170,16 @@ conversation-owned in that conversation. The attempt budget and the fork-on-retr
 - `src/context/role-pack-red.ts` — audited `read`/`write`/`edit` + `run_tests`.
 - `src/context/audit.ts` — `wrapTool` journalling `ToolAudit` in the phase conversation + the `beforeTool` boundary hook.
 - `src/context/run-tests.ts` — `replay: "safe"` tool: no `command` argument, runs the plan's capture command, fails closed.
-- `src/workflow/red.ts` — real v1 body (`brief → prompt → answer`), attempt budget, fork.
+- `src/state/backend.ts` — the `JobBackend` port interface (D23): `prepareJob`/`envFor`/`land`/`verify`/`close` types; pure vocabulary.
+- `src/composition/backend-git.ts` — the host backend (D23): `prepareJob` (feature branch + RED/GREEN worktrees detached at the base commit + union view), `envFor` (T0-scoped `ExecutionEnv` per ref); `land`/`verify` arrive in Phase 6. The only file that invokes git.
+- `src/workflow/red.ts` — real v1 body (`brief → prepare → prompt → answer`), attempt budget, fork; assembled through the backend factory (D23).
 - `src/workflow/checks/capture.ts` — `espec.check.capture`: RED's evidence judgement on the skeleton.
 - `src/context/index.ts`, `src/workflow/checks/index.ts` — barrels updated.
 - `tests/helpers/tool.ts` — a recording tool-call helper for the faux model.
 
 **Requirements.**
 - **R-3.1** RED's `brief` commit creates the attempt conversation (`tx.createConversation({ ownership: { kind: "task", taskId: redTaskId } })`), configures it with `createEspecContext(planId)` + `RedRolePack` + instructions, and writes `SandboxDoc` **only** when the conversation is fresh; a retry forks this task's own latest conversation at its latest entry and writes no `SandboxDoc` (`fork: "current"` keeps the workspace).
+- **R-3.1a** RED's `brief` calls `backend.prepareJob` between commits (idempotent by job workspace key; a rerun reattaches by name plus content check and fails closed on mismatch) and writes the returned `/spec` worktree ref into its `SandboxDoc`; RED's tools operate through the backend's T0-scoped env, confined to `/spec`. The retry-fork rule (R-3.1) is unchanged: a fork keeps the same ref.
 - **R-3.2** The prompt admission uses `requestId = espec.red:${planId}:${attempt}` and `notify: { taskId, key: attemptSignalKey(planId, attempt) }`, then commits `{ status: "sleeping", signals: [SubmissionSettled.key(key)] }` and holds no invocation.
 - **R-3.3** The question is deterministic structured text built from `(planId, attempt, startAttempt, feedback)` and the sections; no conversation history is inherited into a fresh conversation, and the sections render byte-identically for the same committed documents.
 - **R-3.4** On the settled answer, RED spawns `CaptureTask` with `{ ownership: { kind: "conversation" }, conversationId: <phase conversation> }` in the same commit as its checkpoint, then joins `allSettled`; the capture command is the plan's `capture.command`, never a model argument.
@@ -170,6 +188,7 @@ conversation-owned in that conversation. The attempt budget and the fork-on-retr
 
 **Acceptance** (`tests/red-slice.test.ts`, `tests/run-tests.test.ts`).
 - given an admitted plan, when RED runs, then the fresh conversation's prompt contains the committed plan summary and its first tool call is audited into that conversation, and the capture outcome is journaled before the job reaches `spec-gate`.
+- given a fresh job, when RED's brief runs, then the branch and both worktrees exist at the job's base commit, RED's `SandboxDoc` names the `/spec` worktree, and a write outside `/spec` fails with `permission_denied`.
 - given a settle with no assistant text, when RED wakes, then it does not retry and the job parks with reason `failed`.
 - given a capture that reports a passing suite, when RED wakes, then attempt 2 runs in a fork of attempt 1's conversation, the fork's `SandboxDoc` resolves the same workspace, and exactly one `SandboxDoc` exists for the phase.
 - given a budget-exhausting capture, when the budget is spent, then the job parks with reason `budget`.
@@ -183,7 +202,7 @@ conversation-owned in that conversation. The attempt budget and the fork-on-retr
 ## Phase 4 — GREEN slice
 
 **Goal.** The mirror phase: GREEN works from the frozen approved plan with audited coding tools and `run_tests`
-progress calls, hands its conversation to PROVE, retries in a fork that keeps the workspace, and parks on budget.
+progress calls, hands its `/src` worktree to PROVE, retries in a fork that keeps the workspace, and parks on budget.
 
 **Files.**
 - `src/context/role-pack-green.ts` — coding tools + the same audit wraps.
@@ -192,9 +211,10 @@ progress calls, hands its conversation to PROVE, retries in a fork that keeps th
 
 **Requirements.**
 - **R-4.1** GREEN's `brief` uses the same fresh-conversation/fork rule as RED (writing `SandboxDoc` only on a fresh conversation), with `GreenRolePack`, and resolves its plan through `activePlan()` so a post-approval `amendPlan` cannot change a running job's instructions.
+- **R-4.1a** GREEN's `brief` calls `backend.prepareJob` (idempotent — the same job workspace; reattach) and writes the returned `/src` worktree ref into its `SandboxDoc`; GREEN's tools are confined to `/src`. A supervisor re-entry (D2) passes GREEN its own worktree ref; a retry-fork keeps it.
 - **R-4.2** GREEN's progress checks are `run_tests` capability calls inside its conversation (rule 5: progress checks are capability calls); no evidence check child is spawned.
 - **R-4.3** The submission uses `requestId = espec.green:${planId}:${attempt}` + `notify` on `attemptSignalKey(planId, attempt)` and sleeps on `SubmissionSettled`.
-- **R-4.4** The terminal receipt hands the supervisor the phase conversation id and requestId for `JobDoc.runs`; the supervisor closes the run in the advancing commit and spawns PROVE with that `conversationId`.
+- **R-4.4** The terminal receipt hands the supervisor the phase conversation id and requestId for `JobDoc.runs`; the supervisor closes the run in the advancing commit and spawns PROVE, which creates its own task-owned conversation over the union view (R-5.1a).
 - **R-4.5** An unanswered attempt retries in a fork that keeps the same `SandboxDoc`; an exhausted budget parks the job with reason `budget`.
 
 **Acceptance** (`tests/green-slice.test.ts`).
@@ -210,18 +230,20 @@ progress calls, hands its conversation to PROVE, retries in a fork that keeps th
 
 ## Phase 5 — PROVE
 
-**Goal.** Mechanical verification: `ProveTask` creates conversation-owned command checks in GREEN's conversation (so
-`runtime.env()` resolves the worktree), sequences `failFast` one `allSettled` wait at a time and independent
-evidence as one wait, writes the `ProofDoc` verdict, and parks a failed proof with its evidence by reference.
+**Goal.** Mechanical verification: `ProveTask` creates its own task-owned conversation over the union view (so
+`runtime.env()` resolves both worktrees), spawns conversation-owned command checks in it, sequences `failFast` one
+`allSettled` wait at a time and independent evidence as one wait, writes the `ProofDoc` verdict, and parks a failed
+proof with its evidence by reference.
 
 **Files.**
-- `src/workflow/prove.ts` — real v1 body: suite → per-step composition → verdict; sole `ProofDoc` writer.
+- `src/workflow/prove.ts` — real v1 body: own task-owned conversation over the union view → suite → per-step composition → verdict; sole `ProofDoc` writer.
 - `src/workflow/checks/command.ts` — `espec.check.command` v1: `runtime.env()` → command → `{ passed, exit, outputRef? }`.
-- `tests/helpers/git.ts` — real repository/worktree fixture (repo, `main`, feature worktree).
+- `tests/helpers/git.ts` — real repository fixture: repo, `main`, the job's base commit, RED `/spec` and GREEN `/src` worktrees (detached at base), and the union view (D23).
 - `src/workflow/checks/index.ts`, `src/workflow/index.ts` — barrels updated.
 
 **Requirements.**
-- **R-5.1** Each evidence check is created with `ownership: { kind: "conversation" }` and `conversationId` = GREEN's registered conversation, in the same commit as the checkpoint that waits for it; a check's abort cascades job → GREEN → its conversation → its checks.
+- **R-5.1** Each evidence check is created with `ownership: { kind: "conversation" }` and `conversationId` = PROVE's own conversation (R-5.1a — the union view replaces the single-worktree env; amends ledger D6), in the same commit as the checkpoint that waits for it; a check's abort cascades job → PROVE → its conversation → its checks.
+- **R-5.1a** `ProveTask` creates its own task-owned conversation, calls `backend.prepareJob` (idempotent; returns the union view), and writes its ref into that conversation's `SandboxDoc`; every evidence check is conversation-owned in PROVE's conversation, so `runtime.env()` resolves the union (both worktrees applied) — the checks verify exactly what the landing will produce. The abort cascade is job → PROVE → its conversation → its checks.
 - **R-5.2** `failFast` groups run one `allSettled` wait at a time, in plan order, skipping the remaining checks on the first `passed: false`; the `allSettled` group runs as one wait and accumulates every outcome. `policy: "failFast"` is never used (ownership constraint (a)).
 - **R-5.3** A failed check is a **completed** task with `passed: false` plus exit/output — never a failed task outcome (failure-as-evidence, example 32).
 - **R-5.4** The `ProofDoc` (per-check outcomes for the attempt, `verdict`, `at`) is written in the commit that settles the attempt; the supervisor records the proof receipt in the advancing commit and parks a failed proof with reason `failed`, referencing the journaled outcomes.
@@ -229,7 +251,7 @@ evidence as one wait, writes the `ProofDoc` verdict, and parks a failed proof wi
 - **R-5.6** A failed proof retried from the park re-enters PROVE as a new attempt (a new `ProofDoc` attempt, prior outcomes preserved), and a passing proof advances to `promote-gate`.
 
 **Acceptance** (`tests/prove.test.ts`, real commands and real git).
-- given a worktree where GREEN wrote code, when PROVE runs, then its checks execute in the worktree, `ProofDoc.verdict = "passed"`, and the job sleeps at `promote-gate`.
+- given a worktree where GREEN wrote code, when PROVE runs, then its checks execute in the union workspace (both worktrees applied), `ProofDoc.verdict = "passed"`, and the job sleeps at `promote-gate`.
 - given a failing check, when PROVE settles, then the job parks with reason `failed` and the park receipt references the journaled `ProofDoc` outcomes.
 - given a `failFast` group whose first check fails, when PROVE runs, then later group members are never created and the `allSettled` group still records every outcome.
 - given a failed proof, when `RetryRequest { scope: "prove" }` is delivered, then attempt 2 writes a second attempt's outcomes and a passing verdict advances.
@@ -241,32 +263,40 @@ evidence as one wait, writes the `ProofDoc` verdict, and parks a failed proof wi
 
 ## Phase 6 — PROMOTE and reconciliation
 
-**Goal.** The one external effect: `PromoteTask` memoizes its effect key before running git, verifies with reads on
-resume instead of re-merging, verifies the same way in its abort handler (settling `aborted` with `effectStatus`),
-fails closed on a diverged target, and mints a receipt only when it completes. Then the Z4 observer: read-only git
-probes that surface divergence as one `ReconciliationEvent` and never auto-fix.
+**Goal.** The one external effect: `PromoteTask` memoizes its effect key before calling `backend.land`, verifies
+through `backend.verify` on resume instead of re-merging, verifies the same way in its abort handler (settling
+`aborted` with `effectStatus`), fails closed on a diverged target, and mints a receipt only when it completes. Then
+the Z4 observer: read-only `backend.verify` probes that surface divergence as one `ReconciliationEvent` and never
+auto-fix.
 
 **Files.**
-- `src/workflow/promote.ts` — real v1 body: effect key → effect → receipt; conversation-owned in GREEN's conversation; abort handler verifies read-only and settles `{ effectStatus }`.
+- `src/workflow/promote.ts` — real v1 body: effect key → `backend.land` → receipt; task-owned conversation; abort handler calls `backend.verify` and settles `{ effectStatus }` (the sandwich is workflow's, the git is composition's).
+- `src/composition/backend-git.ts` — grows `land` (apply both worktree diffs to the branch in `/spec`-then-`/src` order, merge to the target) and `verify` (read-only probes: `rev-parse`, `merge-base --is-ancestor`); the only git in the tree (D23).
 - `src/workflow/job.ts` — reads the joined promote outcome: a `landed`/`unknown` abort commits the divergence record with the job's terminal commit.
 - `src/state/job.ts` — the `JobDoc` type gains the optional divergence record beside the promotion receipt (the family itself is Phase 1's).
-- `src/composition/reconcile.ts` — reconciliation observer: read-only `rev-parse` / `merge-base --is-ancestor` probes → one entry + `onReport`.
+- `src/composition/reconcile.ts` — reconciliation observer: read-only `backend.verify` probes → one entry + `onReport`.
 - `src/composition/index.ts` — exports `reconcile` (not yet `openEspec`).
-- `AGENTS.md` — rule 3 amended to name the read-only reconciliation probe as the one sanctioned external read outside `workflow/`.
+- `spec/Promote.tla`, `spec/Promote.cfg` — the promote effect sandwich (D22): memo → effect → receipt as a program
+  counter, `CrashAndRestart` in every window, read-only verification as the recovery probe.
+- `AGENTS.md` — rule 3 amended to sanction the host-injected job backend's landing as the one non-check external effect (git only in `composition/backend-git.ts`, D23) and `backend.verify` as the read-only reconcile probe.
 
 **Requirements.**
-- **R-6.1** Before any git command, `PromoteTask` memoizes `espec.promote.effect` first-write-wins with `{ worktree, checkout, branch, targetBranch, base }`; the receipt memo `espec.promote.receipt` is written only after the effect completes. On resume, a present receipt settles from the memo with no git; a present effect key verifies with reads only (worktree tip, `merge-base --is-ancestor`) and re-applies only when the effect did not land. The abort handler runs the same read-only verification.
+- **R-6.1** Before calling `backend.land`, `PromoteTask` memoizes `espec.promote.effect` first-write-wins with `{ branch, red, green, target, base }`; the receipt memo `espec.promote.receipt` is written only after the effect completes. On resume, a present receipt settles from the memo with no effect; a present effect key verifies through `backend.verify` and re-applies only when the effect did not land. The abort handler runs the same verification — the same first-write-wins discipline, git now behind the port.
 - **R-6.2** A diverged target (receipt tip not an ancestor, or the target checkout is not on the recorded branch) fails closed: no force-merge, no reset, a typed failure the supervisor parks with reason `promote-unsatisfied`.
 - **R-6.3** Only a completed `PromoteTask` mints `JobDoc.promotion`; a landed merge with no receipt is never read as proof.
-- **R-6.4** `reconcile.ts` is the only file outside `workflow/` that invokes git, and only `rev-parse` and `merge-base --is-ancestor`; it runs no write and no shell.
+- **R-6.4** Git is invoked only by `composition/backend-git.ts` (D23); `reconcile.ts` calls `backend.verify` and never runs a probe itself; it runs no write and no shell.
 - **R-6.5** The target is resolved from `PlanDoc.workspace` → worktree → repository checkout, and the verdict is classified `consistent` (target head is the receipt tip or descends from it), `landed-unreceipted` (worktree tip is an ancestor of the target head with no completed receipt), `target-diverged` (receipt tip is not an ancestor), `unknown` (missing worktree, dirty repository, git unavailable).
 - **R-6.6** It appends exactly one `ReconciliationEvent` per `{ planId, targetHead }` by first reading the root's existing reconciliation entries **and** the job's committed divergence record, so the same divergence is reported once whichever path journaled it; a second pass is an idempotent no-op; it never mutates `JobDoc`/`ProofDoc` and never blocks the loop; `onReport` receives the verdict.
-- **R-6.7** Guard rule 6 (`reconcile.ts` probe allowlist + `ReconciliationEvent` sole writer) lands here with the file and the AGENTS.md amendment (P7 wires the caller).
-- **R-6.8** `PromoteTask` declares an `abort` handler that runs the same read-only verification as resume — worktree tip against `merge-base --is-ancestor` of the declared target, reads only, never a git effect — and commits `{ status: "aborted", result: { effectStatus: "landed" | "not-landed" | "unknown" } }`. It commits no waiting or sleeping state (the engine refuses those in an abort handler) and always commits a terminal outcome (returning without one faults the task). It is rerun-safe: reads plus one terminal outcome, so a crash inside the handler repeats the verification with no effect.
+- **R-6.7** Guard rule 6 (`reconcile.ts` reads only through `backend.verify` + `ReconciliationEvent` sole writer) lands here with the file and the AGENTS.md amendment (P7 wires the caller).
+- **R-6.8** `PromoteTask` declares an `abort` handler that runs the same verification as resume — `backend.verify` against the declared target, reads only, never an effect — and commits `{ status: "aborted", result: { effectStatus: "landed" | "not-landed" | "unknown" } }`. It commits no waiting or sleeping state (the engine refuses those in an abort handler) and always commits a terminal outcome (returning without one faults the task). It is rerun-safe: reads plus one terminal outcome, so a crash inside the handler repeats the verification with no effect.
 - **R-6.9** `JobTask` reads the joined outcome's `effectStatus`; `landed` or `unknown` commits the divergence record on `JobDoc` — the `ReconciliationEvent` verdict shape `{ kind, targetHead, receiptTip?, sourceTip?, at }` — in the same commit that settles the job aborted. `not-landed` commits none, and an aborted promote never mints a promotion receipt.
+- **R-6.10** `spec/Promote.tla` (D22) models the promote sandwich in the Pots `Outbox.tla` shape — no second
+  merge after a landed effect, a receipt only after a completed effect, divergence fails closed — with the same
+  lockstep, honest-header, and mutation rules as R-2.10. TLC is not part of `pnpm test`.
+- **R-6.11** The landing applies RED's `/spec` diff then GREEN's `/src` diff to the feature branch and merges to the target — conflict-free by construction (D23); a divergence between the union view PROVE verified and the landed tree is a backend contract violation, not a workflow state.
 
 **Acceptance** (`tests/promote.test.ts`, `tests/reconcile.test.ts`, real git).
-- given a clean worktree and a fast-forwardable `main`, when the promote gate receives `PromoteRequest`, then `main` advances to the worktree tip, `JobDoc.promotion` records `{ worktree, target, branch, tip, preEffectTip, at }`, and the job is terminal.
+- given clean RED/GREEN worktrees and a fast-forwardable `main`, when the promote gate receives `PromoteRequest`, then both diffs land on the feature branch in `/spec`-then-`/src` order, `main` advances to the branch merge, `JobDoc.promotion` records `{ branch, target, tip, preEffectTip, at }`, and the job is terminal.
 - given a `main` advanced elsewhere, when PROMOTE runs, then it fails closed, `main` is untouched, and the job parks with reason `promote-unsatisfied`.
 - given the crash window (effect key written, merge landed, outcome commit lost), when the task resumes, then it reads and settles without a second merge.
 - given an abort after the merge but before the outcome commit, when the abort handler runs, then the child settles `aborted` with `effectStatus: "landed"`, the job's terminal state carries the divergence record, and no promotion receipt exists.
@@ -275,9 +305,11 @@ probes that surface divergence as one `ReconciliationEvent` and never auto-fix.
 - given a divergence the abort already journaled on the job, when reconciliation runs the backstop, then it records `landed-unreceipted` once and a second pass adds no entry.
 - given a target moved by someone else, when reconciliation runs, then it records `target-diverged` and leaves `main` and the `JobDoc` unchanged; `unknown` does the same for a missing worktree.
 - given a failed proof retried and then promoted, when PROMOTE completes through the re-entered gate, then the receipt is the terminal one.
+- given the Promote spec, when TLC runs, then every `spec/*.cfg` reports ok; the deliberately broken variant fails.
 
-**Exit.** `pnpm test` green; `AGENTS.md` and guard rule 6 ship with the file.
-**Depends on.** Phase 5 (real git fixture, GREEN conversation).
+**Exit.** `pnpm test` green; `AGENTS.md` and guard rule 6 ship with the file; the Promote spec's TLC run reports ok
+(not part of `pnpm test`). Git appears only in `composition/backend-git.ts`; guard rules 5/6 assert the port (D23).
+**Depends on.** Phase 5 (real git fixture, PROVE's conversation).
 
 ---
 
@@ -293,13 +325,14 @@ live settings plus the host gate policy, telemetry pass-through, the reconciliat
 - `src/composition/plan-digest.ts` — canonical-JSON sha-256 of plan content (the one digest implementation).
 - `src/composition/settings.ts` — `createLiveSettings()` (`HarnessSettings` getter + `update(next)`) + `createHostPolicy()` (`{ gateTimeoutMs?: number }`).
 - `src/composition/environment.ts` — `SandboxDoc` → `ExecutionEnv`, or `undefined` (fail closed).
+- `src/composition/backend-git.ts` — registered per job at `commitPlan`: the backend choice from the plan's `workspace` is frozen into the `JobTask` input; the registry assembles every workflow task definition through factories parameterized by the backend (D23).
 - `src/composition/controller.ts` — the nine verbs.
 - `src/composition/main.ts` — `openEspec`: lock → SQLite → registry → contexts → `Harness.open` → root → reconcile → controller; the returned machine exposes the live `settings` holder.
 - `src/composition/index.ts` — the barrel (the client surface; errors included).
 
 **Requirements.**
 - **R-7.1** `openEspec(options)` runs the design doc §8 order exactly; nothing in the open path runs workflow code beyond installing definitions, and the first call that needs scheduling enables it.
-- **R-7.2** `commitPlan` validates the seed **before** any write, then one commit: `tx.doc(PlanDoc, planId, seed)` materialized with content + fresh `jobTaskId` + `createdAt`/`amendedAt`, `PlanEvent { committed }`, and `tx.createTask(JobTask, { planId, capture?, prove?, workspace?, gateTimeoutMs? }, { ownership: { kind: "conversation" } })`. An invalid plan throws `PlanValidationError` with zero writes; a duplicate planId throws `PlanAlreadyCommittedError` with zero writes. `amendPlan(planId, plan)` validates the same seed and commits the rewritten `PlanDoc` content plus `PlanEvent { amended }` in one commit, and refuses an unknown planId.
+- **R-7.2** `commitPlan` validates the seed **before** any write, then one commit: `tx.doc(PlanDoc, planId, seed)` materialized with content + fresh `jobTaskId` + `createdAt`/`amendedAt`, `PlanEvent { committed }`, and `tx.createTask(JobTask, { planId, capture?, prove?, workspace?, gateTimeoutMs? }, { ownership: { kind: "conversation" }, background: true })` — the one sanctioned background anchor (R-2.9), its input carrying the backend selection and the target frozen from the validated plan. An invalid plan throws `PlanValidationError` with zero writes; a duplicate planId throws `PlanAlreadyCommittedError` with zero writes. `amendPlan(planId, plan)` validates the same seed and commits the rewritten `PlanDoc` content plus `PlanEvent { amended }` in one commit, and refuses an unknown planId.
 - **R-7.3** Every gate verb validates outside the commit that the job sleeps in the phase it addresses (reading `JobDoc` with `harness.snapshot()`; composition never `tx.doc()`s a `JobDoc`) and refuses with `WrongGateError`, zero writes. `UnknownPlanError` for a planId with no `PlanDoc`.
 - **R-7.4** Signal verbs commit `tx.signal(...)` **before** the first table write, then append `GateDecision { planId, verb, key, payload, planDigest }`; `planDigest` is `plan-digest.ts` over the `PlanDoc` content read in that commit, and no other file hashes.
 - **R-7.5** Keys: `start` uses `planSignalKey(planId)`; `approve`/`promote` use `gateEntryKey(planId, nextEntry(JobDoc.gates.spec|promote))`; `retry`/`intervene` use the committed park round (`retryKey`, `humanKey`) read from the snapshot. Verbs return the engine's `SignalResult`, never a settlement.
@@ -370,17 +403,17 @@ named text assertion.
 
 **Files.**
 - `tests/guards/architecture.test.ts` — rules 1–11 as named `node:test` cases over `src/`; rules 2 and 10's import allowlist are an AST pass built on the `typescript` compiler API (already a devDependency), the rest are text assertions.
-- `AGENTS.md` — the new boundary statements finalized (reconcile read-only probes; the host gate-policy holder snapshotted into the `JobTask` input; `plan-digest.ts` as the one hasher; rule 2 names the spec-gate freeze's in-commit `PlanDoc` read).
+- `AGENTS.md` — the new boundary statements finalized (the `JobBackend` port as the only git; `reconcile.ts` reads only through `backend.verify`; the host gate-policy holder snapshotted into the `JobTask` input; `plan-digest.ts` as the one hasher; rule 2 names the spec-gate freeze's in-commit `PlanDoc` read).
 
 **Requirements.**
 - **R-9.1** Rule 1: task definitions only in `workflow/`, every name `espec.`-prefixed, every definition declares `version` and `migrate`, and a bumped version's `migrate` is not a bare cast.
 - **R-9.2** Rule 2: each doc family materialized/written only by its sanctioned files (`PlanDoc` ← controller verbs, `JobDoc` ← `job.ts`/`phase-runs.ts`/`needs-human.ts`, `ProofDoc` ← `prove.ts`, `SandboxDoc` ← the phase task creating the conversation), and the one sanctioned cross-family read — `job.ts` reading `PlanDoc` with `tx.doc` inside the freeze commit — is allowed *because the contract names it*: `AGENTS.md` rule 2 states it in this same change (the v2 guard allowed it while the v2 contract stayed silent). The rule is an AST pass, so `const j = job; j.park = …` and `const t = tx; t.doc(JobDoc, …)` are violations.
-- **R-9.3** Rules 3–7: storage/lock/`Harness.open` only in `composition/`; signals only from `controller.ts`; external commands only in `checks/` plus `run_tests` and `promote`; git probes only in `reconcile.ts` with the `rev-parse`/`merge-base` allowlist; sha-256 only in `plan-digest.ts` with every `GateDecision` write carrying a digest.
+- **R-9.3** Rules 3–7: storage/lock/`Harness.open` only in `composition/`; signals only from `controller.ts`; external commands only in `checks/` plus `run_tests`, promote calling the host-injected backend; git only in `composition/backend-git.ts`; `reconcile.ts` calls `backend.verify` and is the sole `ReconciliationEvent` writer; sha-256 only in `plan-digest.ts` with every `GateDecision` write carrying a digest.
 - **R-9.4** Rule 8: the implemented text assertion that the token `??=` appears in no `src/` file (crude, and stronger than the doc-writing set the rule needs). Rule 9: every workflow sleeping state carrying `signals` comes from `gateSleep` or `parkForHuman`.
 - **R-9.5** Rule 10: per-zone import allowlists (downward only, AST-based), within-zone imports only through barrels, every `src/` file opens with a ≥2-line intent comment, 500-line ceiling, one-heading-per-file proxy; UI imports only its own files plus two barrels.
 - **R-9.6** The suite declares `RULES = [1..11]` and one test asserts every rule id has an assertion, so a deleted rule fails the run. Each remaining text-proxy rule's top comment documents its limits (a receiver bound through a call, a dynamically built specifier) and review owns what the proxy cannot see; the two AST rules no longer rely on review for aliases.
-- **R-9.7** `AGENTS.md` names the new boundaries at the point they are enforced: `composition/reconcile.ts` is the one read-only git prober outside `workflow/` and its only effect is one `ReconciliationEvent` append; `gateTimeoutMs` lives in `composition/settings.ts` and reaches `workflow/` **only** as a `JobTask` input field, so `workflow/` never imports `composition/`; and rule 2 names the freeze's in-commit `PlanDoc` read. If a future change needs a direct read, the import allowlists must name it first.
-- **R-9.8** Rule 11: no `background: true` in any `src/` task creation (`tx.createTask` options, `harness.createTask`, hook tasks) — the abort cascade the workflow depends on is a property of the tree.
+- **R-9.7** `AGENTS.md` names the new boundaries at the point they are enforced: `composition/backend-git.ts` is the only file that invokes git and `composition/reconcile.ts` reads only through `backend.verify`, its only effect one `ReconciliationEvent` append; `gateTimeoutMs` lives in `composition/settings.ts` and reaches `workflow/` **only** as a `JobTask` input field, so `workflow/` never imports `composition/`; and rule 2 names the freeze's in-commit `PlanDoc` read. If a future change needs a direct read, the import allowlists must name it first.
+- **R-9.8** Rule 11: `background: true` appears exactly once in `src/` — the controller's `commitPlan` `createTask` of `espec.job` (R-7.2); every other creation site (`tx.createTask`, `harness.createTask`, hook tasks) is asserted background-free — the anchor is a property of admission, the cascade below it a property of the tree.
 
 **Acceptance** (`tests/guards/architecture.test.ts`).
 - given `src/`, when each rule runs, then it passes on the built tree; given a temporary fixture (or the rule's negative sample in a string), when the rule's matcher runs, then it reports the violation — each rule is exercised on both a conforming and a violating snippet; given `const j = job; j.park = …`, `const t = tx; t.doc(JobDoc, …)`, a `background: true` creation, or `(job.x ??= {})[k] = v`, when rules 2, 8, and 11 run, then each reports its violation.
@@ -409,7 +442,7 @@ death, duplicate storms, reopen, deadline expiry, and a store written under a bu
 - **R-10.4** Reopen with one live run and one parked gate: both resume from committed facts; `restartLimit` charges the crash; the parked gate's receipts and sleep key are intact; the memoized deadline does not slide.
 - **R-10.5** Deadline expiry across close/reopen: the `until` is durable on the shared injected clock, reopening does not re-arm it, and expiry routes to `needs-human` with reason `expired`.
 - **R-10.6** Seeded-store upgrade: a store seeded under a test-only **base-version** stand-in task parked exactly as v1 parks is reopened with a test-only **bumped** definition (same task name, `version` 2, a real `migrate`); the parked checkpoint converts, driving continues, and both task records end at the bumped version. The test also pins the store's schema version so a silent rollback is caught.
-- **R-10.7** Full loop on a real git repository through `openEspec`: `commitPlan → start → approve → promote` reaches the terminal receipt, and a final read proves the chain `PlanDoc → JobDoc receipts (with digests) → ProofDoc → promotion receipt → ReconciliationEvent` is internally consistent.
+- **R-10.7** Full loop on a real git repository through `openEspec`: `commitPlan → start → approve → promote` reaches the terminal receipt, and a final read proves the chain `PlanDoc → JobDoc receipts (with digests) → ProofDoc → promotion receipt → ReconciliationEvent` is internally consistent, with both worktrees landed onto the feature branch and merged to the target.
 - **R-10.8** Abort mid-promotion: an abort delivered after the merge settles the handler with `effectStatus` `landed` and the job carries the divergence record (Phase 6); an abort before the effect settles `not-landed` with none; a crash between the effect and the handler has no handler to lean on, so reconciliation's `landed-unreceipted` is the only record (the honest limit, design doc §6).
 
 **Acceptance** (`tests/drills.test.ts`, `tests/upgrade.test.ts`, `tests/e2e.test.ts`).
@@ -449,7 +482,9 @@ The v2 tree met the bar below (56 tests, 10 files). Each row names where this pl
 durable per-job fact with the memoized `until` and `expired` routing (P2/P3/P10, Z2); the reconciliation observer
 and its idempotency (P6/P10, Z4); fault drills as acceptance tests, including real `SIGKILL` windows (P10, Z5);
 `telemetry` pass-through (P7, Z6); identity `migrate` stubs plus the upgrade drill (P2/P10, Z7); the check-sandwich
-key test (P2); and the new guard rules 6–11, two of them AST-based (P6/P7/P9).
+key test (P2); and the new guard rules 6–11, two of them AST-based (P6/P7/P9); and the two TLA+ mechanism
+specs with their lockstep and mutation rules (P2/P6, D22); the job backend port with the host backend and the
+two-worktree workspace model (P3–P7, D23), and the one background anchor `espec.job` (P7, rule 11).
 
 ---
 
@@ -459,7 +494,8 @@ Nothing in `docs/DESIGN_FROM_ZERO.md` §13 is part of this plan; a change that a
 first, not a phase here.
 
 - Spec kits, the `/spec` boundary, the CTRF envelope, the F2P/P2P baseline (DECISION_LEDGER D7–D17).
-- Sandbox tiers and the `WorkspaceBackend` port (the env callback is the seam).
+- Sandbox tiers and the sandbox rows of the workspace port (the port seam itself is MVP vocabulary as `JobBackend`, host only — D23).
+- The sandbox backends (`sbx`, `sbx-detached`, `remote`) and D24 runner-mode phase admission: the `JobBackend` port (D23) is MVP vocabulary with the host backend built; the sandbox rows of the D23 matrix are post-MVP (D13/D18/D19/D20/D21 remain the design home).
 - Remote tier: Durable Object control plane, branch-as-work-boundary, push notifications.
 - TUI/CLI client (a future renderer over `boundary.ts`), plan-drafting assistance.
 - Abandoned-plan expiry; re-arming a parked job's deadline (`expireJob`/`armDeadline`).
