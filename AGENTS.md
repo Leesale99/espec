@@ -1,6 +1,6 @@
 # espec — architecture contract for agents (v2)
 
-Read this before changing `src/`. This file is the contract; `docs/DESIGN_RECORD.md` is the design record that produced it (decisions D1–D6 and the design inventory); `docs/research/pi-durable/` is the API reference — the design targets the **pi-durable 1.8.0 vocabulary**, not the blog's 1.0.0 vocabulary (see `docs/research/pi-durable/06-version-delta-v1-to-v1.8.md` before trusting any example or blog snippet). `docs/HANDOFF.md` orients a fresh session.
+Read this before changing `src/`. This file is the contract; `docs/DESIGN_FROM_ZERO.md` is the authoritative target design, `docs/DESIGN_RECORD.md` the historical v2 record that produced it (D1–D6 and the design inventory), and `docs/research/pi-durable/` the API reference — the design targets the **pi-durable 1.8.0 vocabulary**: read `06-version-delta-v1-to-v1.8.md` (the delta) and `07-examples-32-47.md` (the canonical examples) before trusting any snippet. `docs/HANDOFF.md` orients a fresh session.
 
 The guards (in `tests/`) read the sources and fail on violations — extend them with new rules, never weaken one without updating this file first. The guards must be implemented in the same change as the first code that crosses the boundaries below.
 

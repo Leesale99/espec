@@ -1,17 +1,24 @@
 # docs — index
 
-Which documents are current, and which are frozen history.
+Which documents are current. Everything else has been deleted: the repo is being rebuilt from zero on
+`@earendil-works/pi-durable@1.8.0`, so only 1.8.0-accurate material is kept.
 
-## Active
+## Reading order
 
-Read in this order:
-
-1. [`../AGENTS.md`](../AGENTS.md) — **the lean enforced contract loaded for every change. Read this first.** Zones, the eight ownership rules, file conventions; the rationale lives in the design record. It supersedes every other document.
-2. [`DESIGN_RECORD.md`](DESIGN_RECORD.md) — what the project is and why: the goal and loop (§1), lineage and research basis (§2), the engine design (§3), decisions D1–D6 with rationale (§4), the design inventory (§5).
-3. [`HANDOFF.md`](HANDOFF.md) — current progress: what just happened, what exists, what's next and deliberately deferred.
-4. [`research/pi-durable/README.md`](research/pi-durable/README.md) — index of the pi-durable research round (blog post, v1.0.0 sources, all 31 test examples, the durable coding-agent experiment).
-5. [`research/pi-durable/06-version-delta-v1-to-v1.8.md`](research/pi-durable/06-version-delta-v1-to-v1.8.md) — **the pi-durable 1.8.0 API reference.** The design targets 1.8.0 vocabulary, not the blog's 1.0.0 vocabulary; read this before trusting any example or blog snippet.
-
-## Archive
-
-[`archive/`](archive/) holds v1-era documents — the MVP product spec, the v1 decision record, the implementation plan, the distribution plan, and the first research round — all describing a tree that no longer exists. Consult them only for history; they are not a contract and not an API reference.
+1. [`../AGENTS.md`](../AGENTS.md) — **the enforced contract. Read this first.** Zones, the eight ownership rules,
+   file conventions; it supersedes every other document.
+2. [`DESIGN_FROM_ZERO.md`](DESIGN_FROM_ZERO.md) — **the authoritative target design** for the clean-room rebuild:
+   what it is (§1), scope (§2), the engine facts it rests on (§3), doc families, tasks, verbs, guards, and the
+   hardening deltas Z1–Z7.
+3. [`PLAN_FROM_ZERO.md`](PLAN_FROM_ZERO.md) — the eleven-phase build plan that operationalizes it. Corrected
+   whenever it drifts from the design document.
+4. [`DESIGN_RECORD.md`](DESIGN_RECORD.md) — historical v2 record and the decision ledger: D1–D6 (§4), the design
+   inventory (§5), the deferred decisions D7–D21 (§6) that `DESIGN_FROM_ZERO.md` explicitly defers to, and the
+   December 2026 research basis (§7).
+5. [`HANDOFF.md`](HANDOFF.md) — v2 progress snapshot; its test-suite map is the coverage bar for the rebuild.
+6. [`research/pi-durable/README.md`](research/pi-durable/README.md) — the 1.8.0 research corpus index and verified
+   upstream status.
+7. [`research/pi-durable/06-version-delta-v1-to-v1.8.md`](research/pi-durable/06-version-delta-v1-to-v1.8.md) —
+   **the 1.8.0 API reference.**
+8. [`research/pi-durable/07-examples-32-47.md`](research/pi-durable/07-examples-32-47.md) — the canonical
+   examples 32–47 (signals, parks, gates, failure-as-evidence) verified at HEAD `b09d0d9`.

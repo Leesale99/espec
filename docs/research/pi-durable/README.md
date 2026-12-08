@@ -1,17 +1,22 @@
 # pi-durable research notes — espec v2 architecture
 
-Research round for the espec v2 brainstorm (supersedes the wrapper-orchestrator design in `docs/archive/DIP_ENGINE_NATIVE.md`). Goal: express the espec workflow natively in pi-durable primitives instead of wrapping the engine.
+Research round for the espec v2 brainstorm. Goal: express the espec workflow natively in pi-durable primitives instead of wrapping the engine.
 
-Sources: blog post https://earendil.com/posts/pi-durable (1.0.0-era), the pi monorepo clone at `/Users/aleksrdvn/Projects/durable-code-agent` (pinned at v1.0.0, includes `packages/durable` and `packages/coding-agent/src/experimental/durable`), and the installed `@earendil-works/pi-durable@1.8.0` typings at `node_modules/@earendil-works/pi-durable/dist`.
+Sources: blog post https://earendil.com/posts/pi-durable (1.0.0-era), the pi monorepo clone at `/Users/aleksrdvn/Projects/durable-code-agent` (pinned at v1.0.0, includes `packages/durable` and `packages/coding-agent/src/experimental/durable`, the latter deleted upstream since), and the installed `@earendil-works/pi-durable@1.8.0` typings at `node_modules/@earendil-works/pi-durable/dist`. Everything current was re-read from the pi repo at HEAD `b09d0d9` on 2026-12-08 (`packages/durable/{README.md,CHANGELOG.md,docs/spec.md,test/examples}`); see **Upstream status** below for what that HEAD does and does not mean.
 
 ## Files
 
-- `01-blog-post.md` — the author's own framing: harness/conversation/task definitions, crash semantics, forks, extensions, hooks chain, compaction/reset/handoff, docs, watch surface.
-- `02-package-source-v1.md` — deep recon of `packages/durable` v1.0.0 sources + docs: defineTask, defineDoc/fork policies, extensions/sections, defineTool/replay, hooks firing table, conversation/fork/ownership, compaction/reset/handoff, watches, harness/registry.
-- `03-examples-00-16.md` — per-example findings for the canonical test examples 00–16 (Session kernel, docs, forks, watches, harness, tasks, recovery, chat, system prompt).
-- `04-examples-17-31.md` — per-example findings 17–31 (tools/hooks, inbox, late join, foreground/background subagents, child tasks, compaction, plan mode, reviewer, sandbox, tool override, reload/restart).
-- `05-durable-coding-agent.md` — the earendil-works durable coding-agent experiment (`packages/coding-agent/src/experimental/durable`): composition root, session locking, view/controller boundary, TUI attachment, subagent tool.
 - `06-version-delta-v1-to-v1.8.md` — full 1.0.0 → 1.8.0 breaking-change inventory and the current (1.8.0) canonical API shapes we must design against.
+- `07-examples-32-47.md` — HEAD-verified per-example findings for examples 32–47, the signal/park/gate wave (`afterRun`/`onYield`/`afterTools`, signals and sleeps, tool parks, approval gate, subagent wait, image fitting) plus the six engine constraints they pin down.
+
+## Upstream status — verified 2026-12-08
+
+- **Registry.** `latest` is `1.8.0`, published 2026-12-03. There is no `1.8.x` patch and no `1.9` (recent line: 1.6.0 11-20, 1.6.1 11-25, 1.7.0 11-27, 1.8.0 12-03). `engines.node` is `>=22.19.0`.
+- **Main is ahead and unstable.** `[Unreleased]` already changes `pi.live` to schema v4 (a retry backoff gains `from` beside `at`) and reworks codemode `api()` and discovery (`discoveryCatalog()`). Do not track main; pin an exact version and read the CHANGELOG of that tag.
+- **The durable coding-agent experiment is gone.** `packages/coding-agent/src/experimental/durable` was deleted upstream on 2026-10-12 (commit `7472cda`, 161 files: `README.md`, `main.ts`, `runtime.ts`, `sessions.ts`, `harness-setup.ts`, `prompt.ts`, `subagent.ts`, `tui.ts`). The local clone at `/Users/aleksrdvn/Projects/durable-code-agent` (pinned v1.0.0) is a HISTORICAL reference only. The living canonical examples are 32–47 (file `07`); the living references are the package README, `docs/spec.md`, and `CHANGELOG.md` on main.
+- **Hosting: Cloudflare `PiHarness`.** `agents@0.35.0` (2026-12-04, and `0.35.1` on 2026-12-08) peer-depends `@earendil-works/pi-durable` at `~1.8.0`; `0.34.1` (2026-11-25) said `~1.6.1`. It supports one Pi minor at a time and rolls forward only: Pi 1.8 migrates the session store when it opens, and an earlier Pi refuses a migrated store. One Durable Object per session, over that object's SQLite. One lifecycle job driven by `wake()`: it refreshes itself as a heartbeat while work runs, is due at the first sleep, and sets **no alarm** while a tool is parked on a signal with no deadline — the object hibernates until `harness.signal()` arrives, which schedules the wake before delivering the value. The only 30-second figure in those docs is the retry backoff of a failing lifecycle step (doubling, capped at 10 minutes), not a heartbeat interval. There is no approval primitive: an approval is a `beforeTool` gate plus `harness.signal()` from the request that carries the answer. The deployed page is drift-prone: `developers.cloudflare.com/agents/harnesses/pi/` was read as `~1.6.1` at one point and reads `~1.8.0` on 2026-12-08, matching `docs/agents/harnesses/pi.md` in the repo — trust the repo file.
+- **Issue watchlist** (state on 2026-12-08; all user-reported and `durable`-labelled, with no maintainer reply: new-contributor issues get an auto-close comment and are reviewed later, so two are already closed `not_planned` with the label `untriaged`): #12508 *open* — a commit silently drops writes made through `(doc.x ??= {})[k] = v`; #12181 *open* — a restart mid-answer can leave a progress delta that makes `pi.live` permanently unreadable; #12414 *open* — a truncated tool call settles `done` with no text and no tool result; #11846 *open* — in-memory awaits across restarts hit `restartLimit`, with sleeping parks as the workaround; #12914 *closed not_planned* 2026-12-08 — compaction deadlock when the conversation exceeds the active model's context window; #12828 *closed not_planned* 2026-12-04 — `StoreStorage.open` UNIQUE collision on 1.8.0 when one document kind is another kind wrapped in quotes (SQLite unaffected). Discussion #12906 (not reachable here without auth) reports a production 13-role cluster running two local patches: a Chord `PathError` under concurrent dispatch, and `SqliteStorage` `checkGlobalIds` on an aborted-stream replay.
+- **No hosted docs site.** `pi.dev/docs` redirects to `docs.pi.dev`, which has no durable section (checked 2026-12-08). The package README, `docs/spec.md`, `CHANGELOG.md`, and `test/examples` are the whole reference.
 
 ## Vocabulary corrections (1.0.0 → 1.8.0)
 
@@ -26,4 +31,4 @@ Sources: blog post https://earendil.com/posts/pi-durable (1.0.0-era), the pi mon
 | waiting-only parks | Also `sleeping` states with **signals** (1.6.0) — the human-gate primitive |
 | `runtime.sleep()` | Removed in 1.4.0 → committed `{ status: "sleeping", until?, signals? }` or `sleepUntil()` |
 
-The design record for the new architecture is `docs/DESIGN_RECORD.md`.
+The target design for the rebuild is `docs/DESIGN_FROM_ZERO.md`; the historical v2 record is `docs/DESIGN_RECORD.md`.

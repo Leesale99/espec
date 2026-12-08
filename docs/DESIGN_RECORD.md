@@ -17,9 +17,9 @@ The harness is built **natively on pi-durable** (`@earendil-works/pi-durable@1.8
 
 ## 2. Design lineage and basis
 
-**Lineage.** Supersedes the *wrapper orchestrator* sketch in `docs/archive/DIP_ENGINE_NATIVE.md`: we no longer wrap the engine from `core/`; the workflow is expressed **as** pi-durable primitives — tasks, documents, signals, forks, conversations, extensions, tools, hooks. The platform/machine split from `docs/archive/DIP_ENGINE_NATIVE.md` §3 survives unchanged: the durable *programming model* is platform; storage, `Harness.open`, and resume stay behind the composition root.
+**Lineage.** Supersedes an earlier *wrapper orchestrator* sketch: we no longer wrap the engine from `core/`; the workflow is expressed **as** pi-durable primitives — tasks, documents, signals, forks, conversations, extensions, tools, hooks. The platform/machine split from that sketch survives unchanged: the durable *programming model* is platform; storage, `Harness.open`, and resume stay behind the composition root.
 
-**Research basis.** `docs/research/pi-durable/` — blog post, v1.0.0 package sources, all 31 test examples, the durable coding-agent experiment, and the full 1.0.0→1.8.0 API delta. The design targets the **installed 1.8.0** vocabulary, not the blog's 1.0.0 vocabulary; `docs/research/pi-durable/06-version-delta-v1-to-v1.8.md` is the API reference — non-negotiable before writing code or trusting any example or blog snippet.
+**Research basis.** `docs/research/pi-durable/` — the 1.0.0→1.8.0 API delta and the canonical examples 32–47 verified against HEAD `b09d0d9`. The design targets the **installed 1.8.0** vocabulary, not the blog's 1.0.0 vocabulary; `docs/research/pi-durable/06-version-delta-v1-to-v1.8.md` is the API reference — non-negotiable before writing code or trusting any example or blog snippet.
 
 **Semantics the decisions rely on.** Tool idempotency is `replay: "safe"` (default `unsafe`): a safe call interrupted by a crash reruns from committed intent without re-running `beforeTool`, while an unsafe call is reported to the model as interrupted with its partial output. Values that must survive a retry go in `memo()` (first write wins).
 
