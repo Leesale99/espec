@@ -11,7 +11,7 @@ commitPlan → start → RED (agent) → approve (spec gate) → GREEN (agent)
            → PROVE (no agent; mechanical) → Proof → promote (promotion gate)
 ```
 
-## What just happened (build session 3)
+## What just happened (sessions 1–4)
 
 The v2 scaffold is **complete**. Sessions 1–2 produced the design; session 3 built and proved the tree.
 
@@ -21,6 +21,7 @@ The v2 scaffold is **complete**. Sessions 1–2 produced the design; session 3 b
 4. Fix wave P1 added the missing park exit (`controller.intervene`), gave the Harness and the controller one injected clock, made the spec gate read the plan inside the freezing commit, and pinned `run_tests` to the plan's declared capture command (no model-chosen command). **40/40 tests**.
 5. Fix wave P4+P5 hardened the suite and the record: the UI's no-verb check now uses a controller that records *and refuses* every call; transient task waits attach their observation before the triggering signal and fail with a bounded diagnostic instead of hanging; the vacuous per-call-clock stamp assertion is gone; and new tests pin a diverged `main`, `cancelPlan` on the backlog, RED's unanswered attempt, admission/validation refusals, and duplicate same-gate signals. **52/52 tests**; the design-level amendments between the design prose and what shipped are folded into the design record (§3/§4/§5).
 6. Retry/intervention routing replaced the `needs-human` sink. `needs-human` now routes a `retry` back into its scope and a human instruction back to the park's recorded `from` (a phase with `feedback`, a re-opened spec gate, or a re-checked promote handler); park rounds derive from the committed receipts inside the parking commit (the old literal round 0 re-slept on a dead key after one wake); gate receipts carry `entry`, so a re-opened gate sleeps on an entry-scoped key both the sleep and the verb derive; supervisor-level re-entries fork the phase's previous run (`forkOf`), seed the attempt counter (`startAttempt`), and grant a fresh internal budget. `JobTask`/`RedTask`/`GreenTask` are version 2 with real migrations; `JobDoc` gained only optional fields (`entry`, `from`, `retry`), so it stays version 1. **56/56 tests in 10 files**; the routing semantics, entry-scoped keys, and D2 feedback flow are folded into the design record (§3/§4/§5).
+7. Session 4 (December 2026) was a design-only session: it settled the project-side half and recorded it as decisions D7–D21 in `docs/DESIGN_RECORD.md` §6 — the executable-specification integration (the `/spec` boundary, the CTRF evidence contract, the F2P/P2P baseline), the tiered workspace contract (T0/T1 core, sandbox backends behind one port, per-plan local/remote selection), and the remote tier (Durable Object control plane, git-branch work boundary, eager teardown). Nothing is built; the pinned facts the decisions rest on are §7.
 
 Amendments the real 1.8.0 runtime forced are design record content now: conversation-owned checks and `PromoteTask`, the manual `failFast` sequencing, and the intent-entry abort pair in §3; D3's abort-pair shape and D6's fail-fast constraint in §4; the RED role-pack write/`edit` amendment, the `espec.check.command` task, and `PromoteTask`'s first-write-wins effect key in §5. The ownership-rule ones are in `AGENTS.md` rules 3 and 5. The audit-wrap `onYield` self-verification continuation is **deferred** (see "Deliberately deferred" below).
 
@@ -124,7 +125,7 @@ A read-only client uses `createDashboardSource(machine)` with the `src/ui/` rend
 ## Reading order
 
 1. `AGENTS.md` — the v2 contract (zones, ownership rules, file rules).
-2. `docs/DESIGN_RECORD.md` — the design record: what the project is (§1), decisions D1–D6 with rationale (§4), the design inventory (§5).
+2. `docs/DESIGN_RECORD.md` — the design record: what the project is (§1), decisions D1–D6 with rationale (§4), the design inventory (§5), the session-4 decisions D7–D21 (§6), and the December 2026 research basis (§7).
 3. `docs/research/pi-durable/README.md` — the research index.
 4. `docs/research/pi-durable/06-version-delta-v1-to-v1.8.md` — **the 1.8.0 API vocabulary. Non-negotiable before writing code.**
 5. When stuck on a mechanism, consult the test examples at `/Users/aleksrdvn/Projects/durable-code-agent/packages/durable/test/examples/` (a local clone of the pi repo pinned at v1.0.0 — see the vocabulary traps below before copying anything) and the durable coding-agent at `packages/coding-agent/src/experimental/durable/` in the same clone.
@@ -137,16 +138,17 @@ A read-only client uses `createDashboardSource(machine)` with the `src/ui/` rend
 
 ## Deliberately deferred (do not design now)
 
-- Wire protocol / `--server` mode and the Cloudflare Durable Object shape (D5: pure adapters over the verbs, later).
+- Wire protocol / `--server` mode and the Cloudflare Durable Object shape — now *designed* but unbuilt: design record §6 D18 settles them as an HTTP adapter over the existing verb set, a Durable Object per job, and notifications as projections. D5's framing held — they are pure adapters over the verbs.
 - Plan-drafting assistance (a plan-mode conversation as a future client of `commitPlan`).
 - Abandoned-plan expiry.
 - Compaction threshold policy values.
 - Audit-wrap `onYield` self-verification continuations (new in session 3): `onYield` would let a `context/` hook keep a run going, but the stopping rule is the phase task's attempt budget — policy that lives in `workflow/`, which `context/` may not import. An unbudgeted continuation could outlive the phase budget; a budgeted one would cross the zone boundary. GREEN's loop stays the agent's own `run_tests` capability calls, bounded by the phase task, with PROVE as the authoritative gate.
 - The `subagent` tool (design target in the design inventory §5: foreground, replay-safe, task-owned child, `requestId` dedupe) is not built.
+- Per-stack infrastructure kits (`typescript-kit`, `go-kit`) are designed in design record §6 (D16/D17: living-dependency install model, composed check command, CTRF adapter) and unbuilt.
 
 ## Known follow-ups
 
-- **RED `ToolAudit` stores full write content verbatim.** The audit entry's `arguments` are the validated tool arguments (a `write` carries the whole file), so evidence size grows with the suite RED writes. Tool output summaries are bounded; argument bodies are not. Decide whether evidence needs the full body or a content hash plus path.
+- **ToolAudit full-body evidence — resolved by decision D12.** The audit entry's `arguments` collapse to `{path, sha, size}` (design record §6 D12), so evidence size stops growing with the suite RED writes. The implementation lands with the first milestone of the spec-infrastructure work.
 - **Abort-past-mutation window.** An abort can land after PromoteTask's merge but before its outcome/receipt commit. A landed merge is never silently read as proof — only a *completed* PromoteTask mints a promotion receipt — but the target checkout can then be ahead of the job's durable outcome. A future human-check (or startup reconciliation) could surface that divergent state; today it is not surfaced.
 - **TUI client on `pi-tui` not started.** `src/ui/` is the whole read-side surface (`currentDashboard` / `followDashboard`); `@earendil-works/pi-tui` is installed but nothing imports it. No CLI entrypoint exists either — the v1 `bin` field was removed with the old tree.
 

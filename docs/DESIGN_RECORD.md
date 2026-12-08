@@ -212,3 +212,94 @@ src/
 ```
 
 Import direction: `composition` → {`state`, `workflow`, `context`, `ui`-boundary}; `workflow` → {`state`, `context`}; `context` → {`state`}; `ui` → {`state` types + composition boundary}. Nothing imports `pi-durable/storage/*` except `composition`. No Harness objects cross into `ui`.
+
+## 6. Decisions — design session 4: executable-spec integration and the workspace contract (designed, unbuilt)
+
+Sessions 1–3 (§4) built the engine-native loop. Session 4 (December 2026) settled the project-side half: how per-repository executable-specification infrastructure integrates with the pure harness, how phase execution is isolated in tiers, and the remote/on-demand architecture. Nothing in `src/` changes yet. When implementation begins, the AGENTS.md ownership rules and the guards must be amended in the same change as the first code that crosses the new boundaries — scoped env, sandbox backends, the reaper, the audit shape.
+
+### D7 — Spec content is plan vocabulary; rules are GREEN's contract (settled — designed, unbuilt)
+
+`PlanSeed` gains a `spec` section: rules `{id, statement, category, authority}` — `category` names what kind of rule it is (invariant, policy, orchestration, interface, boundary) and `authority` names the single decision owner where it is enforced — plus business-language scenarios. `steps` is demoted to optional change-surface hints; a plan without `spec` keeps today's generic RED.
+
+Rationale: the AgentTrust reruns (November 2026) measured the difference. With a detailed spec, zero false greens in 180 runs and the automated gate fired zero times in 210 guarded runs; with a vague spec, 41% of runs admitted "another valid reading". Spec precision is the highest-leverage artifact in the system; test tooling is secondary to it. The plan conversation — the future drafting client of `commitPlan` (§4 D3) — translates the domain-expert document into this vocabulary.
+
+### D8 — Plan-assigned rule ids; the kit's structural check guards collisions and format (settled — designed, unbuilt)
+
+Ids must exist at admission time because they are the traceability key across plan → RED artifacts → evidence → gate, and must stay stable through the job. The kit's structural check validates format and asserts no duplicate ids; it cannot mint them, because an id is a contract fact the plan commits, not a property of the tree.
+
+### D9 — GREEN is strictly out of `/spec`; RED is strictly in; catalog status is derived, never hand-maintained (settled — designed, unbuilt)
+
+All verification infrastructure — BDD features, rule catalog, step bindings, unit/e2e/UI tests, fitness functions, check adapters — lives in one project directory `/spec`, a sibling of the source tree. GREEN never writes it; RED never writes outside it. The rule catalog's `status`/`enforcement` lifecycle is *derived* by the project's check command (mechanical pointer resolution), not maintained by any agent. The hand-maintained lifecycle corners of the exemplar project (lt-api) dissolve under the physical boundary.
+
+### D10 — One capture command per plan, composed by the kit (settled — designed, unbuilt)
+
+The kit composes structural validation → Gherkin dry-run (undefined or ambiguous steps become "unknown" evidence) → suite → evidence emission into the single declared command. The harness never parses Gherkin. LLM-authored Gherkin is a draft, not a commit: in the 2026 benchmark 98.6% parsed, roughly 78% were runner-loadable, and models invent novel step phrasing instead of reusing the vocabulary — so the dry-run must run before a human sees the gate.
+
+### D11 — The spec-gate handoff is the frozen plan plus journaled per-rule evidence (settled — designed, unbuilt)
+
+The gate renders per-rule evidence summaries with quoted scenario names and bounded failure messages, from the journaled check outcomes — durable already, so the receipt does not duplicate them. Full `.feature` review happens through worktree diffs with ordinary git tooling outside espec.
+
+### D12 — `ToolAudit.arguments` collapse to `{path, sha, size}` (settled — designed, unbuilt)
+
+This resolves the known evidence-size follow-up. The human-review surface becomes git-diffable files plus bounded evidence summaries, so the audit's job is boundary detection and replay forensics, not content storage.
+
+### D13 — Boundary tiers behind one workspace port; project default plus per-plan override (settled — designed, unbuilt)
+
+T0 — tool-level path scoping via a `ScopedExecutionEnv`, a delegating `ExecutionEnv` that fails writes outside the declared scope with `permission_denied` — and T1 — the approval-time `/spec` hash freeze PROVE verifies before running — are core. T2 backends sit behind a `WorkspaceBackend` port in `composition/sandboxes/` (one file per backend): local Docker Sandboxes microVMs (`sbx`), Docker cloud sandboxes, Cloudflare containers later. The port is `openWorkspace` (idempotent by a deterministic workspace key; reattach by name plus spec-hash check, fail closed on mismatch), `exportWorkspace`, `closeWorkspace`. `SandboxDoc` v2 carries the workspace spec (backend, source, `/spec` layout, writable scope); `fork: "current"` is unchanged.
+
+Backend selection is a project-level default (kit-installed) with a **per-plan override** `{ mode: "local" | "remote", backend?, source?, layout? }` validated at `commitPlan`; remote mode requires a resolvable git source and fails closed at admission otherwise. Local and cloud backends have asymmetric mechanics (create-time mounts vs. clone/cp/git), which is exactly why the harness speaks a backend-neutral contract and never sees the row it runs in. Require `sbx ≥ 0.55` (breaking env-var → `sbx settings` migration; CVE-2026-136998 fix).
+
+### D14 — Approval freezes an F2P/P2P baseline; PROVE is a two-set contract (settled — designed, unbuilt)
+
+Following SWE-bench's grading protocol: the spec gate freezes the plan, the `/spec` tree hash, and the baseline of which checks fail (fail-to-pass — the spec's new requirements GREEN must make pass) and which already pass (pass-to-pass — regression protection). PROVE requires exactly the F2P set to pass, the P2P set to still pass, and fails closed on "suite never ran" (the test command's own exit code recorded separately, empty output rejected). The exemplar project's `make prove` — scenarios against the intact tree — is the P2P precedent.
+
+### D15 — CTRF plus a typed envelope; our doc families stay canonical (settled — designed, unbuilt)
+
+The project-side evidence artifact is CTRF (spec 0.3.0, still pre-1.0) with `extra.espec { jobId, planId, ruleId, workspaceDigest, gate }`. The harness validates the schema and reads a small typed envelope — rule id, status, summary, locator, command, exit, report hash, seed — uniform across every check category. `ProofDoc` and `JobDoc` stay canonical: CTRF is what the project's check command emits, not what the harness stores. CTRF ships reporters for Jest, Playwright, Go, and JUnit, so the kit's adapter work collapses to piping an existing reporter.
+
+### D16 — The check command is fully self-contained in `/spec`; the kit owns all root wiring (settled — designed, unbuilt)
+
+`/spec/bin/check` invokes the runner with its own config, so no root-file wiring exists for GREEN to sabotage; the kit installs root-level wiring at kit-install time. Kits follow the living-dependency model — pinned version, manifest of managed files with hashes, kit-owned migrations; `update` refuses locally-modified managed files and never touches host-owned spec content or `/src`. That is the pattern that survived in Angular schematics, Nx, and pre-commit; ejected templates (CRA) are the cautionary tale.
+
+### D17 — Kit composition, ranked by mechanical strength over integration cost (settled — designed, unbuilt)
+
+The default gate is typecheck + lint/semgrep custom rules + architecture fitness functions + unit/BDD suite + property-based tests for invariants, plus contracts when interfaces exist — all cheap, deterministic, every commit. Mutation testing, the strongest anti-sycophancy signal, is opt-in, changed-scope or nightly. Coverage is sanity-only: suites exist with 100% coverage and a 4% mutation score. Formal methods (TLA+/Kani) are opt-in for protocol invariants. A test-smell linter ships as a cheap adjunct — 31–37% of generated tests lack real assertions.
+
+### D18 — The remote tier: a Durable Object per job; the git branch is the work boundary; notifications are projections (settled — designed, unbuilt)
+
+Control plane: one Cloudflare Durable Object per job over `openDurableObjectSqliteStorage` — pi-durable's own documented Cloudflare pattern; the Cloudflare `agents` SDK 0.35.0 peer-depends on `@earendil-works/pi-durable ~1.8.0`, so the engine is the platform's own substrate. The controller verbs are the whole wire protocol: each verb is one commit and maps to an HTTP endpoint delivering the typed signal. `duplicate` is final, which the existing duplicate-signal test pins and which is what makes DO at-least-once alarms and webhook retries safe.
+
+Execution: disposable per-phase sandboxes through the D13 port; parked jobs hold no live VM. Human plane: gate-pending state drives Web Push / Slack cards / email, deep-linking to a gate whose buttons call the same verbs; a PWA-first client supports approve/reject/request-change/assign plus an evidence card, never long diffs. This matches the market-converged pattern (Claude Code cloud sessions, Codex Cloud, Cursor/Grok Build, Devin, Copilot cloud agent, Factory): nobody syncs the local checkout; work lands on a branch. Cost: ~1,000 parked jobs with one daily alarm ≈ the $5/mo plan floor; container cold starts ~650 ms–3 s; model tokens dominate everything.
+
+### D19 — `/spec`'s canonical home is the job's git branch (settled — designed, unbuilt)
+
+The phase-boundary pipeline: RED settles → the composition reaper exports `/spec` from the sandbox into the session-owned evidence store, then deletes the sandbox; the human approves → the observer performs the git effect (commit the session-held `/spec` to the job branch) and freezes the branch SHA, the `/spec` tree hash, and the F2P/P2P baseline; GREEN clones from the branch and verifies the clone's `/spec` tree hash equals the frozen one — mismatch fails closed. A crash between approval and push is recovered by the observer re-running the idempotent push on open.
+
+### D20 — `pi-env` is the sandbox bridge dependency, gated (settled — designed, unbuilt)
+
+`RemoteExecutionEnv` lives in `@earendil-works/pi-env`, not pi-durable, and speaks a framed stdio protocol over a launched command — one connection per sandbox (`Connection({ command: ["sbx", "exec", "-i", name, daemonPath] })`), one env per conversation sharing its `id` — so the microVM's filesystem and shell become the phase's `ExecutionEnv` with zero changes to workflow, context, or checks. Host mode requires nothing; the dependency is only loaded for the sbx/cloud tiers.
+
+### D21 — Eager teardown: the composition reaper plus a TTL backstop (settled — designed, unbuilt)
+
+A composition-owned observer over committed phase receipts: when a phase settles (including a needs-human park), it exports evidence and closes the workspace — between commits, idempotent by workspace key, keyed by phase so intra-phase retries keep the workspace. It replays committed docs on host open/recovery, reaping anything whose phase settled while the host was down; the cloud TTL (`15s–24h`, `on-timeout: delete`) is the unconditional backstop. It is an observer rather than a workflow task because a teardown task would be a third sanctioned external-effect exception; the intent (phase settled) is already committed by the workflow, and the effect is machine-level, like env provisioning.
+
+**Honest annotations the design must carry.**
+
+- RED/GREEN separation is an architectural bet, not an established result. No published ablation isolates a dedicated test-authoring agent as the win; HarnessTax (December 2026: harness choice moves cost more than success; Pi's four-tool set sits on the Pareto frontier; subagents cost 3× with no gain) supports the shape without proving it. Plan an ablation: a job mode where one conversation does both, measured by the same PROVE evidence.
+- Gates make the *verdict* deterministic, not the model's output. Keep the claim precise.
+- ESEM 2026 found spec artifacts present in PRs did not reduce defects. Our claim is *enforcement* — artifacts plus mechanical gates plus a human gate — never artifact presence.
+- Held-out/hidden tests gave only minimal improvement in adversarial benchmarks (EvilGenie). We deliberately choose TDD transparency plus the frozen baseline plus the human gate over GREEN-invisible tests.
+- NIST CAISI: passing tests ≠ intent — an agent passed by commenting out an in-code assertion. The human spec gate stays load-bearing forever.
+- Docker's cloud API is explicitly experimental: no completion webhooks (polling plus idempotency keys), no published regions, default quotas (10 concurrent); GitHub's gh-aw retired the docker-sbx runtime. The cloud adapter must stay swappable behind the port (E2B and Daytona are drop-in alternatives).
+- Cloudflare containers are GA but `durable_object` scheduling and snapshots are public beta; the legacy `Container`/`Sandbox` classes end 2026-12-31 (use `ctx.container`); DO alarms are at-least-once, made safe by keyed idempotent signals.
+
+## 7. Research basis (December 7 2026, current-state verification)
+
+The pinned facts §6 rests on, recorded so a future session does not re-derive them.
+
+- **Engine.** `@earendil-works/pi-durable` latest is still 1.8.0 (re-published 2026-12-03); `FileSystem.flushDir` is required; `RemoteExecutionEnv` lives in `pi-env`; `ExecutionEnv = FileSystem + Shell` is the engine's complete execution seam, resolved per use from the committed sandbox doc; `createEnvConformance()` is the ready-made backend conformance suite; the Cloudflare adapter `openDurableObjectSqliteStorage` is shipped.
+- **Docker Sandboxes.** Latest stable v0.55.1 (2026-12-01); v0.55 is breaking (env vars → `sbx settings`, HTTPS-only credential injection, CVE-2026-136998). Local is a microVM with create-time mounts, five isolation layers, deny-by-default network, credential proxy. Cloud is the same microVM model on Docker-managed compute, second-metered ($0.07–$1.12/hr by size), TTL 15s–24h, stopped sandboxes cost $0, and **no host mounts in cloud mode** (clone/cp/files-API/git only — hence the backend-neutral contract). The Sandboxes API v1 is experimental, with official TS/Go/Python SDKs and no webhooks.
+- **Cloudflare** (docs checked November–December 2026). DO SQLite storage 10 GB/object, alarms at-least-once, hibernating WebSockets free while asleep, idle DOs ≈ $0 beyond the $5/mo plan floor and storage; Containers GA 2026-04-13, ~650 ms–3 s cold start; Sandbox SDK 1.x (0.x ends 2026-12-31); Web Push and Email Sending in beta; no native APNs/FCM integration (use a push provider or direct fetch).
+- **Evidence formats.** CTRF spec 0.3.0 (provenance, assertionFailures; 1.0 still pending). Cucumber Messages v35 is breaking, godog is pinned at v0.16.0/Messages v34 — pin via godog, do not track Messages HEAD.
+- **Test-integrity literature** (2025–2026). SWE-bench's restore-graded-tests pattern (issue #600 closed as handled; #620 catches fake-pass logs by exit-code comparison); SplitBench (November 2026) trusted-oracle separation blocks 75% of worst-case attacks; Probe to Generate (ASE 2026) found 77% of SWE-bench Verified instances admit surviving variants, and re-grading drops resolve rates 4.2–9.0pp; SpecBench's compositional holdout gap grows ~28pp per 10× code size; SWE-Bench Pro V2 (September 2026) regrades in a network-restricted fresh sandbox.
+- **Market convergence for remote agents** (verified December 2026). No product syncs the local checkout; the converged shape is a durable control plane, disposable per-phase compute, branch/PR as the handoff boundary, and push-on-input notifications. Devin VM time is "a small fraction" of usage; on-demand beats long-running VMs for gate-heavy workflows.
