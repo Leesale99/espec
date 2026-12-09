@@ -13,9 +13,10 @@
  * Depends on: `needs-human.ts` (a failed run parks, and the checkpoint builder is shared), the state vocabulary, and
  * pi-durable's task DSL. Consumers: `job.ts` only; nothing outside the zone sees these helpers.
  *
- * The fork point: Phase 3 makes an intra-phase retry fork the phase's own latest conversation instead of creating a
- * fresh one. Nothing here forks yet — `tx.createTask` names no conversation, so each phase child starts its own — and
- * this comment marks the seam where the fork decision will be made, so a reviewer can see the omission is deliberate.
+ * The fork point stays inside the phase task: `tx.createTask` names no conversation, so the phase decides whether its
+ * attempt is fresh or a fork of its own previous conversation. `spawnPhase` is generic over the child's checkpoint, so a
+ * phase persists its own attempt union while GREEN/PROVE keep the stub union unchanged; `childInput` lets a phase carry
+ * the plan's frozen capture/workspace values into its child without re-reading a plan.
  */
 import { JobDoc, type JobDocValue, type JobPhase, type ParkReason, type PhaseRun } from "../state/index.ts";
 import type { Task, TaskId } from "@earendil-works/pi-durable";
@@ -28,7 +29,7 @@ export type SpawnedPhase = PhaseRun["phase"];
 /** What a spawned phase task is given: the plan it works on and the attempt number it spends. */
 export type PhaseAttemptInput = { planId: string; attempt: number };
 
-/** The v1 stub checkpoint every phase task has: one immediately-terminal phase. Real bodies land in Phases 3–6. */
+/** The v1 stub checkpoint GREEN and PROVE have until Phases 4–5: one immediately-terminal phase. */
 export type PhaseStubState = { phase: "run" };
 
 /** How a completed phase run is read: the phase it advances to, whether it still parks, and what that commit records. */
@@ -47,12 +48,12 @@ export type PhaseJoin<CR> = {
  * `spend` runs inside the commit and returns the attempt number the child's input and its run share; `record` lands
  * the rest of the bookkeeping in that same commit, so a rerun sees one child, one attempt, and one run.
  */
-async function startChild<CI, CR>(input: {
+async function startChild<CI, CS extends { phase: string }, CR>(input: {
 	runtime: JobRuntime;
 	context: JobContext;
 	planId: string;
 	phase: JobPhase;
-	child: Task<CI, PhaseStubState, CR, object>;
+	child: Task<CI, CS, CR, object>;
 	childInput: (attempt: number) => CI;
 	spend: (job: JobDocValue) => number;
 	record?: (job: JobDocValue, at: number, attempt: number) => void;
@@ -75,12 +76,14 @@ async function startChild<CI, CR>(input: {
 }
 
 /** Spawn one phase attempt and wait for it: the run is registered and the attempt spent in the creating commit. */
-export async function spawnPhase<CR>(input: {
+export async function spawnPhase<CI, CS extends { phase: string }, CR>(input: {
 	runtime: JobRuntime;
 	context: JobContext;
 	planId: string;
 	phase: SpawnedPhase;
-	child: Task<PhaseAttemptInput, PhaseStubState, CR, object>;
+	child: Task<CI, CS, CR, object>;
+	/** Default: `{ planId, attempt }`, the stub phases' input. */
+	childInput?: (attempt: number) => CI;
 }): Promise<void> {
 	const { planId, phase } = input;
 	await startChild({
@@ -89,7 +92,7 @@ export async function spawnPhase<CR>(input: {
 		planId,
 		phase,
 		child: input.child,
-		childInput: (attempt) => ({ planId, attempt }),
+		childInput: input.childInput ?? ((attempt) => ({ planId, attempt }) as CI),
 		spend: (job) => {
 			const attempt = job.attempts[phase] + 1;
 			job.attempts[phase] = attempt;
@@ -102,11 +105,11 @@ export async function spawnPhase<CR>(input: {
 }
 
 /** Spawn the landing child and wait for it: no `PhaseRun` and no attempt, because the effect has its own receipt. */
-export async function spawnPromote<CI, CR>(input: {
+export async function spawnPromote<CI, CS extends { phase: string }, CR>(input: {
 	runtime: JobRuntime;
 	context: JobContext;
 	planId: string;
-	child: Task<CI, PhaseStubState, CR, object>;
+	child: Task<CI, CS, CR, object>;
 	childInput: CI;
 }): Promise<void> {
 	await startChild({

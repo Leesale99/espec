@@ -1,27 +1,33 @@
 /**
  * The Phase-2 loop on durable mechanics alone: gates sleeping on typed signals, spawn/join, the needs-human park, the
- * retry route that re-opens a gate, and the terminal `proved` outcome — with the phase tasks as immediately-terminal
- * stubs and the controller replaced by direct `harness.signal` deliveries.
+ * retry route that re-opens a gate, and the terminal `proved` outcome — with a real RED (a scripted faux model, a fake
+ * job backend and the test `sandboxEnv`) and the controller still replaced by direct `harness.signal` deliveries.
  *
- * Why: the supervisor must be provable before a model, a conversation or a workspace exists. Every assertion here reads
- * committed state — `parkedIn` observes the durable sleep, `harness.snapshot(JobDoc, …)` reads the receipts, runs and
- * attempts — so a green run says the gate addresses, the join bookkeeping and the park keys are right, not that a
- * timing happened to line up. The duplicate-delivery case is the idempotence claim the whole gate design rests on: the
- * engine answers the second delivery `duplicate` and one receipt exists. The intervention case pins the other half of
- * the wake router (a human resumes the parked checkpoint, one gate entry outward) and the abort case pins that the
- * supervisor's abort handler leaves a terminal outcome and a record of it on the job.
+ * Why: the supervisor must be provable before the real admission verbs exist, so every case drives the same durable
+ * transitions a host will. Every assertion here reads committed state — `parkedIn` observes the durable sleep,
+ * `harness.snapshot(JobDoc, …)` reads the receipts, runs and attempts — so a green run says the gate addresses, the join
+ * bookkeeping and the park keys are right, not that a timing happened to line up. The duplicate-delivery case is the
+ * idempotence claim the whole gate design rests on: the engine answers the second delivery `duplicate` and one receipt
+ * exists. The intervention case pins the other half of the wake router (a human resumes the parked checkpoint, one gate
+ * entry outward) and the abort case pins that the supervisor's abort handler leaves a terminal outcome and a record of
+ * it on the job.
  *
  * Depends on: `tests/helpers/harness.ts` (openMemory), `tests/helpers/graph.ts` (parkedIn/settled),
- * `tests/helpers/clock.ts`, `tests/helpers/plan.ts` (the test-local admission), and the workflow/state barrels.
+ * `tests/helpers/clock.ts`, `tests/helpers/plan.ts` (the test-local admission, `sandboxEnv` and the registry),
+ * `tests/helpers/backend.ts` (the fake job backend), `tests/helpers/faux.ts` (the scripted RED model), and the
+ * workflow/state barrels.
  */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { JobDoc, HumanIntervention, PromoteRequest, RetryRequest, SpecApproval, StartRequest, attemptSignalKey, planSignalKey } from "../src/state/index.ts";
 import { createClock } from "./helpers/clock.ts";
 import { parkedIn, settled } from "./helpers/graph.ts";
 import { openMemory } from "./helpers/harness.ts";
-import { PLAN, commitPlan, workflowRegistry } from "./helpers/plan.ts";
+import { testBackend } from "./helpers/backend.ts";
+import { FAUX_MODEL, fauxModel } from "./helpers/faux.ts";
+import { PLAN, commitPlan, sandboxEnv, workflowRegistry } from "./helpers/plan.ts";
 
 const PLAN_ID = "cache-2026";
 const START = Date.UTC(2026, 11, 9, 9);
@@ -29,10 +35,19 @@ const START = Date.UTC(2026, 11, 9, 9);
 /** Open a Harness over the workflow registry, admit `PLAN`, and hand back the session plus the job's id. */
 async function admitted() {
 	const clock = createClock(START);
-	const { harness, close } = await openMemory({ registry: workflowRegistry(), now: clock.now });
-	const root = await harness.root(BACKGROUND_CONTEXT);
+	const backend = testBackend();
+	// RED is real now: one assistant answer per attempt; a few spare steps keep the mechanic suites focused on gates.
+	const models = fauxModel(Array.from({ length: 8 }, (_, index) => fauxAssistantMessage(`RED spec ${index + 1}`))).models;
+	const tasks = workflowRegistry({ planId: PLAN_ID, backend });
+	const { harness, close } = await openMemory({
+		registry: tasks,
+		now: clock.now,
+		models,
+		env: sandboxEnv(backend),
+	});
+	const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model: FAUX_MODEL } });
 	const { jobTaskId } = await commitPlan({ root, planId: PLAN_ID, plan: PLAN, now: clock.now });
-	return { harness, close, clock, jobTaskId };
+	return { harness, close, clock, jobTaskId, backend };
 }
 
 /** The committed job document: the supervisor's receipts, runs and attempts, read as a watcher would. */

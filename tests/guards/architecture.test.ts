@@ -2,9 +2,10 @@
  * Architecture guards — the AGENTS.md zone contract as named, runnable assertions over `src/`.
  *
  * What: rule 10's import allowlist per zone (the vocabulary zone from Phase 1, the workflow zone from Phase 2), and the
- * Phase-2 ownership assertions that land with the first code to cross each boundary: rule 1 (tasks defined only in
- * `workflow/`, `espec.` names, `version` + `migrate`), rule 2 (the `JobDoc` writers), rule 5 (no external command outside
- * `workflow/checks/`), rule 9 (`signals:` only in the park helpers, and no `until` anywhere in `src/`), and rule 11
+ * ownership assertions that land with the first code to cross each boundary: rule 1 (tasks defined only in
+ * `workflow/`, `espec.` names, `version` + `migrate`), rule 2 (the `JobDoc` writers), rule 3's `run_tests` exception and
+ * `git`-only-in-the-backend site for rule 5, rule 4 (tools/sections/hooks only in `context/`), rule 9 (`signals:` only in
+ * the park helpers and the sanctioned phase answer sleep, and no `until` anywhere in `src/`), and rule 11
  * (`background: true` nowhere in `src/`).
  * Why: the contract's import direction and sole-writer rules decay silently under ordinary edits, so a boundary needs an
  * assertion that fails on violation instead of a convention a reviewer must remember. Each rule below is one
@@ -108,6 +109,8 @@ function isAllowedStateImport(specifier: string): boolean {
 function isAllowedWorkflowImport(specifier: string): boolean {
 	if (specifier === "@earendil-works/pi-durable" || specifier === "@earendil-works/pi-schema") return true;
 	if (specifier === "../state/index.ts" || specifier === "../../state/index.ts") return true;
+	// The workflow zone renders phase context through the context barrel; no workflow file reaches into context internals.
+	if (specifier === "../context/index.ts") return true;
 	return specifier.startsWith("./") && !specifier.includes("../");
 }
 
@@ -119,20 +122,38 @@ function isAllowedWorkflowImport(specifier: string): boolean {
  */
 const UNTIL = /\buntil\s*:|\bsleepUntil\s*\(/;
 
-/** The files allowed to mention the `JobDoc` family: its definition, its re-export, and the supervisor's writers. */
+/**
+ * The files allowed to mention the `JobDoc` family: its definition, its re-export, the supervisor's writers, and the
+ * phase sections. `context/sections.ts` only *reads* `JobDoc` through the `DocumentReader` in a render; rule 2 constrains
+ * writers, so the mention allowlist names the one sanctioned reader outside the workflow zone.
+ */
 const JOB_DOC_FILES = new Set([
 	"state/job.ts",
 	"state/index.ts",
 	"workflow/job.ts",
 	"workflow/needs-human.ts",
 	"workflow/phase-runs.ts",
+	"context/sections.ts",
 ]);
 
 /**
- * A command execution the guard refuses outside `workflow/checks/`: a `child_process` import, or one of node's
+ * A command execution the guard refuses outside the three sanctioned sites: a `child_process` import, or one of node's
  * exec/spawn entry points. Deliberately narrow — it catches the spellings a real executor uses, and review owns the rest.
+ * `context/run-tests.ts` matches through `env.exec(`, `composition/backend-git.ts` through its git runner.
  */
 const EXECUTION = /child_process|\bexecSync\b|\bexecFileSync\b|\bexecFile\b|\b(?:exec|spawn|fork)\s*\(/;
+
+/** The two self-verification executors outside `workflow/checks/` that AGENTS.md sanctions (rule 3/4). */
+const EXECUTION_EXCEPTIONS = new Set(["context/run-tests.ts", "composition/backend-git.ts"]);
+
+/** The one sanctioned phase sleep on `SubmissionSettled`; GREEN joins it in Phase 4. */
+const PHASE_SIGNAL_SLEEP = "workflow/red.ts";
+
+/**
+ * A tool, section, or hook definition. The zone contract puts all three in `context/`; the matcher names the builder
+ * calls a real definition uses, and review owns a definition assembled under another name.
+ */
+const DEFINITION = /\bdefineTool\s*\(|\bsection\s*\(|\bhook\s*\(|\bwrapTool\s*\(/;
 
 test("rule 10 (state): src/state/ imports only pi-durable's root, pi-schema, and its own files", () => {
 	const zone = sourcesUnder(STATE, "state/");
@@ -164,7 +185,7 @@ test("rule 10 (workflow): src/workflow/ imports only pi-durable's root, pi-schem
 	assert.deepEqual(
 		violations,
 		[],
-		`the workflow zone may import only @earendil-works/pi-durable, @earendil-works/pi-schema, ../state/index.ts, and ./siblings:\n${violations.join("\n")}`,
+		`the workflow zone may import only @earendil-works/pi-durable, @earendil-works/pi-schema, the state and context barrels, and ./siblings:\n${violations.join("\n")}`,
 	);
 });
 
@@ -206,32 +227,60 @@ test("rule 2 (JobDoc): the family is mentioned only by its definition and the su
 	assert.deepEqual(
 		outside,
 		[],
-		`JobDoc is written only by workflow/job.ts, workflow/phase-runs.ts and workflow/needs-human.ts:\n${outside.join("\n")}`,
+		`JobDoc is written only by workflow/job.ts, workflow/phase-runs.ts and workflow/needs-human.ts; context/sections.ts may read it:\n${outside.join("\n")}`,
 	);
 
 	// Proxies stop here: an alias (`const job = …; job.park = …`) is not detected, and Phase 9's AST pass owns it.
 	assert.ok(mentioning.includes("workflow/job.ts"), "the supervisor still writes the family");
 });
 
-test("rule 5: no external command executes in src/, where workflow/checks/ is the only executor", () => {
+test("rule 4: tools, sections, and hooks are defined only in src/context/", () => {
 	const all = sourcesDeep(SRC, "");
 	const offenders = all
-		.filter((source) => EXECUTION.test(codeOf(source.text)) && !source.rel.startsWith("workflow/checks/"))
+		.filter((source) => !source.rel.startsWith("context/") && DEFINITION.test(codeOf(source.text)))
 		.map((source) => `src/${source.rel}`);
 	assert.deepEqual(
 		offenders,
 		[],
-		`external verification commands appear only under workflow/checks/ (empty of executors today):\n${offenders.join("\n")}`,
+		`defineTool/section/hook/wrapTool appear only under src/context/:
+${offenders.join("\n")}`,
 	);
 });
 
-test("rule 9: only the park helpers commit a sleeping state that carries `signals`", () => {
+test("rule 5: external commands execute only in workflow/checks/ and the two sanctioned sites", () => {
+	const all = sourcesDeep(SRC, "");
+	const offenders = all
+		.filter(
+			(source) =>
+				EXECUTION.test(codeOf(source.text)) &&
+				!source.rel.startsWith("workflow/checks/") &&
+				!EXECUTION_EXCEPTIONS.has(source.rel),
+		)
+		.map((source) => `src/${source.rel}`);
+	assert.deepEqual(
+		offenders,
+		[],
+		`external commands appear only under workflow/checks/, context/run-tests.ts, and composition/backend-git.ts:\n${offenders.join("\n")}`,
+	);
+});
+
+test("rule 9: only the park helpers and the sanctioned phase answer sleep commit `signals`", () => {
 	const zone = sourcesDeep(WORKFLOW, "workflow/");
 	const holders = zone.filter((source) => /\bsignals\s*:/.test(codeOf(source.text))).map((source) => source.rel);
 	assert.deepEqual(
 		holders,
-		["workflow/needs-human.ts"],
-		"gateSleep/parkForHuman own every signals-carrying sleep, so a park cannot gain an unmodelled wait",
+		["workflow/needs-human.ts", PHASE_SIGNAL_SLEEP],
+		"gateSleep/parkForHuman own every gate and park sleep; RED alone may sleep on a phase answer",
+	);
+
+	// Tighten the RED exception: its one sleep is on the built-in settled signal, never on a gate/park token.
+	const red = zone.find((source) => source.rel === PHASE_SIGNAL_SLEEP);
+	assert.ok(red !== undefined, "the RED definition exists");
+	const sleptTokens = [...codeOf(red.text).matchAll(/\b([A-Z][A-Za-z]+)\.key\s*\(/g)].map((match) => match[1] ?? "");
+	assert.deepEqual(
+		[...new Set(sleptTokens)],
+		["SubmissionSettled"],
+		"RED's only signals-carrying sleep is the phase answer on SubmissionSettled",
 	);
 });
 

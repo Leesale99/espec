@@ -19,8 +19,11 @@
  * Deliberately absent in this phase: the spec gate freezes no `approvedPlan` (Z3/R-7.6 freezes it in the same commit as
  * the receipt, inside the Phase-7 verb-driven gate), and PROMOTE mints no promotion receipt (Phase 6 runs the effect).
  * Both are one addition to the commits below, and the job document's fields already exist for them.
+ *
+ * The definition is a factory because RED is parameterized by the job backend (D23): `createJobTask(redTask)` closes over
+ * the backend-bound RED token, while GREEN and PROVE still use their stub definitions.
  */
-import { defineTask, type PhaseHandler, type TaskId } from "@earendil-works/pi-durable";
+import { defineTask, type PhaseHandler, type Task, type TaskId } from "@earendil-works/pi-durable";
 import {
 	JobDoc,
 	ProofDoc,
@@ -36,7 +39,7 @@ import {
 } from "../state/index.ts";
 import { gateAnswer, gateSleep, parkForHuman, readJob, routeParkedJob } from "./needs-human.ts";
 import { joinPhase, joinPromote, spawnPhase, spawnPromote } from "./phase-runs.ts";
-import { RedTask, type RedStubResult } from "./red.ts";
+import type { RedResult, RedTaskToken } from "./red.ts";
 import { GreenTask, type GreenStubResult } from "./green.ts";
 import { ProveTask, type ProveStubResult } from "./prove.ts";
 import { PromoteTask, type PromoteStubResult } from "./promote.ts";
@@ -177,24 +180,50 @@ async function runPhase(
 	runtime: JobRuntime,
 	context: JobContext,
 	phase: "red" | "green" | "prove",
+	redTask?: RedTaskToken,
 ): Promise<void> {
 	const { planId } = task.input;
 	const child = task.state.checkpoint.child;
 	if (child === undefined) {
-		if (phase === "red") await spawnPhase({ runtime, context, planId, phase, child: RedTask });
-		else if (phase === "green") await spawnPhase({ runtime, context, planId, phase, child: GreenTask });
+		if (phase === "red") {
+			if (redTask === undefined) throw new Error(`plan ${planId}: RED was spawned without its backend-bound task`);
+			await spawnPhase({
+				runtime,
+				context,
+				planId,
+				phase,
+				child: redTask,
+				childInput: (attempt) => ({
+					planId,
+					attempt,
+					...(task.input.capture === undefined ? {} : { capture: task.input.capture }),
+					...(task.input.workspace === undefined ? {} : { workspace: task.input.workspace }),
+				}),
+			});
+		} else if (phase === "green") await spawnPhase({ runtime, context, planId, phase, child: GreenTask });
 		else await spawnPhase({ runtime, context, planId, phase, child: ProveTask });
 		return;
 	}
 	switch (phase) {
 		case "red":
-			await joinPhase<RedStubResult>({
+			await joinPhase<RedResult>({
 				runtime,
 				context,
 				planId,
 				phase,
 				child,
-				join: { next: "spec-gate" },
+				join: {
+					next: "spec-gate",
+					// A spent budget is a distinct human decision; an unanswered/capture-less run is a failed run.
+					parkOn: (result) =>
+						result.outcome === "budget" ? "budget" : result.outcome === "failed" ? "failed" : undefined,
+					record: (job, result) => {
+						const run = job.runs.findLast((candidate) => candidate.phase === "red");
+						if (run === undefined) return;
+						if (result.conversationId !== undefined) run.conversationId = result.conversationId;
+						if (result.requestId !== undefined) run.requestId = result.requestId;
+					},
+				},
 			});
 			return;
 		case "green":
@@ -233,9 +262,6 @@ async function runPhase(
 			return;
 	}
 }
-
-/** RED: the attempt that produces the spec evidence. */
-const redPhase: JobHandler = async (task, runtime, context) => runPhase(task, runtime, context, "red");
 
 /** GREEN: the attempt that implements the frozen plan. */
 const greenPhase: JobHandler = async (task, runtime, context) => runPhase(task, runtime, context, "green");
@@ -304,21 +330,26 @@ const abortJob: JobHandler = async (task, runtime, context) => {
 	}, context);
 };
 
-export const JobTask = defineTask<JobInput, JobCheckpoint, JobResult>({
-	name: "espec.job",
-	version: 1,
-	initial: () => ({ phase: "plan-gate" }),
-	// Identity migration (Z7): no store predates the release, and the seam keeps the first real bump a normal change.
-	migrate: (input, checkpoint) => ({ input: input as JobInput, checkpoint: checkpoint as JobCheckpoint }),
-	phases: {
-		"plan-gate": planGate,
-		red: redPhase,
-		"spec-gate": specGate,
-		green: greenPhase,
-		prove: provePhase,
-		"promote-gate": promoteGate,
-		promote: promotePhase,
-		"needs-human": needsHuman,
-	},
-	abort: abortJob,
-});
+export type JobTaskToken = Task<JobInput, JobCheckpoint, JobResult, object>;
+
+/** Build the supervisor for one backend-bound RED task (D23). */
+export function createJobTask(redTask: RedTaskToken): JobTaskToken {
+	return defineTask<JobInput, JobCheckpoint, JobResult>({
+		name: "espec.job",
+		version: 1,
+		initial: () => ({ phase: "plan-gate" }),
+		// Identity migration (Z7): no store predates the release, and the seam keeps the first real bump a normal change.
+		migrate: (input, checkpoint) => ({ input: input as JobInput, checkpoint: checkpoint as JobCheckpoint }),
+		phases: {
+			"plan-gate": planGate,
+			red: async (task, runtime, context) => runPhase(task, runtime, context, "red", redTask),
+			"spec-gate": specGate,
+			green: greenPhase,
+			prove: provePhase,
+			"promote-gate": promoteGate,
+			promote: promotePhase,
+			"needs-human": needsHuman,
+		},
+		abort: abortJob,
+	});
+}

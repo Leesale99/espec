@@ -12,10 +12,12 @@
  * delivered in one commit (one wake), the human key is consumed, the intervention routes to `park.from`, and the retry's
  * scope does not route — the spec gate re-opens and RED spends no second attempt.
  *
- * Depends on: `tests/helpers/harness.ts`, `tests/helpers/graph.ts`, `tests/helpers/clock.ts`, `tests/helpers/plan.ts`,
- * and the workflow/state barrels. Consumer: `pnpm test` (Phase 2).
+ * Depends on: `tests/helpers/harness.ts`, `tests/helpers/graph.ts`, `tests/helpers/clock.ts`, `tests/helpers/plan.ts`
+ * (the test-local admission, `sandboxEnv` and the registry), `tests/helpers/backend.ts` (the fake job backend),
+ * `tests/helpers/faux.ts` (the scripted RED model), and the workflow/state barrels. Consumer: `pnpm test` (Phase 2).
  */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -30,7 +32,9 @@ import {
 import { createClock } from "./helpers/clock.ts";
 import { parkedIn } from "./helpers/graph.ts";
 import { openMemory } from "./helpers/harness.ts";
-import { PLAN, commitPlan, workflowRegistry } from "./helpers/plan.ts";
+import { testBackend } from "./helpers/backend.ts";
+import { FAUX_MODEL, fauxModel } from "./helpers/faux.ts";
+import { PLAN, commitPlan, sandboxEnv, workflowRegistry } from "./helpers/plan.ts";
 
 const PLAN_ID = "cache-2026";
 const START = Date.UTC(2026, 11, 9, 9);
@@ -38,10 +42,19 @@ const START = Date.UTC(2026, 11, 9, 9);
 /** Open a Harness over the workflow registry, admit `PLAN`, and hand back the session plus the job's id. */
 async function admitted() {
 	const clock = createClock(START);
-	const { harness, close } = await openMemory({ registry: workflowRegistry(), now: clock.now });
-	const root = await harness.root(BACKGROUND_CONTEXT);
+	const backend = testBackend();
+	// RED is real now: one assistant answer per attempt; a few spare steps keep the mechanic suites focused on gates.
+	const models = fauxModel(Array.from({ length: 8 }, (_, index) => fauxAssistantMessage(`RED spec ${index + 1}`))).models;
+	const tasks = workflowRegistry({ planId: PLAN_ID, backend });
+	const { harness, close } = await openMemory({
+		registry: tasks,
+		now: clock.now,
+		models,
+		env: sandboxEnv(backend),
+	});
+	const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model: FAUX_MODEL } });
 	const { jobTaskId } = await commitPlan({ root, planId: PLAN_ID, plan: PLAN, now: clock.now });
-	return { harness, close, clock, root, jobTaskId };
+	return { harness, close, clock, root, jobTaskId, backend };
 }
 
 /** Start the job and disapprove at the spec gate: the round-0 `needs-human` park every routing test starts from. */

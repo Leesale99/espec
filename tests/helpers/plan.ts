@@ -9,35 +9,84 @@
  * `PlanDoc` with the new `jobTaskId` and the clock, and append the `PlanEvent`. When the controller lands, this file is
  * deleted and nothing in `src/` changes. It lives in `tests/` precisely so `background: true` appears nowhere in `src/`
  * (guard rule 11 asserts that).
- * Depends on: the state barrel (`PlanDoc`, `PlanEvent`, the seed validator) and the workflow barrel (`JobTask`, its
- * siblings for the registry, and `JobInput`). Consumers: `tests/workflow-loop.test.ts`, `tests/parks.test.ts`, and
- * later suites that need an admitted job.
+ * Depends on: the state barrel (`PlanDoc`, `PlanEvent`, `SandboxDoc`, the seed validator, the `JobBackend` port), the
+ * workflow barrel (`createWorkflowTasks`, `JobInput`), the context barrel (the plan sections and RED role pack), and the
+ * fake backend helper. Consumers: the phase suites; the env callback below is test-only until Phase 7 wires the real
+ * composition callback.
  */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
 	createRegistry,
 	defineExtension,
 	type Conversation,
+	type HarnessOptions,
 	type Registry,
 	type TaskId,
 } from "@earendil-works/pi-durable";
-import { PlanDoc, PlanEvent, PlanSeedValidator, type PlanContent } from "../../src/state/index.ts";
+import { RedRolePack, createEspecContext } from "../../src/context/index.ts";
 import {
-	GreenTask,
-	JobTask,
-	ProveTask,
-	PromoteTask,
-	RedTask,
-	type JobInput,
-} from "../../src/workflow/index.ts";
+	PlanDoc,
+	PlanEvent,
+	PlanSeedValidator,
+	SandboxDoc,
+	type JobBackend,
+	type PlanContent,
+} from "../../src/state/index.ts";
+import { createWorkflowTasks, type JobInput, type JobTaskToken } from "../../src/workflow/index.ts";
+import { testBackend } from "./backend.ts";
 
-/** Every workflow task definition, installed under one extension: what a suite opens its Harness with. */
-export function workflowRegistry(): Registry {
+/** The default planId the Phase-2 suites admit; a new suite passes its own to `workflowRegistry`. */
+export const DEFAULT_PLAN_ID = "cache-2026";
+
+/**
+ * The job token the module-level `commitPlan` uses when a suite passes none.
+ *
+ * Built lazily and once: `testBackend()` allocates a temporary directory, and importing this helper must not create
+ * one. Tokens resolve by kind, so this default still finds the registry's own backend-bound `JobTask`.
+ */
+let defaultJobTask: JobTaskToken | undefined;
+function defaultJobTaskToken(): JobTaskToken {
+	defaultJobTask ??= createWorkflowTasks(testBackend()).JobTask;
+	return defaultJobTask;
+}
+
+/** What a suite supplies to build the registry: its plan's context extension and the job backend under test. */
+export type WorkflowRegistryOptions = {
+	planId?: string;
+	/** The job backend the task tree is assembled around (D23); required, so no helper default allocates a workspace. */
+	backend: JobBackend;
+};
+
+/**
+ * Every workflow task definition plus the plan's context extension and the RED role pack: what a suite opens its Harness
+ * with. The tasks are assembled around `backend` (RED is backend-parameterized, D23), and the context extension is
+ * installed under its deterministic per-plan name so a phase conversation's selected extensions resolve.
+ */
+export function workflowRegistry(options: WorkflowRegistryOptions): Registry {
+	const planId = options.planId ?? DEFAULT_PLAN_ID;
+	const tasks = createWorkflowTasks(options.backend);
 	const registry = createRegistry();
 	registry.install(
-		defineExtension({ name: "espec", tasks: [JobTask, RedTask, GreenTask, ProveTask, PromoteTask] }),
+		defineExtension({
+			name: "espec",
+			tasks: [tasks.JobTask, tasks.RedTask, tasks.GreenTask, tasks.ProveTask, tasks.PromoteTask, tasks.CaptureTask],
+		}),
 	);
+	registry.install(createEspecContext(planId));
+	registry.install(RedRolePack);
 	return registry;
+}
+
+/**
+ * The test-only environment callback: a phase conversation's committed `SandboxDoc` resolves through the job backend.
+ * Production wires this in `composition/environment.ts` in Phase 7; until then a suite passes this to `openMemory`.
+ */
+export function sandboxEnv(backend: JobBackend): NonNullable<HarnessOptions["env"]> {
+	return async (target, context) => {
+		const sandbox = await target.read.snapshot(SandboxDoc, target.conversationId, context);
+		if (sandbox?.ref === null || sandbox?.ref === undefined) return undefined;
+		return backend.envFor(sandbox.ref);
+	};
 }
 
 /** A seed the admission validator refused: the typed error the Phase-7 verb throws, in test-local form. */
@@ -60,6 +109,8 @@ export type CommitPlanInput = {
 	plan: unknown;
 	/** The Harness clock, so the plan's stamps agree with the engine's. */
 	now: () => number;
+	/** The job token to create; default is the lazily built module-level token, which resolves by kind in any registry. */
+	jobTask?: JobTaskToken;
 };
 
 /**
@@ -79,7 +130,7 @@ export async function commitPlan(input: CommitPlanInput): Promise<{ jobTaskId: T
 		...(plan.workspace === undefined ? {} : { workspace: plan.workspace }),
 	};
 	const jobTaskId = await input.root.commit(async (tx) => {
-		const created = await tx.createTask(JobTask, jobInput, {
+		const created = await tx.createTask(input.jobTask ?? defaultJobTaskToken(), jobInput, {
 			ownership: { kind: "conversation" },
 			background: true,
 		});
@@ -100,7 +151,8 @@ export const PLAN: PlanContent = {
 		{ action: "Add the cache module with an injectable clock.", files: ["src/session/cache.ts"] },
 		{ action: "Wire the cache into the session store.", files: ["src/session/store.ts"] },
 	],
-	capture: { command: "pnpm test -- tests/session" },
+	// A failing suite is RED's expected evidence; the real command is irrelevant to the durable-mechanics suites.
+	capture: { command: "node -e \"process.exit(1)\"" },
 	prove: [{ name: "typecheck", command: "pnpm typecheck" }],
 	workspace: { backend: "host", target: "main" },
 };

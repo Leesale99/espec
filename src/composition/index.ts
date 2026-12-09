@@ -10,6 +10,7 @@
  * zone touches storage or `Harness.open`. Consumers: the host entry point, the ui projections, and the guard
  * suite.
  *
- * Empty until Phase 7: no verb exists yet, and a barrel exports nothing its zone does not own.
+ * Until Phase 7 the verbs do not exist; the host job backend is this barrel's first export, so the registry and env
+ * callback can be assembled without reaching into composition internals.
  */
-export {};
+export { InvalidPlanId, createHostBackend, type HostBackendOptions } from "./backend-git.ts";

@@ -1,10 +1,11 @@
 /**
  * The check sandwich — intent commit, effect, outcome commit — as the one shape every evidence check shares.
  *
- * What: `commandCheck({ key, input, probe })` journals the intended effect key first-write-wins, runs the injected
- * probe only after that commit returned, and commits the typed outcome `{ passed, exit, outputRef? }` (plus the output
- * line count the streamed-output counter keeps); `checkKey(planId, checkName, attempt)` derives the effect key as a
- * pure function of those three values.
+ * What: `commandCheck({ key, input, probe, verdict? })` journals the intended effect key first-write-wins, runs the
+ * injected probe only after that commit returned, and commits the typed outcome `{ passed, exit, outputRef? }` (plus
+ * the output line count the streamed-output counter keeps); `checkKey(planId, checkName, attempt)` derives the effect
+ * key as a pure function of those three values. `verdict` lets a check whose success is not `exit === 0` — RED's
+ * capture expects the suite to fail — judge the same report without a second executor.
  * Why: a check is the only place the workflow learns an external fact, so a crash between "we ran it" and "it passed"
  * must be recoverable without a second run (design record D6, the effect sandwich): the intent is durable before the
  * effect starts, and an outcome already journaled short-circuits the effect on a rerun. This phase injects the probe so
@@ -37,6 +38,9 @@ export type CheckResult = {
 /** What the effect reports back: its exit code and, optionally, the lines it streamed. */
 export type CheckProbeResult = { exit: number; output?: readonly string[] };
 
+/** How a check judges a report; the default is the ordinary `exit === 0`. */
+export type CheckVerdict = (report: CheckProbeResult) => boolean;
+
 /** The effect itself, injected: this phase runs no external command, so the caller supplies what "runs" it. */
 export type CheckProbe = (input: JsonObject) => CheckProbeResult | Promise<CheckProbeResult>;
 
@@ -60,7 +64,8 @@ export function checkKey(planId: string, checkName: string, attempt: number): st
 	return `check:${planId}:${checkName}:${attempt}`;
 }
 
-/** What `commandCheck` needs: the task's runtime and context, the derived key, the probe's input, and the probe. */
+/** What `commandCheck` needs: the task's runtime and context, the derived key, the probe's input, the probe, and
+ * optionally how to judge a report whose success is not an exit of zero. */
 export type CommandCheckInput = {
 	runtime: CheckRuntime;
 	context: CheckContext;
@@ -70,6 +75,8 @@ export type CommandCheckInput = {
 	input: JsonObject;
 	/** The effect. Runs only after the intent commit returned. */
 	probe: CheckProbe;
+	/** Default: `report.exit === 0`. */
+	verdict?: CheckVerdict;
 };
 
 /**
@@ -95,7 +102,7 @@ export async function commandCheck(args: CommandCheckInput): Promise<void> {
 	const result: CheckResult = {
 		phase: "check",
 		key: intent.key,
-		passed: report.exit === 0,
+		passed: (args.verdict ?? ((candidate) => candidate.exit === 0))(report),
 		exit: report.exit,
 		lines,
 		...(lines === 0 ? {} : { outputRef: `${intent.key}/output` }),

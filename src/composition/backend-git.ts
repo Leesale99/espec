@@ -1,0 +1,336 @@
+/**
+ * The host job backend — git worktrees and a path-scoped environment — the only file in the tree that invokes git.
+ *
+ * What: `createHostBackend({ repository, worktrees?, base? })` implements the `JobBackend` port for the `host` tier:
+ * `prepareJob` creates the job's feature branch and three detached worktrees at one base commit (`spec`, `src`,
+ * `union`) idempotently, reattaching by name and failing closed on a content mismatch; `envFor` returns a
+ * `NodeExecutionEnv` rooted at the reference whose write operations are confined to that directory (T0, D13),
+ * resolving symlinks so a planted link cannot redirect a write out of scope. A planId's shape is checked before it
+ * becomes a worktree path or a git ref. `land`/`verify` are declared by the complete port but fail closed until Phase 6
+ * fills the effect and its probe; `close` removes a worktree by reference.
+ * Why: D23 makes one backend per job own provisioning, environment resolution, landing and teardown, so the workflow
+ * never sees git. Keeping every `git` invocation here is what lets the guards assert "git appears only in
+ * `composition/backend-git.ts`" and what makes the sandbox tiers a drop-in behind the same port later. The worktrees are
+ * detached because git refuses two worktrees on one branch; the feature branch exists for PROTECT/PROMOTE to land.
+ * Every git invocation runs with `gitEnvironment()`, so no ambient `GIT_DIR`/`GIT_WORK_TREE` can redirect the backend.
+ * Depends on: node's `child_process`/`fs`/`path`, pi-durable's `NodeExecutionEnv` and env result types, the state
+ * barrel's backend port, and `jobBranch(planId)`. Consumers: the composition env callback and task registry (Phase 7),
+ * the RED slice's host-backend tests, and Phase 6's PROMOTE/reconcile work.
+ */
+import { execFile as execFileCallback } from "node:child_process";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { promisify } from "node:util";
+import { err, FileError, type ExecutionEnv } from "@earendil-works/pi-durable/env";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import {
+	jobBranch,
+	type JobBackend,
+	type JobExecutionEnv,
+	type JobLandInput,
+	type JobLandResult,
+	type JobPrepareInput,
+	type JobVerifyInput,
+	type JobVerifyResult,
+	type JobWorkspace,
+	type SandboxRef,
+} from "../state/index.ts";
+
+const execFile = promisify(execFileCallback);
+
+/** What the host backend needs: where the repository is, where worktrees go, and an optional base commit. */
+export type HostBackendOptions = {
+	/** The repository checkout whose HEAD (or `base`) the job starts from. */
+	repository: string;
+	/** Root for the job's worktrees; default is `<repository>/.espec/worktrees`. */
+	worktrees?: string;
+	/** The commit every worktree is detached at; default is the repository's `HEAD`. */
+	base?: string;
+};
+
+/**
+ * The one shape a planId may have here: a kebab-case path and ref segment.
+ *
+ * Phase 7's `commitPlan` is the admission validator (the seed's shape); this check is defense in depth, because a planId
+ * becomes `<worktrees>/<planId>` and `refs/heads/<branch>` in this file, and `../` or a ref-hostile character would
+ * escape the worktrees root before git could refuse the branch.
+ */
+const SAFE_PLAN_ID = /^[a-z0-9][a-z0-9-]*$/;
+
+/** A planId the host backend refuses: it is not a safe path or ref segment. */
+export class InvalidPlanId extends Error {
+	readonly planId: string;
+
+	constructor(planId: string) {
+		super(`planId ${JSON.stringify(planId)} is not a kebab-case path/ref segment`);
+		this.name = "InvalidPlanId";
+		this.planId = planId;
+	}
+}
+
+/** The planId after checking its shape; every entry point that joins it into a path or a ref calls this first. */
+function checkedPlanId(planId: string): string {
+	if (!SAFE_PLAN_ID.test(planId)) throw new InvalidPlanId(planId);
+	return planId;
+}
+
+/**
+ * The environment every git invocation runs with: the host's, minus any `GIT_*` variable.
+ *
+ * `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` and their siblings override the repository a
+ * command operates on, so an inherited one would silently point the backend at another checkout. A developer's shell
+ * config (or a git hook's environment) must never decide where a job's worktrees live, so nothing ambient may reach
+ * git. Exported for the test fixture, which runs git with the same rule.
+ */
+export function gitEnvironment(): NodeJS.ProcessEnv {
+	const environment: NodeJS.ProcessEnv = {};
+	for (const [name, value] of Object.entries(process.env)) {
+		if (value !== undefined && !name.startsWith("GIT_")) environment[name] = value;
+	}
+	return environment;
+}
+
+/** Run git in `cwd` and return its trimmed stdout; a failure names the command and git's stderr. */
+async function git(cwd: string, args: readonly string[]): Promise<string> {
+	try {
+		const { stdout } = await execFile("git", args, {
+			cwd,
+			maxBuffer: 16 * 1024 * 1024,
+			env: gitEnvironment(),
+		});
+		return stdout.trim();
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${message}`);
+	}
+}
+
+/**
+ * The base commit of a job: explicitly chosen, or the repository's HEAD at preparation.
+ *
+ * A rerun reattaches against this value and fails closed if HEAD moved. Phase 7's `commitPlan` freezes the resolved SHA
+ * into the job input at admission, so a rerun reattaches against the admitted base instead of whatever HEAD is then.
+ */
+async function resolveBase(repository: string, base: string | undefined): Promise<string> {
+	return base ?? (await git(repository, ["rev-parse", "HEAD"]));
+}
+
+/** The path each worktree of one job occupies. */
+function worktreePaths(root: string): { spec: string; src: string; union: string } {
+	return { spec: join(root, "spec"), src: join(root, "src"), union: join(root, "union") };
+}
+
+/** The paths git currently has registered as worktrees of this repository. */
+async function registeredWorktrees(repository: string): Promise<Set<string>> {
+	const listing = await git(repository, ["worktree", "list", "--porcelain"]);
+	return new Set(
+		listing
+			.split("\n")
+			.filter((line) => line.startsWith("worktree "))
+			.map((line) => resolve(line.slice("worktree ".length))),
+	);
+}
+
+/** Whether `path` is `root` or below it; the containment test on an already absolute, symlink-resolved path. */
+function contains(root: string, path: string): boolean {
+	return path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+}
+
+/** The absolute path a tool named relative to `root`. */
+function absolute(root: string, path: string): string {
+	return resolve(isAbsolute(path) ? path : join(root, path));
+}
+
+/**
+ * `path` resolved through every symlink that exists on the way, or `undefined` when it cannot be resolved safely.
+ *
+ * A write target usually does not exist yet, so this realpaths the deepest existing ancestor and re-appends the
+ * missing components. An existing path that does not realpath is a dangling symlink (or something unreadable): node's
+ * `fs` would create or follow its target, so the answer is `undefined`, never "treat it as absent".
+ */
+function resolvedPath(root: string, path: string): string | undefined {
+	let current = absolute(root, path);
+	const missing: string[] = [];
+	for (;;) {
+		try {
+			return resolve(realpathSync(current), ...missing);
+		} catch {
+			// Anything that exists but does not resolve (a dangling link, an unreadable path, a non-directory ancestor)
+			// is refused rather than treated as absent; only a genuinely missing component is walked up past.
+			let existing: boolean;
+			try {
+				existing = lstatSync(current, { throwIfNoEntry: false }) !== undefined;
+			} catch {
+				return undefined;
+			}
+			if (existing) return undefined;
+			const parent = dirname(current);
+			if (parent === current) return undefined;
+			missing.unshift(basename(current));
+			current = parent;
+		}
+	}
+}
+
+/**
+ * Whether a write to `path` stays inside `root` once symlinks are resolved: the real T0 test (D13).
+ *
+ * A lexical check is not enough: node's `fs.writeFile` follows symlinks, so a link planted in the base repository
+ * content (`reports -> /etc`) would redirect a write outside the declared scope. Resolving the target through the
+ * filesystem and re-checking containment refuses a symlink out of the worktree exactly as a literal `../` is refused,
+ * and a dangling link is refused too, since following it would create a file outside the scope.
+ */
+function writableWithin(root: string, path: string): boolean {
+	const resolved = resolvedPath(root, path);
+	return resolved !== undefined && contains(root, resolved);
+}
+
+/** A path write the scope refuses, as the env's own typed failure, never a throw. */
+function denied(path: string, root: string): Promise<ReturnType<typeof err<never, FileError>>> {
+	return Promise.resolve(err(new FileError("permission_denied", `write outside ${root} is not permitted`, path)));
+}
+
+/**
+ * Confine an environment's path mutations to `root` (T0 path scoping, D13).
+ *
+ * Reads stay freely available (the CLI needs to inspect the job), while every operation that can create, change,
+ * rename, or remove a path is checked first and fails with `permission_denied` outside the declared scope, following
+ * symlinks before deciding. Shell execution keeps the environment's `cwd`; a backend that mounts a real sandbox replaces
+ * this wrapper entirely.
+ *
+ * The exec trust boundary: a scoped `exec` is scoped by cwd, not by path. The capture command is human-committed plan
+ * content, so its reach is the plan author's trust rather than a T0 gap — T0 scopes tool *writes*, which this wrapper
+ * owns.
+ */
+function scopedEnv(base: ExecutionEnv, root: string): ExecutionEnv {
+	const overrides: Partial<ExecutionEnv> = {
+		writeFile: (path, content, context) =>
+			writableWithin(root, path) ? base.writeFile(absolute(root, path), content, context) : denied(path, root),
+		appendFile: (path, content, context) =>
+			writableWithin(root, path) ? base.appendFile(absolute(root, path), content, context) : denied(path, root),
+		truncateFile: (path, size, context) =>
+			writableWithin(root, path) ? base.truncateFile(absolute(root, path), size, context) : denied(path, root),
+		flushFile: (path, context) =>
+			writableWithin(root, path) ? base.flushFile(absolute(root, path), context) : denied(path, root),
+		flushDir: (path, context) =>
+			writableWithin(root, path) ? base.flushDir(absolute(root, path), context) : denied(path, root),
+		renameFile: (sourcePath, destinationPath, context) =>
+			writableWithin(root, sourcePath) && writableWithin(root, destinationPath)
+				? base.renameFile(absolute(root, sourcePath), absolute(root, destinationPath), context)
+				: denied(destinationPath, root),
+		createDir: (path, options, context) =>
+			writableWithin(root, path) ? base.createDir(absolute(root, path), options, context) : denied(path, root),
+		remove: (path, options, context) =>
+			writableWithin(root, path) ? base.remove(absolute(root, path), options, context) : denied(path, root),
+	};
+	return new Proxy(base, {
+		get(target, property, receiver) {
+			if (typeof property === "string" && property in overrides) {
+				return overrides[property as keyof ExecutionEnv];
+			}
+			const value = Reflect.get(target, property, receiver) as unknown;
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+		set(target, property, value, receiver) {
+			return Reflect.set(target, property, value, receiver);
+		},
+	}) as ExecutionEnv;
+}
+
+/** One host backend instance, keyed by its options. */
+class HostBackend implements JobBackend {
+	readonly name = "host";
+	readonly #repository: string;
+	readonly #worktrees: string;
+	readonly #base: string | undefined;
+
+	constructor(options: HostBackendOptions) {
+		this.#repository = resolve(options.repository);
+		this.#worktrees = resolve(options.worktrees ?? join(this.#repository, ".espec", "worktrees"));
+		this.#base = options.base;
+	}
+
+	async prepareJob(input: JobPrepareInput): Promise<JobWorkspace> {
+		const repository = this.#repository;
+		// The planId is a path segment and a ref segment; refuse a shape that could escape either before it is joined.
+		const planId = checkedPlanId(input.planId);
+		const base = await resolveBase(repository, this.#base);
+		const branch = jobBranch(planId);
+		const root = join(this.#worktrees, planId);
+		const paths = worktreePaths(root);
+		await mkdir(root, { recursive: true });
+
+		// The feature branch is deterministic; an existing one must still point at the job's base, or this is a
+		// different job wearing the same planId and we fail closed instead of landing someone else's work.
+		const existingBranch = await git(repository, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`])
+			.then((tip) => tip)
+			.catch(() => undefined);
+		if (existingBranch === undefined) await git(repository, ["branch", branch, base]);
+		else if (existingBranch !== base) {
+			throw new Error(
+				`job ${planId}: branch ${branch} is at ${existingBranch}, expected its base ${base}; refusing to reattach`,
+			);
+		}
+
+		const registered = await registeredWorktrees(repository);
+		for (const path of [paths.spec, paths.src, paths.union]) {
+			if (existsSync(path)) {
+				if (!registered.has(path)) {
+					throw new Error(`job ${planId}: ${path} exists but is not a worktree of ${repository}`);
+				}
+				const tip = await git(path, ["rev-parse", "HEAD"]);
+				if (tip !== base) {
+					throw new Error(
+						`job ${planId}: worktree ${path} is at ${tip}, expected its base ${base}; refusing to reattach`,
+					);
+				}
+				continue;
+			}
+			await git(repository, ["worktree", "add", "--detach", path, base]);
+		}
+
+		return {
+			planId,
+			branch,
+			base,
+			spec: { kind: "worktree", path: paths.spec },
+			src: { kind: "worktree", path: paths.src },
+			union: { kind: "union", path: paths.union, worktrees: [paths.spec, paths.src] },
+		};
+	}
+
+	/**
+	 * The reference's environment, with the scope root resolved through symlinks.
+	 *
+	 * Realpathing the root keeps the lexical containment test honest on hosts whose temp or checkout paths are themselves
+	 * links (`/var` → `/private/var` on macOS), and it is what makes `writableWithin()` compare resolved paths.
+	 */
+	envFor(ref: SandboxRef): JobExecutionEnv | undefined {
+		if (ref.kind === "sandbox") return undefined;
+		if (!existsSync(ref.path)) return undefined;
+		const root = realpathSync(resolve(ref.path));
+		return scopedEnv(new NodeExecutionEnv({ cwd: root }), root);
+	}
+
+	async land(_input: JobLandInput): Promise<JobLandResult> {
+		throw new Error("the host backend's land arrives in Phase 6; the port is complete but the effect is not");
+	}
+
+	async verify(_input: JobVerifyInput): Promise<JobVerifyResult> {
+		throw new Error("the host backend's verify arrives in Phase 6; the port is complete but the probe is not");
+	}
+
+	async close(ref: SandboxRef): Promise<void> {
+		if (ref.kind === "sandbox") return;
+		const registered = await registeredWorktrees(this.#repository);
+		const path = resolve(ref.path);
+		if (!registered.has(path)) return;
+		await git(this.#repository, ["worktree", "remove", "--force", path]);
+	}
+}
+
+/** Build the host backend (D23): the only `JobBackend` implementation the MVP ships. */
+export function createHostBackend(options: HostBackendOptions): JobBackend {
+	return new HostBackend(options);
+}
