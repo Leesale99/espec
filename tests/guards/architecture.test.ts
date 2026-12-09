@@ -1,19 +1,23 @@
 /**
  * Architecture guards — the AGENTS.md zone contract as named, runnable assertions over `src/`.
  *
- * What: rule 10's import allowlist, per zone, starting with the vocabulary zone (`src/state/`), which lands with the
- * first code that could cross a zone boundary (Phase 1, AGENTS.md "guards ship with the crossing code").
- * Why: the contract's import direction decays silently under ordinary edits, so a boundary needs an assertion that
- * fails on violation instead of a convention a reviewer must remember. Each rule below is one `node:test` case with
- * the rule's number and subject in its name, so a red run names the broken boundary. Phase 9 completes the suite
- * (every rule, the remaining zones, and the AST upgrade of the sole-writer and import checks); this file is the
- * seed those additions land in, and the matcher below is deliberately one named helper so the upgrade replaces one
+ * What: rule 10's import allowlist per zone (the vocabulary zone from Phase 1, the workflow zone from Phase 2), and the
+ * Phase-2 ownership assertions that land with the first code to cross each boundary: rule 1 (tasks defined only in
+ * `workflow/`, `espec.` names, `version` + `migrate`), rule 2 (the `JobDoc` writers), rule 5 (no external command outside
+ * `workflow/checks/`), rule 9 (`signals:` only in the park helpers) and rule 11 (`background: true` nowhere in `src/`).
+ * Why: the contract's import direction and sole-writer rules decay silently under ordinary edits, so a boundary needs an
+ * assertion that fails on violation instead of a convention a reviewer must remember. Each rule below is one
+ * `node:test` case named after its rule and subject, so a red run names the broken boundary. Phase 9 completes the suite
+ * (the remaining zones, the line-ceiling and comment proxies, and the AST upgrade of the sole-writer and import checks);
+ * this file is the seed those additions land in, and the matchers below are named helpers so the upgrade replaces a
  * function instead of every assertion.
  *
- * Scope: every `.ts` file under `src/`, read with `node:fs` — the same type-stripped sources the tests import. The
- * scan is a text proxy today: a specifier built at run time (`import("./" + name)`) is invisible to it, and review
- * owns what a proxy cannot see. Depends on: `node:fs`, `node:path`, `node:test`, `node:assert`. Consumers:
- * `pnpm test` and every reviewer of `src/`.
+ * Scope: every `.ts` file under `src/`, read with `node:fs` — the same type-stripped sources the tests import. Every
+ * scan here is a text proxy: a specifier built at run time (`import("./" + name)`) is invisible to it, a document family
+ * reached through an alias (`const j = job; j.park = …`) is invisible to the sole-writer scan, and a string containing a
+ * comment marker can confuse the comment stripper. Review owns what a proxy cannot see; Phase 9's AST pass closes the two
+ * holes named in design §10. Depends on: `node:fs`, `node:path`, `node:test`, `node:assert`. Consumers: `pnpm test` and
+ * every reviewer of `src/`.
  */
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
@@ -23,6 +27,7 @@ import { fileURLToPath } from "node:url";
 
 const SRC = fileURLToPath(new URL("../../src", import.meta.url));
 const STATE = join(SRC, "state");
+const WORKFLOW = join(SRC, "workflow");
 
 /** One source file, read once: where it is, and what it says. */
 type Source = {
@@ -33,7 +38,7 @@ type Source = {
 	readonly text: string;
 };
 
-/** Every TypeScript source under `directory`, sorted so failures read identically on every run. */
+/** Every TypeScript source directly in `directory`, sorted so failures read identically on every run. */
 function sourcesUnder(directory: string, prefix: string): Source[] {
 	return readdirSync(directory, { withFileTypes: true })
 		.filter((entry) => entry.isFile() && entry.name.endsWith(".ts"))
@@ -42,6 +47,24 @@ function sourcesUnder(directory: string, prefix: string): Source[] {
 			return { path, rel: `${prefix}${entry.name}`, text: readFileSync(path, "utf8") };
 		})
 		.sort((left, right) => left.rel.localeCompare(right.rel));
+}
+
+/** Every TypeScript source under `directory`, recursively — `workflow/checks/` is a module of its own. */
+function sourcesDeep(directory: string, prefix: string): Source[] {
+	const found: Source[] = [];
+	for (const entry of readdirSync(directory, { withFileTypes: true })) {
+		const path = join(directory, entry.name);
+		if (entry.isDirectory()) found.push(...sourcesDeep(path, `${prefix}${entry.name}/`));
+		else if (entry.isFile() && entry.name.endsWith(".ts")) {
+			found.push({ path, rel: `${prefix}${entry.name}`, text: readFileSync(path, "utf8") });
+		}
+	}
+	return found.sort((left, right) => left.rel.localeCompare(right.rel));
+}
+
+/** One source's code with its comments removed: prose that names a token is not the token. */
+function codeOf(text: string): string {
+	return text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
 }
 
 /**
@@ -76,6 +99,32 @@ function isAllowedStateImport(specifier: string): boolean {
 	return specifier.startsWith("./") && !specifier.includes("../");
 }
 
+/**
+ * Whether one specifier is inside the workflow zone's allowlist: pi-durable's root (never `/storage`, which only
+ * composition may open), pi-schema, the state barrel, and the zone's own files. The state barrel is at `../state/` from
+ * `workflow/` and `../../state/` from `workflow/checks/`.
+ */
+function isAllowedWorkflowImport(specifier: string): boolean {
+	if (specifier === "@earendil-works/pi-durable" || specifier === "@earendil-works/pi-schema") return true;
+	if (specifier === "../state/index.ts" || specifier === "../../state/index.ts") return true;
+	return specifier.startsWith("./") && !specifier.includes("../");
+}
+
+/** The files allowed to mention the `JobDoc` family: its definition, its re-export, and the supervisor's writers. */
+const JOB_DOC_FILES = new Set([
+	"state/job.ts",
+	"state/index.ts",
+	"workflow/job.ts",
+	"workflow/needs-human.ts",
+	"workflow/phase-runs.ts",
+]);
+
+/**
+ * A command execution the guard refuses outside `workflow/checks/`: a `child_process` import, or one of node's
+ * exec/spawn entry points. Deliberately narrow — it catches the spellings a real executor uses, and review owns the rest.
+ */
+const EXECUTION = /child_process|\bexecSync\b|\bexecFileSync\b|\bexecFile\b|\b(?:exec|spawn|fork)\s*\(/;
+
 test("rule 10 (state): src/state/ imports only pi-durable's root, pi-schema, and its own files", () => {
 	const zone = sourcesUnder(STATE, "state/");
 	assert.ok(zone.length > 0, "the vocabulary zone should have sources to scan");
@@ -90,5 +139,99 @@ test("rule 10 (state): src/state/ imports only pi-durable's root, pi-schema, and
 		violations,
 		[],
 		`the state zone may import only @earendil-works/pi-durable, @earendil-works/pi-schema, and ./siblings:\n${violations.join("\n")}`,
+	);
+});
+
+test("rule 10 (workflow): src/workflow/ imports only pi-durable's root, pi-schema, the state barrel, and its own files", () => {
+	const zone = sourcesDeep(WORKFLOW, "workflow/");
+	assert.ok(zone.length > 0, "the workflow zone should have sources to scan");
+
+	const violations = zone.flatMap((source) =>
+		importSpecifiers(source.text)
+			.filter((specifier) => !isAllowedWorkflowImport(specifier))
+			.map((specifier) => `src/${source.rel} imports ${JSON.stringify(specifier)}`),
+	);
+
+	assert.deepEqual(
+		violations,
+		[],
+		`the workflow zone may import only @earendil-works/pi-durable, @earendil-works/pi-schema, ../state/index.ts, and ./siblings:\n${violations.join("\n")}`,
+	);
+});
+
+test("rule 1: tasks are defined only in src/workflow/, are `espec.`-prefixed, and declare version + migrate", () => {
+	const all = sourcesDeep(SRC, "");
+	const definitions = all.filter((source) => /\bdefineTask\b/.test(codeOf(source.text)));
+	assert.ok(definitions.length >= 5, "the supervisor and its four phase tasks are defined");
+
+	// The proxy asserts a file-level property: one definition per file is the file-shape rule, so each file that names
+	// `defineTask` must be a workflow file whose task name, version and migration are present.
+	const outside = definitions.filter((source) => !source.rel.startsWith("workflow/")).map((source) => `src/${source.rel}`);
+	assert.deepEqual(outside, [], "defineTask appears only under src/workflow/");
+
+	const names = definitions.flatMap((source) =>
+		[...codeOf(source.text).matchAll(/\bname:\s*"([^"]+)"/g)].map((match) => match[1] ?? ""),
+	);
+	assert.ok(names.length >= definitions.length, "every definition names its task kind");
+	assert.deepEqual(
+		names.filter((name) => !/^espec\./.test(name)),
+		[],
+		"every task name is `espec.`-prefixed",
+	);
+
+	const incomplete = definitions
+		.filter((source) => !/\bversion:\s*\d+/.test(codeOf(source.text)) || !/\bmigrate\s*[:(]/.test(codeOf(source.text)))
+		.map((source) => `src/${source.rel}`);
+	assert.deepEqual(
+		incomplete,
+		[],
+		`every definition declares \`version\` and a \`migrate\` (identity stubs are required, Z7):\n${incomplete.join("\n")}`,
+	);
+});
+
+test("rule 2 (JobDoc): the family is mentioned only by its definition and the supervisor's writers", () => {
+	const all = sourcesDeep(SRC, "");
+	const mentioning = all.filter((source) => /\bJobDoc\b/.test(codeOf(source.text))).map((source) => source.rel);
+	assert.ok(mentioning.length > 0, "the family is defined and written somewhere");
+	const outside = mentioning.filter((rel) => !JOB_DOC_FILES.has(rel));
+	assert.deepEqual(
+		outside,
+		[],
+		`JobDoc is written only by workflow/job.ts, workflow/phase-runs.ts and workflow/needs-human.ts:\n${outside.join("\n")}`,
+	);
+
+	// Proxies stop here: an alias (`const job = …; job.park = …`) is not detected, and Phase 9's AST pass owns it.
+	assert.ok(mentioning.includes("workflow/job.ts"), "the supervisor still writes the family");
+});
+
+test("rule 5: no external command executes in src/, where workflow/checks/ is the only executor", () => {
+	const all = sourcesDeep(SRC, "");
+	const offenders = all
+		.filter((source) => EXECUTION.test(codeOf(source.text)) && !source.rel.startsWith("workflow/checks/"))
+		.map((source) => `src/${source.rel}`);
+	assert.deepEqual(
+		offenders,
+		[],
+		`external verification commands appear only under workflow/checks/ (empty of executors today):\n${offenders.join("\n")}`,
+	);
+});
+
+test("rule 9: only the park helpers commit a sleeping state that carries `signals`", () => {
+	const zone = sourcesDeep(WORKFLOW, "workflow/");
+	const holders = zone.filter((source) => /\bsignals\s*:/.test(codeOf(source.text))).map((source) => source.rel);
+	assert.deepEqual(
+		holders,
+		["workflow/needs-human.ts"],
+		"gateSleep/parkForHuman own every signals-carrying sleep, so the Z2 deadline cannot be bypassed",
+	);
+});
+
+test("rule 11: `background: true` appears nowhere in src/ until the controller's commitPlan owns the anchor", () => {
+	const all = sourcesDeep(SRC, "");
+	const offenders = all.filter((source) => /background\s*:\s*true/.test(codeOf(source.text))).map((source) => source.rel);
+	assert.deepEqual(
+		offenders,
+		[],
+		`the one sanctioned anchor is the test-local commitPlan today; Phase 7 flips this to exactly one, in composition/controller.ts:\n${offenders.join("\n")}`,
 	);
 });

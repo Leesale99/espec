@@ -1,0 +1,214 @@
+/**
+ * The supervisor's spawn/join bookkeeping: one atomic create-and-wait commit per spawned child, and one advancing
+ * commit per joined child.
+ *
+ * What: `spawnPhase` (create a phase child, register its `PhaseRun`, spend its attempt, and commit
+ * `{ status: "waiting", on: [child], policy: "allSettled" }` in ONE commit), `joinPhase` (read `runtime.outcomes`,
+ * record the run's end and the phase's own evidence in the advancing commit, or park the job when the child failed),
+ * `spawnPromote`/`joinPromote` (the landing child, which mints no `PhaseRun` and spends no attempt), and `endRun`.
+ * Why: a crash between "create the child" and "wait for it" would orphan work, so creation, registration and the wait
+ * are one commit — and the child id lives in that same commit's checkpoint, which is what makes a rerun join the child
+ * it already created instead of creating a second one. The join is `allSettled` everywhere: `failFast` needs owned
+ * children and the supervisor deliberately never uses it (design constraint (a)).
+ * Depends on: `needs-human.ts` (a failed run parks, and the checkpoint builder is shared), the state vocabulary, and
+ * pi-durable's task DSL. Consumers: `job.ts` only; nothing outside the zone sees these helpers.
+ *
+ * The fork point: Phase 3 makes an intra-phase retry fork the phase's own latest conversation instead of creating a
+ * fresh one. Nothing here forks yet — `tx.createTask` names no conversation, so each phase child starts its own — and
+ * this comment marks the seam where the fork decision will be made, so a reviewer can see the omission is deliberate.
+ */
+import { JobDoc, type JobDocValue, type JobPhase, type ParkReason, type PhaseRun } from "../state/index.ts";
+import type { Task, TaskId } from "@earendil-works/pi-durable";
+import { checkpointAt, parkForHuman } from "./needs-human.ts";
+import type { JobContext, JobResult, JobRuntime } from "./job.ts";
+
+/** The phases the supervisor registers as `PhaseRun`s; the state vocabulary owns the set, so the two cannot drift. */
+export type SpawnedPhase = PhaseRun["phase"];
+
+/** What a spawned phase task is given: the plan it works on and the attempt number it spends. */
+export type PhaseAttemptInput = { planId: string; attempt: number };
+
+/** The v1 stub checkpoint every phase task has: one immediately-terminal phase. Real bodies land in Phases 3–6. */
+export type PhaseStubState = { phase: "run" };
+
+/** How a completed phase run is read: the phase it advances to, whether it still parks, and what that commit records. */
+export type PhaseJoin<CR> = {
+	/** The checkpoint a completed run advances to. */
+	next: JobPhase;
+	/** A park reason a *completed* run still yields (PROVE's failed verdict), when the phase has one. */
+	parkOn?: (result: CR) => ParkReason | undefined;
+	/** Evidence the advancing commit carries beyond the run receipt — a proof verdict, for example. */
+	record?: (job: JobDocValue, result: CR, at: number) => void;
+};
+
+/**
+ * The create-and-wait commit both spawn helpers use.
+ *
+ * `spend` runs inside the commit and returns the attempt number the child's input and its run share; `record` lands
+ * the rest of the bookkeeping in that same commit, so a rerun sees one child, one attempt, and one run.
+ */
+async function startChild<CI, CR>(input: {
+	runtime: JobRuntime;
+	context: JobContext;
+	planId: string;
+	phase: JobPhase;
+	child: Task<CI, PhaseStubState, CR, object>;
+	childInput: (attempt: number) => CI;
+	spend: (job: JobDocValue) => number;
+	record?: (job: JobDocValue, at: number, attempt: number) => void;
+}): Promise<void> {
+	await input.runtime.commit(async (tx) => {
+		const job = await tx.doc(JobDoc, input.planId, { planId: input.planId });
+		const attempt = input.spend(job);
+		const child = await tx.createTask(input.child, input.childInput(attempt), {
+			ownership: { kind: "task", taskId: input.runtime.taskId },
+		});
+		job.phase = input.phase;
+		input.record?.(job, input.runtime.now(), attempt);
+		return {
+			status: "waiting",
+			checkpoint: checkpointAt(input.phase, child),
+			on: [child],
+			policy: "allSettled",
+		};
+	}, input.context);
+}
+
+/** Spawn one phase attempt and wait for it: the run is registered and the attempt spent in the creating commit. */
+export async function spawnPhase<CR>(input: {
+	runtime: JobRuntime;
+	context: JobContext;
+	planId: string;
+	phase: SpawnedPhase;
+	child: Task<PhaseAttemptInput, PhaseStubState, CR, object>;
+}): Promise<void> {
+	const { planId, phase } = input;
+	await startChild({
+		runtime: input.runtime,
+		context: input.context,
+		planId,
+		phase,
+		child: input.child,
+		childInput: (attempt) => ({ planId, attempt }),
+		spend: (job) => {
+			const attempt = job.attempts[phase] + 1;
+			job.attempts[phase] = attempt;
+			return attempt;
+		},
+		record: (job, at, attempt) => {
+			job.runs.push({ phase, attempt, startedAt: at });
+		},
+	});
+}
+
+/** Spawn the landing child and wait for it: no `PhaseRun` and no attempt, because the effect has its own receipt. */
+export async function spawnPromote<CI, CR>(input: {
+	runtime: JobRuntime;
+	context: JobContext;
+	planId: string;
+	child: Task<CI, PhaseStubState, CR, object>;
+	childInput: CI;
+}): Promise<void> {
+	await startChild({
+		runtime: input.runtime,
+		context: input.context,
+		planId: input.planId,
+		phase: "promote",
+		child: input.child,
+		childInput: () => input.childInput,
+		spend: () => 0,
+	});
+}
+
+/** Join one phase run: `allSettled` on the child the checkpoint named, then one commit that records the run's end and
+ * advances — or a park with reason `failed` when the run did not complete.
+ *
+ * The checkpoint carries the child as an untyped `TaskId` (a checkpoint is plain JSON), so the completed result is cast
+ * to the caller's `CR`: the caller is the phase that spawned the child, and it is the only one that knows the task kind.
+ */
+export async function joinPhase<CR>(input: {
+	runtime: JobRuntime;
+	context: JobContext;
+	planId: string;
+	phase: SpawnedPhase;
+	child: TaskId;
+	gateTimeoutMs?: number;
+	join: PhaseJoin<CR>;
+}): Promise<void> {
+	const [outcome] = await input.runtime.outcomes([input.child], input.context);
+	if (outcome === undefined || outcome.status !== "completed") {
+		await parkForHuman({
+			runtime: input.runtime,
+			context: input.context,
+			planId: input.planId,
+			from: input.phase,
+			reason: "failed",
+			gateTimeoutMs: input.gateTimeoutMs,
+			record: (job, at) => endRun(job, input.phase, at),
+		});
+		return;
+	}
+	const result = outcome.result as CR;
+	const reason = input.join.parkOn?.(result);
+	if (reason !== undefined) {
+		await parkForHuman({
+			runtime: input.runtime,
+			context: input.context,
+			planId: input.planId,
+			from: input.phase,
+			reason,
+			gateTimeoutMs: input.gateTimeoutMs,
+			record: (job, at) => {
+				endRun(job, input.phase, at);
+				input.join.record?.(job, result, at);
+			},
+		});
+		return;
+	}
+	const at = input.runtime.now();
+	await input.runtime.commit(async (tx) => {
+		const job = await tx.doc(JobDoc, input.planId, { planId: input.planId });
+		endRun(job, input.phase, at);
+		input.join.record?.(job, result, at);
+		job.phase = input.join.next;
+		return { status: "running", checkpoint: checkpointAt(input.join.next) };
+	}, input.context);
+}
+
+/** Join the landing child: a completed run ends the job `proved`, anything else parks it for a human. */
+export async function joinPromote<CR>(input: {
+	runtime: JobRuntime;
+	context: JobContext;
+	planId: string;
+	child: TaskId;
+	gateTimeoutMs?: number;
+	record?: (job: JobDocValue, result: CR, at: number) => void;
+}): Promise<void> {
+	const [outcome] = await input.runtime.outcomes([input.child], input.context);
+	if (outcome === undefined || outcome.status !== "completed") {
+		await parkForHuman({
+			runtime: input.runtime,
+			context: input.context,
+			planId: input.planId,
+			from: "promote",
+			reason: "failed",
+			gateTimeoutMs: input.gateTimeoutMs,
+		});
+		return;
+	}
+	const at = input.runtime.now();
+	const result: JobResult = { planId: input.planId, outcome: "proved", at };
+	await input.runtime.commit(async (tx) => {
+		const job = await tx.doc(JobDoc, input.planId, { planId: input.planId });
+		input.record?.(job, outcome.result as CR, at);
+		job.outcome = "proved";
+		return { status: "terminal", outcome: { status: "completed", result } };
+	}, input.context);
+}
+
+/** Close the run a phase just finished: its `endedAt` on the last run of that phase at the spent attempt. */
+function endRun(job: JobDocValue, phase: SpawnedPhase, at: number): void {
+	const attempt = job.attempts[phase];
+	const run = job.runs.findLast((candidate) => candidate.phase === phase && candidate.attempt === attempt);
+	if (run !== undefined && run.endedAt === undefined) run.endedAt = at;
+}

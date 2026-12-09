@@ -1,0 +1,365 @@
+/**
+ * JobTask — the supervisor: the RED/GREEN/PROVE loop as durable engine code, holding the gates, the spawn/join
+ * decisions, the failed-run and disapproval parks, and the terminal outcome.
+ *
+ * What: `espec.job` version 1 with exactly the eight checkpoint phases of `JOB_PHASES` (a terminal state is an outcome,
+ * not a checkpoint): `plan-gate` sleeps on `StartRequest`, `red`/`green`/`prove` spawn one phase child and join it
+ * `allSettled`, `spec-gate` sleeps on `SpecApproval`, `promote-gate` sleeps on `PromoteRequest`, `promote` spawns the
+ * landing child and settles the job, and `needs-human` routes the parked job on whatever woke it. Its abort handler
+ * commits the terminal `aborted` outcome and records it on the job.
+ * Why: the loop must not be a prompt a model can soften. Every transition here is one commit on the job document, every
+ * gate is a typed signal under a key both sides derive from committed receipts, and every park is a receipt a human can
+ * audit — so a reviewer reads the flowchart from this file and `needs-human.ts` alone. `JobDoc` is written by this file
+ * and its in-zone helpers and nowhere else (rule 2); no gate sleep or park carries `signals` except through
+ * `gateSleep`/`parkForHuman` (rule 9), which is what keeps the Z2 deadline from being bypassed.
+ * Depends on: the state vocabulary (JobDoc, the five signals, the plan and attempt key functions), `needs-human.ts`,
+ * `phase-runs.ts`, and the four phase task definitions. Consumers: `commitPlan` (Phase 7) creates it; the phase sections
+ * and UI watchers read `JobDoc`; the guard suite asserts who may write what.
+ *
+ * Deliberately absent in this phase: the spec gate freezes no `approvedPlan` (Z3/R-7.6 freezes it in the same commit as
+ * the receipt, inside the Phase-7 verb-driven gate), and PROMOTE mints no promotion receipt (Phase 6 runs the effect).
+ * Both are one addition to the commits below, and the job document's fields already exist for them.
+ */
+import { defineTask, type PhaseHandler, type TaskId } from "@earendil-works/pi-durable";
+import {
+	JobDoc,
+	ProofDoc,
+	PromoteRequest,
+	SpecApproval,
+	StartRequest,
+	type GateReceipt,
+	type JobOutcome,
+	type PlanContent,
+	type PlanProveCheck,
+	type PlanWorkspace,
+	type SpecApprovalReceipt,
+} from "../state/index.ts";
+import { gateAnswer, gateSleep, parkForHuman, readJob, routeParkedJob } from "./needs-human.ts";
+import { joinPhase, joinPromote, spawnPhase, spawnPromote } from "./phase-runs.ts";
+import { RedTask, type RedStubResult } from "./red.ts";
+import { GreenTask, type GreenStubResult } from "./green.ts";
+import { ProveTask, type ProveStubResult } from "./prove.ts";
+import { PromoteTask, type PromoteStubResult } from "./promote.ts";
+
+/**
+ * The job's frozen input: what `commitPlan` writes into the task at admission and the phases read forever after.
+ *
+ * `gateTimeoutMs` is the host's gate policy snapshotted per job (Z2) — not a setting, so a later policy change cannot
+ * retime gates that are already asleep. The plan's capture command, prove suite and workspace travel here so the phases
+ * never re-read a plan a human may amend mid-run.
+ */
+export type JobInput = {
+	planId: string;
+	/** The plan's test command; RED's capture evidence runs it (Phase 3). */
+	capture?: PlanContent["capture"];
+	/** The plan's evidence suite; PROVE runs it (Phase 5). */
+	prove?: PlanProveCheck[];
+	/** The backend selection and landing target, frozen at admission (D23). */
+	workspace?: PlanWorkspace;
+	/** Host gate policy: when set, every gate sleep and park commits `now + gateTimeoutMs` as its deadline. */
+	gateTimeoutMs?: number;
+};
+
+/**
+ * The job's durable checkpoint: one member per phase, plus the child a spawn/join phase is waiting on.
+ *
+ * The union (not one object with a `phase` field) is what lets a phase handler narrow to its own phase; `child` is
+ * declared on every member so the join decision reads one property whichever phase holds it. A checkpoint carrying a
+ * `child` means "this phase already spawned its run" — that is the crash-safe half of R-2.3.
+ */
+export type JobCheckpoint =
+	| { phase: "plan-gate"; child?: TaskId }
+	| { phase: "red"; child?: TaskId }
+	| { phase: "spec-gate"; child?: TaskId }
+	| { phase: "green"; child?: TaskId }
+	| { phase: "prove"; child?: TaskId }
+	| { phase: "promote-gate"; child?: TaskId }
+	| { phase: "promote"; child?: TaskId }
+	| { phase: "needs-human"; child?: TaskId };
+
+/** How a job ended, as the supervisor's own result carries it. */
+export type JobResult = { planId: string; outcome: JobOutcome; at: number };
+
+/**
+ * The three types a job phase handler receives, derived from pi-durable's `PhaseHandler` so the zone needs no chord
+ * import (the workflow allowlist is pi-durable's root, pi-schema, and the state barrel).
+ */
+type JobHandler = PhaseHandler<JobInput, JobCheckpoint, JobCheckpoint, JobResult, object>;
+export type JobTaskRecord = Parameters<JobHandler>[0];
+export type JobRuntime = Parameters<JobHandler>[1];
+export type JobContext = Parameters<JobHandler>[2];
+
+/** Record a gate's consumed decision, whole-field, in the commit that also advances the phase. */
+function startReceipt(key: string, entry: number, at: number): GateReceipt {
+	return { key, entry, at };
+}
+
+/**
+ * The plan gate: sleep on `StartRequest`, then hand the job to RED.
+ *
+ * A first entry sleeps on the plan key; a gate re-opened from a park sleeps one entry outward (R-2.2), and the entry
+ * number it records is the one its key names, so the receipt and the address cannot disagree.
+ */
+const planGate: JobHandler = async (task, runtime, context) => {
+	const { planId } = task.input;
+	const job = await readJob(runtime, context, planId);
+	const receipt = job?.gates.start;
+	if (task.state.wake === undefined) {
+		await gateSleep({
+			runtime,
+			context,
+			planId,
+			token: StartRequest,
+			receipt,
+			checkpoint: { phase: "plan-gate" },
+			gateTimeoutMs: task.input.gateTimeoutMs,
+		});
+		return;
+	}
+	const answer = await gateAnswer({
+		runtime,
+		context,
+		task,
+		planId,
+		token: StartRequest,
+		receipt,
+		from: "plan-gate",
+		gateTimeoutMs: task.input.gateTimeoutMs,
+	});
+	if (answer === undefined) return;
+	await runtime.commit(async (tx) => {
+		const doc = await tx.doc(JobDoc, planId, { planId });
+		doc.gates.start = startReceipt(answer.key, answer.entry, runtime.now());
+		doc.phase = "red";
+		return { status: "running", checkpoint: { phase: "red" } };
+	}, context);
+};
+
+/** The spec gate: sleep on `SpecApproval`; an approval advances to GREEN, a disapproval parks the job. */
+const specGate: JobHandler = async (task, runtime, context) => {
+	const { planId } = task.input;
+	const job = await readJob(runtime, context, planId);
+	const receipt = job?.gates.spec;
+	if (task.state.wake === undefined) {
+		await gateSleep({
+			runtime,
+			context,
+			planId,
+			token: SpecApproval,
+			receipt,
+			checkpoint: { phase: "spec-gate" },
+			gateTimeoutMs: task.input.gateTimeoutMs,
+		});
+		return;
+	}
+	const answer = await gateAnswer({
+		runtime,
+		context,
+		task,
+		planId,
+		token: SpecApproval,
+		receipt,
+		from: "spec-gate",
+		gateTimeoutMs: task.input.gateTimeoutMs,
+	});
+	if (answer === undefined) return;
+	const decision = answer.value;
+	const specReceipt = (at: number): SpecApprovalReceipt => ({
+		key: answer.key,
+		entry: answer.entry,
+		at,
+		approved: decision.approved,
+		...(decision.note === undefined ? {} : { note: decision.note }),
+	});
+	if (!decision.approved) {
+		// The receipt is written in the parking commit: the disagreement is the decision, and the re-opened gate needs
+		// its entry number to sleep one key outward.
+		await parkForHuman({
+			runtime,
+			context,
+			planId,
+			reason: "disapproved",
+			from: "spec-gate",
+			gateTimeoutMs: task.input.gateTimeoutMs,
+			record: (doc, at) => {
+				// The receipt records the decision; `park.from` records the phase a wake resumes, so the document's phase stays
+				// `needs-human` while the job waits.
+				doc.gates.spec = specReceipt(at);
+			},
+		});
+		return;
+	}
+	await runtime.commit(async (tx) => {
+		const doc = await tx.doc(JobDoc, planId, { planId });
+		doc.gates.spec = specReceipt(runtime.now());
+		doc.phase = "green";
+		return { status: "running", checkpoint: { phase: "green" } };
+	}, context);
+};
+
+/** One spawn/join phase: spawn on first entry, join once the checkpoint carries the child. */
+async function runPhase(
+	task: JobTaskRecord,
+	runtime: JobRuntime,
+	context: JobContext,
+	phase: "red" | "green" | "prove",
+): Promise<void> {
+	const { planId } = task.input;
+	const child = task.state.checkpoint.child;
+	if (child === undefined) {
+		if (phase === "red") await spawnPhase({ runtime, context, planId, phase, child: RedTask });
+		else if (phase === "green") await spawnPhase({ runtime, context, planId, phase, child: GreenTask });
+		else await spawnPhase({ runtime, context, planId, phase, child: ProveTask });
+		return;
+	}
+	switch (phase) {
+		case "red":
+			await joinPhase<RedStubResult>({
+				runtime,
+				context,
+				planId,
+				phase,
+				child,
+				gateTimeoutMs: task.input.gateTimeoutMs,
+				join: { next: "spec-gate" },
+			});
+			return;
+		case "green":
+			await joinPhase<GreenStubResult>({
+				runtime,
+				context,
+				planId,
+				phase,
+				child,
+				gateTimeoutMs: task.input.gateTimeoutMs,
+				join: { next: "prove" },
+			});
+			return;
+		case "prove":
+			// A completed PROVE run with a failed verdict parks: the evidence is committed on the job first, so the human
+			// sees the proof that justified the park rather than a sentence claiming one.
+			await joinPhase<ProveStubResult>({
+				runtime,
+				context,
+				planId,
+				phase,
+				child,
+				gateTimeoutMs: task.input.gateTimeoutMs,
+				join: {
+					next: "promote-gate",
+					parkOn: (result) => (result.verdict === "passed" ? undefined : "failed"),
+					record: (doc, result, at) => {
+						doc.proof = {
+							verdict: result.verdict,
+							attempt: result.attempt,
+							checks: result.checks,
+							doc: ProofDoc.definition.kind,
+							at,
+						};
+					},
+				},
+			});
+			return;
+	}
+}
+
+/** RED: the attempt that produces the spec evidence. */
+const redPhase: JobHandler = async (task, runtime, context) => runPhase(task, runtime, context, "red");
+
+/** GREEN: the attempt that implements the frozen plan. */
+const greenPhase: JobHandler = async (task, runtime, context) => runPhase(task, runtime, context, "green");
+
+/** PROVE: the attempt that judges the evidence. */
+const provePhase: JobHandler = async (task, runtime, context) => runPhase(task, runtime, context, "prove");
+
+/** The promote gate: sleep on `PromoteRequest`, then hand the job to the landing child. */
+const promoteGate: JobHandler = async (task, runtime, context) => {
+	const { planId } = task.input;
+	const job = await readJob(runtime, context, planId);
+	const receipt = job?.gates.promote;
+	if (task.state.wake === undefined) {
+		await gateSleep({
+			runtime,
+			context,
+			planId,
+			token: PromoteRequest,
+			receipt,
+			checkpoint: { phase: "promote-gate" },
+			gateTimeoutMs: task.input.gateTimeoutMs,
+		});
+		return;
+	}
+	const answer = await gateAnswer({
+		runtime,
+		context,
+		task,
+		planId,
+		token: PromoteRequest,
+		receipt,
+		from: "promote-gate",
+		gateTimeoutMs: task.input.gateTimeoutMs,
+	});
+	if (answer === undefined) return;
+	await runtime.commit(async (tx) => {
+		const doc = await tx.doc(JobDoc, planId, { planId });
+		doc.gates.promote = startReceipt(answer.key, answer.entry, runtime.now());
+		doc.phase = "promote";
+		return { status: "running", checkpoint: { phase: "promote" } };
+	}, context);
+};
+
+/** PROMOTE: spawn the landing child and join it; a completed landing ends the job `proved`. */
+const promotePhase: JobHandler = async (task, runtime, context) => {
+	const { planId } = task.input;
+	const child = task.state.checkpoint.child;
+	if (child === undefined) {
+		await spawnPromote({ runtime, context, planId, child: PromoteTask, childInput: { planId } });
+		return;
+	}
+	await joinPromote<PromoteStubResult>({
+		runtime,
+		context,
+		planId,
+		child,
+		gateTimeoutMs: task.input.gateTimeoutMs,
+	});
+};
+
+/** `needs-human`: route the park on whatever woke it — a retry, an intervention, or its own expired deadline. */
+const needsHuman: JobHandler = async (task, runtime, context) => {
+	await routeParkedJob({ runtime, context, task, gateTimeoutMs: task.input.gateTimeoutMs });
+};
+
+/**
+ * The abort handler: one commit that records the outcome on the job and settles the task `aborted`.
+ *
+ * An abort handler runs in a fresh invocation after the abort mark, once the job's owned work has drained, and it may
+ * not sleep or wait — so this is the only shape it can take.
+ */
+const abortJob: JobHandler = async (task, runtime, context) => {
+	const { planId } = task.input;
+	await runtime.commit(async (tx) => {
+		const doc = await tx.doc(JobDoc, planId, { planId });
+		doc.outcome = "aborted";
+		return { status: "terminal", outcome: { status: "aborted" } };
+	}, context);
+};
+
+export const JobTask = defineTask<JobInput, JobCheckpoint, JobResult>({
+	name: "espec.job",
+	version: 1,
+	initial: () => ({ phase: "plan-gate" }),
+	// Identity migration (Z7): no store predates the release, and the seam keeps the first real bump a normal change.
+	migrate: (input, checkpoint) => ({ input: input as JobInput, checkpoint: checkpoint as JobCheckpoint }),
+	phases: {
+		"plan-gate": planGate,
+		red: redPhase,
+		"spec-gate": specGate,
+		green: greenPhase,
+		prove: provePhase,
+		"promote-gate": promoteGate,
+		promote: promotePhase,
+		"needs-human": needsHuman,
+	},
+	abort: abortJob,
+});
