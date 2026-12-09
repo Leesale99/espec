@@ -11,7 +11,7 @@
  * commit, and the entry lands in `api.conversationId` — the phase conversation — so the evidence rides the transcript
  * it describes.
  * Depends on: the state barrel's `ToolAudit` entry, pi-durable's tool/extension/hook DSL. Consumers: the role packs
- * (`role-pack-red.ts` now, `role-pack-green.ts` in Phase 4) and the guard suite.
+ * (`role-pack-red.ts` and `role-pack-green.ts`) and the guard suite.
  */
 import {
 	ToolTask,

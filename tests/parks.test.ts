@@ -43,7 +43,7 @@ const START = Date.UTC(2026, 11, 9, 9);
 async function admitted() {
 	const clock = createClock(START);
 	const backend = testBackend();
-	// RED is real now: one assistant answer per attempt; a few spare steps keep the mechanic suites focused on gates.
+	// RED and GREEN are real now: one assistant answer per phase; a few spare steps keep the mechanic suites focused on gates.
 	const models = fauxModel(Array.from({ length: 8 }, (_, index) => fauxAssistantMessage(`RED spec ${index + 1}`))).models;
 	const tasks = workflowRegistry({ planId: PLAN_ID, backend });
 	const { harness, close } = await openMemory({

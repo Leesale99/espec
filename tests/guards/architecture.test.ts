@@ -146,8 +146,8 @@ const EXECUTION = /child_process|\bexecSync\b|\bexecFileSync\b|\bexecFile\b|\b(?
 /** The two self-verification executors outside `workflow/checks/` that AGENTS.md sanctions (rule 3/4). */
 const EXECUTION_EXCEPTIONS = new Set(["context/run-tests.ts", "composition/backend-git.ts"]);
 
-/** The one sanctioned phase sleep on `SubmissionSettled`; GREEN joins it in Phase 4. */
-const PHASE_SIGNAL_SLEEP = "workflow/red.ts";
+/** The sanctioned phase sleep on `SubmissionSettled`: RED from Phase 3, GREEN joining in Phase 4. */
+const PHASE_SIGNAL_SLEEPS = ["workflow/green.ts", "workflow/red.ts"] as const;
 
 /**
  * A tool, section, or hook definition. The zone contract puts all three in `context/`; the matcher names the builder
@@ -269,19 +269,21 @@ test("rule 9: only the park helpers and the sanctioned phase answer sleep commit
 	const holders = zone.filter((source) => /\bsignals\s*:/.test(codeOf(source.text))).map((source) => source.rel);
 	assert.deepEqual(
 		holders,
-		["workflow/needs-human.ts", PHASE_SIGNAL_SLEEP],
-		"gateSleep/parkForHuman own every gate and park sleep; RED alone may sleep on a phase answer",
+		["workflow/needs-human.ts", ...PHASE_SIGNAL_SLEEPS].sort(),
+		"gateSleep/parkForHuman own every gate and park sleep; the phase tasks alone may sleep on an answer",
 	);
 
-	// Tighten the RED exception: its one sleep is on the built-in settled signal, never on a gate/park token.
-	const red = zone.find((source) => source.rel === PHASE_SIGNAL_SLEEP);
-	assert.ok(red !== undefined, "the RED definition exists");
-	const sleptTokens = [...codeOf(red.text).matchAll(/\b([A-Z][A-Za-z]+)\.key\s*\(/g)].map((match) => match[1] ?? "");
-	assert.deepEqual(
-		[...new Set(sleptTokens)],
-		["SubmissionSettled"],
-		"RED's only signals-carrying sleep is the phase answer on SubmissionSettled",
-	);
+	// Tighten the phase exception: each phase's one sleep is on the built-in settled signal, never on a gate/park token.
+	for (const rel of PHASE_SIGNAL_SLEEPS) {
+		const phase = zone.find((source) => source.rel === rel);
+		assert.ok(phase !== undefined, `the ${rel} definition exists`);
+		const sleptTokens = [...codeOf(phase.text).matchAll(/\b([A-Z][A-Za-z]+)\.key\s*\(/g)].map((match) => match[1] ?? "");
+		assert.deepEqual(
+			[...new Set(sleptTokens)],
+			["SubmissionSettled"],
+			`${rel}'s only signals-carrying sleep is the phase answer on SubmissionSettled`,
+		);
+	}
 });
 
 test("rule 9 (no deadlines): no src/ sleeping state carries `until` and nothing calls `sleepUntil(`", () => {

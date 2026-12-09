@@ -12,24 +12,32 @@
  * audit — so a reviewer reads the flowchart from this file and `needs-human.ts` alone. `JobDoc` is written by this file
  * and its in-zone helpers and nowhere else (rule 2); no gate sleep or park carries `signals` except through
  * `gateSleep`/`parkForHuman` (rule 9), and none carries `until` (Z2 deferred, D26).
- * Depends on: the state vocabulary (JobDoc, the five signals, the plan and attempt key functions), `needs-human.ts`,
+ * Depends on: the state vocabulary (JobDoc, PlanDoc, the five signals, the plan and attempt key functions), `needs-human.ts`,
  * `phase-runs.ts`, and the four phase task definitions. Consumers: `commitPlan` (Phase 7) creates it; the phase sections
  * and UI watchers read `JobDoc`; the guard suite asserts who may write what.
  *
- * Deliberately absent in this phase: the spec gate freezes no `approvedPlan` (Z3/R-7.6 freezes it in the same commit as
- * the receipt, inside the Phase-7 verb-driven gate), and PROMOTE mints no promotion receipt (Phase 6 runs the effect).
- * Both are one addition to the commits below, and the job document's fields already exist for them.
+ * The spec gate freezes the approved plan in the same commit that records its receipt (Z3/R-7.6): it reads `PlanDoc` with
+ * `tx.doc` inside that commit — the one sanctioned cross-family read — so the plan it freezes is the plan the commit saw,
+ * never a stale out-of-commit read an `amendPlan` could have replaced. Every approving wake re-freezes, which is what
+ * lets a re-opened gate pick up an amendment made during the park.
  *
- * The definition is a factory because RED is parameterized by the job backend (D23): `createJobTask(redTask)` closes over
- * the backend-bound RED token, while GREEN and PROVE still use their stub definitions.
+ * Still absent in this phase: PROMOTE mints no promotion receipt (Phase 6 runs the effect); the job document's field
+ * already exists for it.
+ *
+ * The definition is a factory because RED and GREEN are parameterized by the job backend (D23): `createJobTask(redTask,
+ * greenTask)` closes over the backend-bound phase tokens, while PROVE still uses its stub definition.
  */
 import { defineTask, type PhaseHandler, type Task, type TaskId } from "@earendil-works/pi-durable";
 import {
+	ABSENT_PLAN_SEED,
 	JobDoc,
+	PlanDoc,
 	ProofDoc,
 	PromoteRequest,
 	SpecApproval,
 	StartRequest,
+	isUncommittedPlan,
+	type ApprovedPlan,
 	type GateReceipt,
 	type JobOutcome,
 	type PlanContent,
@@ -40,7 +48,7 @@ import {
 import { gateAnswer, gateSleep, parkForHuman, readJob, routeParkedJob } from "./needs-human.ts";
 import { joinPhase, joinPromote, spawnPhase, spawnPromote } from "./phase-runs.ts";
 import type { RedResult, RedTaskToken } from "./red.ts";
-import { GreenTask, type GreenStubResult } from "./green.ts";
+import type { GreenResult, GreenTaskToken } from "./green.ts";
 import { ProveTask, type ProveStubResult } from "./prove.ts";
 import { PromoteTask, type PromoteStubResult } from "./promote.ts";
 
@@ -142,12 +150,13 @@ const specGate: JobHandler = async (task, runtime, context) => {
 	}
 	const answer = await gateAnswer({ runtime, context, planId, token: SpecApproval, receipt });
 	const decision = answer.value;
-	const specReceipt = (at: number): SpecApprovalReceipt => ({
+	const specReceipt = (at: number, approvedPlan?: ApprovedPlan): SpecApprovalReceipt => ({
 		key: answer.key,
 		entry: answer.entry,
 		at,
 		approved: decision.approved,
 		...(decision.note === undefined ? {} : { note: decision.note }),
+		...(approvedPlan === undefined ? {} : { approvedPlan }),
 	});
 	if (!decision.approved) {
 		// The receipt is written in the parking commit: the disagreement is the decision, and the re-opened gate needs
@@ -166,9 +175,23 @@ const specGate: JobHandler = async (task, runtime, context) => {
 		});
 		return;
 	}
+	const frozenAt = runtime.now();
 	await runtime.commit(async (tx) => {
+		// The one sanctioned cross-family read: the plan is read in the commit that freezes it, so an amendment that
+		// landed before this commit is what the job approves, and one that lands after cannot change it.
+		const plan = await tx.doc(PlanDoc, planId, ABSENT_PLAN_SEED);
+		if (isUncommittedPlan(plan)) {
+			throw new Error(`plan ${planId}: the spec gate approved a plan that was never committed`);
+		}
+		// The draft is a transaction-scoped proxy; the job document stores a plain JSON copy of the committed plan.
+		const approvedPlan: ApprovedPlan = {
+			plan: JSON.parse(JSON.stringify(plan.plan)) as PlanContent,
+			planDigest: decision.planDigest,
+			frozenAt,
+		};
 		const doc = await tx.doc(JobDoc, planId, { planId });
-		doc.gates.spec = specReceipt(runtime.now());
+		doc.approvedPlan = approvedPlan;
+		doc.gates.spec = specReceipt(frozenAt, approvedPlan);
 		doc.phase = "green";
 		return { status: "running", checkpoint: { phase: "green" } };
 	}, context);
@@ -181,6 +204,7 @@ async function runPhase(
 	context: JobContext,
 	phase: "red" | "green" | "prove",
 	redTask?: RedTaskToken,
+	greenTask?: GreenTaskToken,
 ): Promise<void> {
 	const { planId } = task.input;
 	const child = task.state.checkpoint.child;
@@ -200,8 +224,21 @@ async function runPhase(
 					...(task.input.workspace === undefined ? {} : { workspace: task.input.workspace }),
 				}),
 			});
-		} else if (phase === "green") await spawnPhase({ runtime, context, planId, phase, child: GreenTask });
-		else await spawnPhase({ runtime, context, planId, phase, child: ProveTask });
+		} else if (phase === "green") {
+			if (greenTask === undefined) throw new Error(`plan ${planId}: GREEN was spawned without its backend-bound task`);
+			await spawnPhase({
+				runtime,
+				context,
+				planId,
+				phase,
+				child: greenTask,
+				childInput: (attempt) => ({
+					planId,
+					attempt,
+					...(task.input.workspace === undefined ? {} : { workspace: task.input.workspace }),
+				}),
+			});
+		} else await spawnPhase({ runtime, context, planId, phase, child: ProveTask });
 		return;
 	}
 	switch (phase) {
@@ -227,13 +264,24 @@ async function runPhase(
 			});
 			return;
 		case "green":
-			await joinPhase<GreenStubResult>({
+			await joinPhase<GreenResult>({
 				runtime,
 				context,
 				planId,
 				phase,
 				child,
-				join: { next: "prove" },
+				join: {
+					next: "prove",
+					// A spent budget is a distinct human decision; a foreign wake is a failed run.
+					parkOn: (result) =>
+						result.outcome === "budget" ? "budget" : result.outcome === "failed" ? "failed" : undefined,
+					record: (job, result) => {
+						const run = job.runs.findLast((candidate) => candidate.phase === "green");
+						if (run === undefined) return;
+						if (result.conversationId !== undefined) run.conversationId = result.conversationId;
+						if (result.requestId !== undefined) run.requestId = result.requestId;
+					},
+				},
 			});
 			return;
 		case "prove":
@@ -262,9 +310,6 @@ async function runPhase(
 			return;
 	}
 }
-
-/** GREEN: the attempt that implements the frozen plan. */
-const greenPhase: JobHandler = async (task, runtime, context) => runPhase(task, runtime, context, "green");
 
 /** PROVE: the attempt that judges the evidence. */
 const provePhase: JobHandler = async (task, runtime, context) => runPhase(task, runtime, context, "prove");
@@ -332,8 +377,8 @@ const abortJob: JobHandler = async (task, runtime, context) => {
 
 export type JobTaskToken = Task<JobInput, JobCheckpoint, JobResult, object>;
 
-/** Build the supervisor for one backend-bound RED task (D23). */
-export function createJobTask(redTask: RedTaskToken): JobTaskToken {
+/** Build the supervisor for the backend-bound RED and GREEN tasks (D23). */
+export function createJobTask(redTask: RedTaskToken, greenTask: GreenTaskToken): JobTaskToken {
 	return defineTask<JobInput, JobCheckpoint, JobResult>({
 		name: "espec.job",
 		version: 1,
@@ -344,7 +389,7 @@ export function createJobTask(redTask: RedTaskToken): JobTaskToken {
 			"plan-gate": planGate,
 			red: async (task, runtime, context) => runPhase(task, runtime, context, "red", redTask),
 			"spec-gate": specGate,
-			green: greenPhase,
+			green: async (task, runtime, context) => runPhase(task, runtime, context, "green", redTask, greenTask),
 			prove: provePhase,
 			"promote-gate": promoteGate,
 			promote: promotePhase,

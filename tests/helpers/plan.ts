@@ -10,9 +10,9 @@
  * deleted and nothing in `src/` changes. It lives in `tests/` precisely so `background: true` appears nowhere in `src/`
  * (guard rule 11 asserts that).
  * Depends on: the state barrel (`PlanDoc`, `PlanEvent`, `SandboxDoc`, the seed validator, the `JobBackend` port), the
- * workflow barrel (`createWorkflowTasks`, `JobInput`), the context barrel (the plan sections and RED role pack), and the
- * fake backend helper. Consumers: the phase suites; the env callback below is test-only until Phase 7 wires the real
- * composition callback.
+ * workflow barrel (`createWorkflowTasks`, `JobInput`), the context barrel (the plan sections and the RED/GREEN role
+ * packs), and the fake backend helper. Consumers: the phase suites; the env callback below is test-only until Phase 7
+ * wires the real composition callback.
  */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
@@ -23,7 +23,7 @@ import {
 	type Registry,
 	type TaskId,
 } from "@earendil-works/pi-durable";
-import { RedRolePack, createEspecContext } from "../../src/context/index.ts";
+import { GreenRolePack, RedRolePack, createEspecContext } from "../../src/context/index.ts";
 import {
 	PlanDoc,
 	PlanEvent,
@@ -58,9 +58,10 @@ export type WorkflowRegistryOptions = {
 };
 
 /**
- * Every workflow task definition plus the plan's context extension and the RED role pack: what a suite opens its Harness
- * with. The tasks are assembled around `backend` (RED is backend-parameterized, D23), and the context extension is
- * installed under its deterministic per-plan name so a phase conversation's selected extensions resolve.
+ * Every workflow task definition plus the plan's context extension and the RED and GREEN role packs: what a suite opens
+ * its Harness with. The tasks are assembled around `backend` (RED and GREEN are backend-parameterized, D23), and the
+ * context extension is installed under its deterministic per-plan name so a phase conversation's selected extensions
+ * resolve.
  */
 export function workflowRegistry(options: WorkflowRegistryOptions): Registry {
 	const planId = options.planId ?? DEFAULT_PLAN_ID;
@@ -74,6 +75,7 @@ export function workflowRegistry(options: WorkflowRegistryOptions): Registry {
 	);
 	registry.install(createEspecContext(planId));
 	registry.install(RedRolePack);
+	registry.install(GreenRolePack);
 	return registry;
 }
 

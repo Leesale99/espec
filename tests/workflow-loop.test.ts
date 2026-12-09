@@ -36,7 +36,7 @@ const START = Date.UTC(2026, 11, 9, 9);
 async function admitted() {
 	const clock = createClock(START);
 	const backend = testBackend();
-	// RED is real now: one assistant answer per attempt; a few spare steps keep the mechanic suites focused on gates.
+	// RED and GREEN are real now: one assistant answer per phase; a few spare steps keep the mechanic suites focused on gates.
 	const models = fauxModel(Array.from({ length: 8 }, (_, index) => fauxAssistantMessage(`RED spec ${index + 1}`))).models;
 	const tasks = workflowRegistry({ planId: PLAN_ID, backend });
 	const { harness, close } = await openMemory({
@@ -325,7 +325,7 @@ test("the happy path advances receipt by receipt and settles the job proved", as
 			BACKGROUND_CONTEXT,
 		);
 
-		// GREEN and PROVE are stubs, so the supervisor runs them and reaches the promote gate on its own.
+		// PROVE is a stub, so after GREEN answers the supervisor runs it and reaches the promote gate on its own.
 		const promoteGate = await parkedIn(harness, jobTaskId, "promote-gate");
 		assert.deepEqual(promoteGate.state.signals, [
 			{ signal: PromoteRequest.name, key: planSignalKey(PLAN_ID) },
