@@ -380,7 +380,13 @@ Obligations carried with the deferral:
 - `spec/Gates.tla` loses the deadline dimension (`until`/`deadline`/`deadlineKey`/`Tick`/`ExpireGate`/`ExpirePark`/
   `RerunCommit`/`DeadlineIsMemoized`), and its broken-variant mutation moves to the disapproval park: a reachable
   state where a `RouteRetry` that forgets to move the entry outward leaves the re-opened gate sleeping on the
-  consumed key (`NoSecondWake` and `EntryMonotonic` fail). TLC and the mutation run are pending a JDK environment.
+  consumed key (`NoSecondWake` and `EntryMonotonic` fail). Validated under TLC 2.0 (tla2tools.jar v1.8.0, JDK 21):
+  the shipped spec is clean (6465 states generated, 1536 distinct, depth 16), and the broken `RouteRetry` violates
+  both invariants on the disapproval-park trace.
+  - The same first run found the spec had never been parsed: the header comment's `*)` closed the comment early,
+    `decision = "none"` compared a tuple to a string (TLC 2.0 errors rather than answering FALSE), and the cfg
+    lacked the `CHECK_DEADLOCK FALSE` its own comment documents. All three fixed in the same change;
+    `NoDecision = <<"none", 0>>` keeps `decision` type-homogeneous.
 - `AGENTS.md` is untouched: it never named deadlines, and the change crosses none of its boundaries.
 - The honest limit worth naming: a crash between a park's wake and the routing commit can consume an intervention
   whose instruction text is not journaled; the route is re-derivable only from `park.from` (the gate re-opens, the

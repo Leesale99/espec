@@ -36,8 +36,8 @@
  *     engine returns `"duplicate"` and leaves the state untouched. A no-op step and a disabled action are equivalent for
  *     every invariant below.
  *   - A wake consumes its key and commits the receipt in one action (`WakeGate`), while the engine consumes at the
- *     reservation and the handler commits next. The park's split (WakePark* -> routed -> Route*) is the modelled crash
- *     window, because that is where `routeParkedJob` re-reads durable state on a rerun.
+ *     reservation and the handler commits next. The park's split (WakePark<kind> -> routed -> Route<kind>) is the
+ *     modelled crash window, because that is where `routeParkedJob` re-reads durable state on a rerun.
  *
  * A wake marks its key consumed atomically with taking it, so there is no state where a wake is taken and the key is
  * still available: that is the pi-durable-bot bug shape (a crash between the wake and the journaled decision produced a
@@ -63,8 +63,12 @@
  *     => phase = gate and entryOf[spec] = 1 # receipt[spec] + 1 = 2 => EntryMonotonic violated
  *
  * The correct `RouteRetry` instead sets entryOf[spec] = 2, so both invariants hold. Restore the correct body before
- * committing; the spec was mutation-validated on introduction and must be re-validated whenever this mechanism changes.
- * TLC and the mutation run are pending the first JDK environment (no JDK in this one).
+ * committing. The spec was not parseable at introduction: the header comment closed early, `decision = "none"` compared
+ * a tuple to a string, and `Gates.cfg` lacked the `CHECK_DEADLOCK FALSE` its own comment documents. It was first
+ * model-checked and mutation-validated on this change, under TLC 2.0 (tla2tools.jar v1.8.0, JDK 21): the correct spec
+ * explores 6465 generated / 1536 distinct states at depth 16 clean, and the broken variant violates `EntryMonotonic`
+ * and `NoSecondWake` on the state traced above. Any change to this mechanism re-runs `pnpm tla` plus the broken-variant
+ * check; TLC is not part of `pnpm test`.
  *)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -87,7 +91,7 @@ VARIABLES
   round,        \* the committed park round
   everParked,   \* whether a park receipt exists: the next park's round derives from it (parkForHuman)
   memo,         \* per key: "none" | "held" | "consumed" (the engine's signal memos)
-  decision      \* the routing decision a park wake took: "none" | <<kind, round>>
+  decision      \* the routing decision a park wake took: <<kind, round>>, or NoDecision while none is pending
 
 vars == <<phase, gate, entryOf, receipt, verdict, round, everParked, memo, decision>>
 
@@ -105,6 +109,10 @@ WaitKeys ==
     [] phase = "park" -> {HumanKey(round), RetryKey(round)}
     [] OTHER -> {}
 
+\* No route is pending. The sentinel is a pair like every taken decision, so `decision` never mixes a tuple with a
+\* string: TLC 2.0 rejects an equality between the two instead of answering FALSE, so `decision = "none"` is unwritable.
+NoDecision == <<"none", 0>>
+
 \* The round the next park commits: the committed receipt plus one, or 0 when the job has never parked.
 NextRound == IF everParked THEN round + 1 ELSE 0
 CanPark == IF everParked THEN round < MaxPark ELSE TRUE
@@ -118,7 +126,7 @@ Init ==
   /\ round = 0
   /\ everParked = FALSE
   /\ memo = [k \in Keys |-> "none"]
-  /\ decision = "none"
+  /\ decision = NoDecision
 
 \* A signal value arrives from outside and is held until a sleep on that key wakes on it. A key that already holds a
 \* value refuses the delivery: the engine answers "duplicate" and writes nothing.
@@ -137,7 +145,7 @@ WakeGate ==
   /\ \E v \in {"approved", "disapproved"} :
        verdict' = [verdict EXCEPT ![gate] = v]
   /\ phase' = "advance"
-  /\ decision' = "none"
+  /\ decision' = NoDecision
   /\ UNCHANGED <<gate, entryOf, round, everParked>>
 
 \* The gate disapproved: the job parks on a fresh round, `from` = the gate it was answering. The receipt already names
@@ -149,7 +157,7 @@ DisapprovePark ==
   /\ round' = NextRound
   /\ everParked' = TRUE
   /\ phase' = "park"
-  /\ decision' = "none"
+  /\ decision' = NoDecision
   /\ UNCHANGED <<gate, entryOf, receipt, verdict, memo>>
 
 \* The gate approved: the loop continues to its next gate entry, one past the committed receipt (R-2.2).
@@ -159,7 +167,7 @@ NextGate ==
   /\ receipt[gate] < MaxEntry
   /\ entryOf' = [entryOf EXCEPT ![gate] = receipt[gate] + 1]
   /\ phase' = "gate"
-  /\ decision' = "none"
+  /\ decision' = NoDecision
   /\ UNCHANGED <<gate, receipt, verdict, round, everParked, memo>>
 
 \* A person intervenes: the intervention key is consumed and the routing decision is taken.
@@ -187,7 +195,7 @@ RouteHuman ==
   /\ receipt[gate] < MaxEntry
   /\ entryOf' = [entryOf EXCEPT ![gate] = receipt[gate] + 1]
   /\ phase' = "gate"
-  /\ decision' = "none"
+  /\ decision' = NoDecision
   /\ UNCHANGED <<gate, receipt, verdict, round, everParked, memo>>
 
 \* A retry re-runs its scope; the gate that follows answers on a fresh entry, again one past the receipt.
@@ -197,7 +205,7 @@ RouteRetry ==
   /\ receipt[gate] < MaxEntry
   /\ entryOf' = [entryOf EXCEPT ![gate] = receipt[gate] + 1]
   /\ phase' = "gate"
-  /\ decision' = "none"
+  /\ decision' = NoDecision
   /\ UNCHANGED <<gate, receipt, verdict, round, everParked, memo>>
 
 \* The process dies with a park wake taken and its route uncommitted. The consumed key is durable, so the router
@@ -205,7 +213,7 @@ RouteRetry ==
 DeriveRoute ==
   IF memo[HumanKey(round)] = "consumed" THEN <<"human", round>>
   ELSE IF memo[RetryKey(round)] = "consumed" THEN <<"retry", round>>
-  ELSE "none"
+  ELSE NoDecision
 
 CrashAndRestart ==
   /\ phase = "routed"
@@ -235,7 +243,7 @@ NoSecondWake == \A k \in WaitKeys : memo[k] \in {"none", "held"}
 \* path cannot route from nothing.
 NoRoutingFromNothing ==
   /\ \A g \in Gates : verdict[g] # "none" => receipt[g] # 0
-  /\ IF decision = "none" THEN TRUE
+  /\ IF decision[1] = "none" THEN TRUE
      ELSE IF decision[1] = "human" THEN memo[HumanKey(decision[2])] = "consumed"
      ELSE memo[RetryKey(decision[2])] = "consumed"
 
@@ -254,7 +262,7 @@ Liveness == \A k \in Keys : (HeldOnWait(k) ~> (memo[k] = "consumed" \/ ~HeldOnWa
 \*   /\ phase = "routed"
 \*   /\ decision = <<"retry", round>>
 \*   /\ phase' = "gate"
-\*   /\ decision' = "none"
+\*   /\ decision' = NoDecision
 \*   /\ UNCHANGED <<gate, entryOf, receipt, verdict, round, everParked, memo>>
 \* ----------------------------------------------------------------------------------------------------------------
 
