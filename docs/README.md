@@ -12,11 +12,11 @@ Which documents are current. Everything else has been deleted: the repo is being
    document if you are new to the project.
 3. [`DESIGN_FROM_ZERO.md`](DESIGN_FROM_ZERO.md) — **the authoritative target design** for the clean-room rebuild:
    what it is (§1), scope (§2), the engine facts it rests on (§3), doc families, tasks, verbs, guards, and the
-   hardening deltas Z1–Z8.
+   hardening deltas Z1–Z8 (Z2 is deferred to post-MVP, D26).
 4. [`PLAN_FROM_ZERO.md`](PLAN_FROM_ZERO.md) — the eleven-phase build plan that operationalizes it. Corrected
    whenever it drifts from the design document; its closing coverage table (the v2 suite survives at tag `v2-final`)
    is the coverage bar for the rebuild.
-5. [`DECISION_LEDGER.md`](DECISION_LEDGER.md) — the settled decisions D1–D25 and their rationale; what the MVP defers,
+5. [`DECISION_LEDGER.md`](DECISION_LEDGER.md) — the settled decisions D1–D26 and their rationale; what the MVP defers,
    it defers here.
 6. [`research/pi-durable/README.md`](research/pi-durable/README.md) — the 1.8.0 research corpus index and verified
    upstream status.

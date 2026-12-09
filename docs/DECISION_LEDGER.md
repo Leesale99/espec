@@ -4,8 +4,8 @@ The forward-looking half of the v2 design record: every decision this project ha
 status. The architectural contract is `AGENTS.md`; the target design is `DESIGN_FROM_ZERO.md` (which defers the
 out-of-scope rows to this file); the build order is `PLAN_FROM_ZERO.md`. D7–D21 are not built and are not part of
 the local MVP; D22 is MVP scope and lands with Phases 2 and 6; D23's port and its host backend are MVP scope (they
-amend the workspace model of Phases 3–6), while D23's sandbox backends, D24, and D25 are post-MVP, designed and
-unbuilt.
+amend the workspace model of Phases 3–6), while D23's sandbox backends, D24, D25, and D26 are post-MVP, designed
+and unbuilt.
 
 ## The loop decisions (D1–D6, settled and built in v2)
 
@@ -187,9 +187,10 @@ receipts under verb/crash interleavings, and the promote effect sandwich — are
 §10.2) and sampled, not proven.
 
 - **`spec/Gates.tla`** (lands with Phase 2, when the mechanism exists): the gate machine — gate sleep on derived
-  keys, duplicate delivery, the re-opened gate's entry counting, the needs-human park, deadline expiry routing,
-  and `CrashAndRestart`. Invariants in the Pots shape: one receipt per key, the entry counter never regresses, a
-  consumed signal cannot wake a second sleep; liveness: an admitted decision eventually routes.
+  keys, duplicate delivery, the re-opened gate's entry counting, the needs-human park, and `CrashAndRestart`.
+  Invariants in the Pots shape: one receipt per key, the entry counter never regresses, a consumed signal cannot
+  wake a second sleep; liveness: an admitted decision eventually routes. (D26 removed the deadline dimension; the
+  broken-variant mutation now bites on the disapproval park instead.)
 - **`spec/Promote.tla`** (lands with Phase 6): the promote effect sandwich in the Pots `Outbox.tla` shape — the
   memo → effect → receipt program counter, `CrashAndRestart` in every window, and read-only verification
   (`merge-base --is-ancestor`) as the `findSent` analog. Invariants: no second merge after a landed effect, a
@@ -208,7 +209,7 @@ receipts under verb/crash interleavings, and the promote effect sandwich — are
   bar changes; CI runs it where a JDK exists. State spaces stay small by construction (bounded constants,
   `CHECK_DEADLOCK FALSE`) — the Pots range is hundreds to low millions of states.
 - **Property-test mirror**: where a spec invariant is a pure function of committed facts (key derivation, digest
-  determinism, the deadline memo's first-write-wins), the ordinary `node --test` suite asserts it. Adopt
+  determinism), the ordinary `node --test` suite asserts it. Adopt
   `fast-check` as an exact-pinned devDependency only when the first such property test lands, never as a standing
   requirement.
 - **Explicitly not adopted from Pots**: `background: true` children (their child agents are deliberately outside
@@ -338,6 +339,53 @@ Zone impact: none. Every new shape is additive inside existing zones — a `work
 role pack, `state/` verdict and delegation types. Steering remains a separate lane: gate judgment composes with
 existing park machinery, while prose steering is an input-side problem (raw events needing an inbox and a
 classification layer, the pi-durable-bot waker problem) and stays out of scope.
+
+## The gate-deadline deferral (D26, settled — designed, unbuilt, post-MVP)
+
+### D26 — Gate and park deadlines leave the MVP; expiry returns as an explicit verb (settled — designed, unbuilt, post-MVP)
+
+Z2 — ambient gate and park deadlines, `gateTimeoutMs` snapshotted into the job and a first-write-wins `until` memoized
+per wait — is removed from the MVP after review exposed its fault class. The trigger was concrete, not a taste for
+less machinery: an expired gate re-opens onto the engine-expired key and faults (`checkSleep` refuses a sleep on a
+consumed or expired key, and `sleepWake` marks a listed key expired only when `until <= now`). Receipt-based entry
+derivation is sound only while keys are consumed by real answers; with signals-only parks that holds by construction,
+because no `until` is ever committed and `harness.wake()` is always inactive. Patching the expiry path would have kept
+the fault class and the clock race; removing the ambient deadline removes both.
+
+Parks are now the engine's hibernation-blessed shape — a signals-only sleep on the addresses the committed receipts
+name (examples 38/39/43), which the remote tier's hosting notes prefer exactly (D18's DO alarm re-arms from
+`harness.wake()`, so an inactive wake is the desired resting state). Staleness becomes a projection concern, not
+durable machinery: a dashboard shows park age from the receipt timestamps (`JobDoc.park` plus the gate receipt's
+`at`), and no clock thread needs to reach into the task tree.
+
+Expiry returns post-MVP as an explicit `expireJob` verb delivering a typed signal — a decision a human or a policy
+host makes through the same one-commit verb shape as every other, which fits "humans steer only through typed
+signals" better than an ambient clock race. Abandoned-plan expiry stays deferred beside it, on the same verb.
+
+Rationale:
+- The expired-key re-open is the decisive evidence: removing `until` makes the expired state unreachable, which turns
+  "a gate must never re-sleep on an engine-expired key" from a handled path into a proof obligation the guards can
+  assert (no sleeping state in `src/` carries `until`).
+- A consumed key therefore names a real answer on both sides, which is what makes "entry = receipt + 1" sound for the
+  sleeping task and the answering verb alike (R-2.2/R-7.5).
+- An ambient deadline also loses the routing race it was meant to resolve: with no clock wake, the park's first-listed
+  key is the human's, so a retry and an intervention delivered before one wake cannot drop the human's instruction
+  when the router routes by the wake's own signal (the B2 fix).
+- Fewer durable shapes: no memo name, no `until` on any checkpoint, no `expired` park reason, and no second clock
+  consumer — the same reduction steadies the model (D22) and the code.
+
+Obligations carried with the deferral:
+- `DESIGN_FROM_ZERO.md` marks **Z2 deferred (D26)** in place, keeping the Z-numbering stable; §8's host gate policy,
+  the `commitPlan` snapshot, the deadline fault row, and the modelled action all go with it in the same change.
+- `spec/Gates.tla` loses the deadline dimension (`until`/`deadline`/`deadlineKey`/`Tick`/`ExpireGate`/`ExpirePark`/
+  `RerunCommit`/`DeadlineIsMemoized`), and its broken-variant mutation moves to the disapproval park: a reachable
+  state where a `RouteRetry` that forgets to move the entry outward leaves the re-opened gate sleeping on the
+  consumed key (`NoSecondWake` and `EntryMonotonic` fail). TLC and the mutation run are pending a JDK environment.
+- `AGENTS.md` is untouched: it never named deadlines, and the change crosses none of its boundaries.
+- The honest limit worth naming: a crash between a park's wake and the routing commit can consume an intervention
+  whose instruction text is not journaled; the route is re-derivable only from `park.from` (the gate re-opens, the
+  text is lost). This is a pre-existing narrow window opened by the engine's consume-on-wake semantics, not by this
+  removal, and it is recorded for the post-MVP `expireJob`/prose-steering work rather than repaired in the MVP.
 
 **Honest annotations the design must carry.**
 

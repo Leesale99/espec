@@ -114,7 +114,7 @@ gate nobody saw.
 ## Where the build stands
 
 - `src/` **does not exist yet** — the v2 tree was removed (`tag v2-final`). Only docs and pinned dependencies are present.
-- Build order: **P0** scaffold → **P1** state vocabulary → **P2** supervisor skeleton (gates/parks/deadlines, no
+- Build order: **P0** scaffold → **P1** state vocabulary → **P2** supervisor skeleton (gates/parks, no
   model) → **P3** RED → **P4** GREEN → **P5** PROVE → **P6** PROMOTE + reconcile → **P7** composition root
   (lock/SQLite/verbs) → **P8** UI → **P9** guards → **P10** fault drills. Guards land *with* each phase that crosses
   a boundary, not at P9.

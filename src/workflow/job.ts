@@ -11,7 +11,7 @@
  * gate is a typed signal under a key both sides derive from committed receipts, and every park is a receipt a human can
  * audit — so a reviewer reads the flowchart from this file and `needs-human.ts` alone. `JobDoc` is written by this file
  * and its in-zone helpers and nowhere else (rule 2); no gate sleep or park carries `signals` except through
- * `gateSleep`/`parkForHuman` (rule 9), which is what keeps the Z2 deadline from being bypassed.
+ * `gateSleep`/`parkForHuman` (rule 9), and none carries `until` (Z2 deferred, D26).
  * Depends on: the state vocabulary (JobDoc, the five signals, the plan and attempt key functions), `needs-human.ts`,
  * `phase-runs.ts`, and the four phase task definitions. Consumers: `commitPlan` (Phase 7) creates it; the phase sections
  * and UI watchers read `JobDoc`; the guard suite asserts who may write what.
@@ -44,9 +44,8 @@ import { PromoteTask, type PromoteStubResult } from "./promote.ts";
 /**
  * The job's frozen input: what `commitPlan` writes into the task at admission and the phases read forever after.
  *
- * `gateTimeoutMs` is the host's gate policy snapshotted per job (Z2) — not a setting, so a later policy change cannot
- * retime gates that are already asleep. The plan's capture command, prove suite and workspace travel here so the phases
- * never re-read a plan a human may amend mid-run.
+ * The plan's capture command, prove suite and workspace travel here so the phases never re-read a plan a human may
+ * amend mid-run.
  */
 export type JobInput = {
 	planId: string;
@@ -56,8 +55,6 @@ export type JobInput = {
 	prove?: PlanProveCheck[];
 	/** The backend selection and landing target, frozen at admission (D23). */
 	workspace?: PlanWorkspace;
-	/** Host gate policy: when set, every gate sleep and park commits `now + gateTimeoutMs` as its deadline. */
-	gateTimeoutMs?: number;
 };
 
 /**
@@ -112,21 +109,10 @@ const planGate: JobHandler = async (task, runtime, context) => {
 			token: StartRequest,
 			receipt,
 			checkpoint: { phase: "plan-gate" },
-			gateTimeoutMs: task.input.gateTimeoutMs,
 		});
 		return;
 	}
-	const answer = await gateAnswer({
-		runtime,
-		context,
-		task,
-		planId,
-		token: StartRequest,
-		receipt,
-		from: "plan-gate",
-		gateTimeoutMs: task.input.gateTimeoutMs,
-	});
-	if (answer === undefined) return;
+	const answer = await gateAnswer({ runtime, context, planId, token: StartRequest, receipt });
 	await runtime.commit(async (tx) => {
 		const doc = await tx.doc(JobDoc, planId, { planId });
 		doc.gates.start = startReceipt(answer.key, answer.entry, runtime.now());
@@ -148,21 +134,10 @@ const specGate: JobHandler = async (task, runtime, context) => {
 			token: SpecApproval,
 			receipt,
 			checkpoint: { phase: "spec-gate" },
-			gateTimeoutMs: task.input.gateTimeoutMs,
 		});
 		return;
 	}
-	const answer = await gateAnswer({
-		runtime,
-		context,
-		task,
-		planId,
-		token: SpecApproval,
-		receipt,
-		from: "spec-gate",
-		gateTimeoutMs: task.input.gateTimeoutMs,
-	});
-	if (answer === undefined) return;
+	const answer = await gateAnswer({ runtime, context, planId, token: SpecApproval, receipt });
 	const decision = answer.value;
 	const specReceipt = (at: number): SpecApprovalReceipt => ({
 		key: answer.key,
@@ -180,7 +155,6 @@ const specGate: JobHandler = async (task, runtime, context) => {
 			planId,
 			reason: "disapproved",
 			from: "spec-gate",
-			gateTimeoutMs: task.input.gateTimeoutMs,
 			record: (doc, at) => {
 				// The receipt records the decision; `park.from` records the phase a wake resumes, so the document's phase stays
 				// `needs-human` while the job waits.
@@ -220,7 +194,6 @@ async function runPhase(
 				planId,
 				phase,
 				child,
-				gateTimeoutMs: task.input.gateTimeoutMs,
 				join: { next: "spec-gate" },
 			});
 			return;
@@ -231,7 +204,6 @@ async function runPhase(
 				planId,
 				phase,
 				child,
-				gateTimeoutMs: task.input.gateTimeoutMs,
 				join: { next: "prove" },
 			});
 			return;
@@ -244,7 +216,6 @@ async function runPhase(
 				planId,
 				phase,
 				child,
-				gateTimeoutMs: task.input.gateTimeoutMs,
 				join: {
 					next: "promote-gate",
 					parkOn: (result) => (result.verdict === "passed" ? undefined : "failed"),
@@ -285,21 +256,10 @@ const promoteGate: JobHandler = async (task, runtime, context) => {
 			token: PromoteRequest,
 			receipt,
 			checkpoint: { phase: "promote-gate" },
-			gateTimeoutMs: task.input.gateTimeoutMs,
 		});
 		return;
 	}
-	const answer = await gateAnswer({
-		runtime,
-		context,
-		task,
-		planId,
-		token: PromoteRequest,
-		receipt,
-		from: "promote-gate",
-		gateTimeoutMs: task.input.gateTimeoutMs,
-	});
-	if (answer === undefined) return;
+	const answer = await gateAnswer({ runtime, context, planId, token: PromoteRequest, receipt });
 	await runtime.commit(async (tx) => {
 		const doc = await tx.doc(JobDoc, planId, { planId });
 		doc.gates.promote = startReceipt(answer.key, answer.entry, runtime.now());
@@ -321,13 +281,12 @@ const promotePhase: JobHandler = async (task, runtime, context) => {
 		context,
 		planId,
 		child,
-		gateTimeoutMs: task.input.gateTimeoutMs,
 	});
 };
 
-/** `needs-human`: route the park on whatever woke it — a retry, an intervention, or its own expired deadline. */
+/** `needs-human`: route the park on the signal that woke it — an intervention or a retry. */
 const needsHuman: JobHandler = async (task, runtime, context) => {
-	await routeParkedJob({ runtime, context, task, gateTimeoutMs: task.input.gateTimeoutMs });
+	await routeParkedJob({ runtime, context, task });
 };
 
 /**

@@ -2,29 +2,30 @@
 (*
  * The gate machine: how a job waits for a human decision, and why no wake can be taken twice.
  *
- * What is modelled (design ledger D22, `docs/DESIGN_FROM_ZERO.md` §10.3). One job's gate-and-park machine as committed
- * state: the gate entry it sleeps on, the receipt a consumed signal leaves, the park round, the memoized deadline, the
+ * What is modelled (design ledger D22 and D26, `docs/DESIGN_FROM_ZERO.md` §10.3). One job's gate-and-park machine as
+ * committed state: the gate entry it sleeps on, the receipt and verdict a consumed signal leaves, the park round, the
  * per-key signal state, and the routing decision a wake produces. Actions:
  *
  *   Deliver(k)         a signal value arrives under key k and is held until a sleep on k wakes on it.
- *   CommitDeadline     the first pass of a wait memoizes `now + Timeout` and commits it as the sleep's `until`.
- *   RerunCommit        a second pass at the same wait re-commits the memoized deadline (it cannot slide).
- *   Tick               the Harness clock advances.
- *   WakeGate           a held gate answer is consumed, the receipt is written, the phase advances.
- *   ExpireGate         the gate's deadline comes first: the key is marked expired and the job parks.
- *   ExpirePark         the park's deadline comes first: the keys are marked expired and the job re-parks one round out.
- *   WakeParkHuman      a HumanIntervention wakes the park (its key is consumed).
- *   WakeParkRetry      a RetryRequest wakes the park (its key is consumed).
+ *   WakeGate           a held gate answer is consumed, the receipt and verdict are committed, the phase advances.
+ *   DisapprovePark     an "advance" state whose verdict is disapproved moves to the park (next round, from = gate).
+ *   NextGate           an "advance" state whose verdict is approved continues to the next gate entry (receipt + 1).
+ *   WakeParkHuman      a HumanIntervention wakes the park (its key is consumed) and takes its routing decision.
+ *   WakeParkRetry      a RetryRequest wakes the park (its key is consumed) and takes its routing decision.
  *   RouteHuman         the wake routes back to the phase the park receipt names, one gate entry outward.
  *   RouteRetry         the wake routes to the retried scope, which re-opens the gate one entry outward.
- *   CrashAndRestart    the process dies with a wake taken and its route uncommitted; the route is re-derived from the
- *                      durable keys (a crash after the wake cannot produce a second wake).
+ *   CrashAndRestart    the process dies with a park wake taken and its route uncommitted; the route is re-derived from
+ *                      the durable consumed keys (a crash after the wake cannot produce a second wake).
  *
- * Which code each action mirrors (`src/workflow/needs-human.ts`): CommitDeadline/RerunCommit <- `waitUntil` (the
- * `gate.until.<key>` memo read by `gateSleep`/`parkForHuman`); WakeGate/ExpireGate <- `gateAnswer` plus the gate
- * handlers in `job.ts`; WakeParkHuman/WakeParkRetry/ExpirePark/RouteHuman/RouteRetry <- `routeParkedJob`/`resumeAt`/`parkForHuman`;
- * CrashAndRestart <- the re-read of the two park signals `routeParkedJob` performs on a rerun; Deliver <- the engine's
- * `deliverSignal`, whose duplicate-delivery invariant this spec assumes rather than models.
+ * There is no deadline dimension (D26): no `until` is ever committed, so no key can be marked expired and no wake can
+ * be a time/expired wake. A park wakes only on the human or retry key, and a consumed key therefore always names a real
+ * answer — which is what makes `entryOf = receipt + 1` sound on both the sleeping and the answering side.
+ *
+ * Which code each action mirrors (`src/workflow/needs-human.ts`): WakeGate <- `gateAnswer`; DisapprovePark/NextGate <-
+ * the spec-gate handler's approval branch and `parkForHuman`; WakeParkHuman/WakeParkRetry/RouteHuman/RouteRetry <-
+ * `routeParkedJob`/`resumeAt` (which route by `task.state.wake.signal`, never by re-reading both keys);
+ * CrashAndRestart <- the re-read of the consumed park signals on a rerun; Deliver <- the engine's `deliverSignal`,
+ * whose duplicate-delivery invariant this spec assumes rather than models.
  *
  * What is deliberately NOT modelled: agents, model calls, conversations, check tasks, the job backend and its git
  * effect, the plan document and its digest, and the multiple gates a real job has (the `Gates` constant abstracts them;
@@ -34,49 +35,61 @@
  *   - Duplicate delivery of a held key is a *disabled* action here (`Deliver` requires `memo[k] = "none"`), where the
  *     engine returns `"duplicate"` and leaves the state untouched. A no-op step and a disabled action are equivalent for
  *     every invariant below.
- *   - The memo write and the sleep commit are one action (`CommitDeadline`). The crash window between them is
- *     `RerunCommit`, which is exactly the window the deadline invariance is about.
+ *   - A wake consumes its key and commits the receipt in one action (`WakeGate`), while the engine consumes at the
+ *     reservation and the handler commits next. The park's split (WakePark* -> routed -> Route*) is the modelled crash
+ *     window, because that is where `routeParkedJob` re-reads durable state on a rerun.
  *
  * A wake marks its key consumed atomically with taking it, so there is no state where a wake is taken and the key is
  * still available: that is the pi-durable-bot bug shape (a crash between the wake and the journaled decision produced a
  * second submission), and `NoSecondWake` is the invariant that forbids it.
  *
+ * Liveness is adapted to the park's two-key wake: a key held on the current wait is eventually consumed, or the job
+ * routes away from that wait (a park route consumes one key and drops the other; both are progress, and the drop is the
+ * interleaving the router's wake-signal rule resolves in code).
+ *
  * Mutation validation (run where a JDK exists; not part of `pnpm test`). Replace `RouteRetry` below with the broken
  * variant at the end of this file — it re-opens the gate on the entry it just answered instead of one outward — and
- * TLC reports `EntryMonotonic` and `NoSecondWake` violated. Restore it before committing; the spec was
- * mutation-validated on introduction and must be re-validated whenever this mechanism changes.
+ * TLC reports `EntryMonotonic` and `NoSecondWake` violated on a reachable state. Hand trace of that state
+ * (Gates = {"spec"}, MaxEntry = 2):
+ *
+ *   Init                         entryOf[spec] = 1, receipt[spec] = 0, round = 0, memo all "none"
+ *   Deliver(<<spec,1>>)          memo[<<spec,1>>] = "held"
+ *   WakeGate                     consumes <<spec,1>>; receipt[spec] = 1; verdict[spec] = "disapproved"; phase = advance
+ *   DisapprovePark               round = 0; everParked = TRUE; phase = park
+ *   Deliver(<<"retry",0>>)       memo[<<"retry",0>>] = "held"
+ *   WakeParkRetry                consumes <<retry,0>>; decision = <<"retry",0>>; phase = routed
+ *   RouteRetryBroken             phase = gate; entryOf[spec] stays 1 (the answered entry)
+ *     => WaitKeys = {<<spec,1>>} and memo[<<spec,1>>] = "consumed"  => NoSecondWake violated
+ *     => phase = gate and entryOf[spec] = 1 # receipt[spec] + 1 = 2 => EntryMonotonic violated
+ *
+ * The correct `RouteRetry` instead sets entryOf[spec] = 2, so both invariants hold. Restore the correct body before
+ * committing; the spec was mutation-validated on introduction and must be re-validated whenever this mechanism changes.
+ * TLC and the mutation run are pending the first JDK environment (no JDK in this one).
  *)
 EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS Gates,      \* the gates this model interleaves, e.g. {"spec"}
           MaxEntry,   \* the highest gate entry the model explores
-          MaxPark,    \* the highest park round the model explores
-          MaxTime,    \* the highest clock value the model explores
-          Timeout     \* `gateTimeoutMs`: the deadline a first wait pass memoizes
+          MaxPark     \* the highest park round the model explores
 
 ASSUME Gates # {}
 ASSUME "human" \notin Gates
 ASSUME "retry" \notin Gates
 ASSUME MaxEntry \in Nat /\ MaxEntry >= 1
 ASSUME MaxPark \in Nat
-ASSUME MaxTime \in Nat
-ASSUME Timeout \in Nat /\ Timeout >= 1
 
 VARIABLES
-  phase,        \* "gate" (sleeping at a gate), "park" (sleeping in needs-human), "routed", "advance"
+  phase,        \* "gate" (sleeping at a gate), "advance" (a gate decision taken), "park" (sleeping in needs-human), "routed"
   gate,         \* the gate currently open
   entryOf,      \* the gate entry the job sleeps on (or last slept on), per gate
   receipt,      \* the entry a committed receipt answers, per gate (0 = none)
+  verdict,      \* the committed gate decision, per gate: "none" | "approved" | "disapproved"
   round,        \* the committed park round
   everParked,   \* whether a park receipt exists: the next park's round derives from it (parkForHuman)
-  memo,         \* per key: "none" | "held" | "consumed" | "expired" (the engine's signal memos)
-  deadline,     \* the memoized deadline value ("none" until a wait memoizes one)
-  deadlineKey,  \* which wait the memoized deadline belongs to
-  until,        \* the committed sleep's `until` ("none" when the host set no gate timeout)
-  now,          \* the session clock
-  decision      \* the routing decision a taken wake produced: "none" or <<kind, round>>
+  memo,         \* per key: "none" | "held" | "consumed" (the engine's signal memos)
+  decision      \* the routing decision a park wake took: "none" | <<kind, round>>
 
-vars == <<phase, gate, entryOf, receipt, round, everParked, memo, deadline, deadlineKey, until, now, decision>>
+vars == <<phase, gate, entryOf, receipt, verdict, round, everParked, memo, decision>>
 
 \* A gate entry's key is <<gate kind, entry>>; a park's keys are <<"human", round>> and <<"retry", round>>. Distinct
 \* tokens on the same key string are distinct addresses in the engine, and the model keeps that by keying signals by
@@ -85,9 +98,6 @@ GateKey(g, e) == <<g, e>>
 HumanKey(r) == <<"human", r>>
 RetryKey(r) == <<"retry", r>>
 Keys == (Gates \X (1 .. MaxEntry)) \cup ({"human", "retry"} \X (0 .. MaxPark))
-
-\* The deadline memo's name is the wait's key, so the key the job is sleeping on names its deadline.
-SleepKey == IF phase = "gate" THEN GateKey(gate, entryOf[gate]) ELSE HumanKey(round)
 
 \* Every key the current wait sleeps on: the gate's one entry key, or a park's two decision keys.
 WaitKeys ==
@@ -104,82 +114,53 @@ Init ==
   /\ gate \in Gates
   /\ entryOf = [g \in Gates |-> 1]
   /\ receipt = [g \in Gates |-> 0]
+  /\ verdict = [g \in Gates |-> "none"]
   /\ round = 0
   /\ everParked = FALSE
   /\ memo = [k \in Keys |-> "none"]
-  /\ deadline = "none"
-  /\ deadlineKey = "none"
-  /\ until = "none"
-  /\ now = 0
   /\ decision = "none"
 
 \* A signal value arrives from outside and is held until a sleep on that key wakes on it. A key that already holds a
-\* value, or whose value expired, refuses the delivery: the engine answers "duplicate" / "closed" and writes nothing.
+\* value refuses the delivery: the engine answers "duplicate" and writes nothing.
 Deliver(k) ==
   /\ memo[k] = "none"
   /\ memo' = [memo EXCEPT ![k] = "held"]
-  /\ UNCHANGED <<phase, gate, entryOf, receipt, round, everParked, deadline, deadlineKey, until, now, decision>>
+  /\ UNCHANGED <<phase, gate, entryOf, receipt, verdict, round, everParked, decision>>
 
-\* The first pass of a wait: the deadline is memoized first-write-wins and committed as the sleep's `until`.
-CommitDeadline ==
-  /\ phase \in {"gate", "park"}
-  /\ deadlineKey # SleepKey
-  /\ deadline' = now + Timeout
-  /\ deadlineKey' = SleepKey
-  /\ until' = now + Timeout
-  /\ UNCHANGED <<phase, gate, entryOf, receipt, round, everParked, memo, now, decision>>
-
-\* A second pass at the same wait (wake, registry publication, crash): it re-commits the memo, never a new instant.
-RerunCommit ==
-  /\ phase \in {"gate", "park"}
-  /\ deadlineKey = SleepKey
-  /\ until' = deadline
-  /\ UNCHANGED <<phase, gate, entryOf, receipt, round, everParked, memo, deadline, deadlineKey, now, decision>>
-
-Tick ==
-  /\ now < MaxTime
-  /\ now' = now + 1
-  /\ UNCHANGED <<phase, gate, entryOf, receipt, round, everParked, memo, deadline, deadlineKey, until, decision>>
-
-\* The gate's answer was delivered: the key is consumed, the receipt records the entry it answered, the phase advances.
+\* The gate's answer was delivered: the key is consumed, the receipt records the entry it answered, and the decision is
+\* committed nondeterministically approved or disapproved. The phase advances; the next action interprets the verdict.
 WakeGate ==
   /\ phase = "gate"
   /\ memo[GateKey(gate, entryOf[gate])] = "held"
   /\ memo' = [memo EXCEPT ![GateKey(gate, entryOf[gate])] = "consumed"]
   /\ receipt' = [receipt EXCEPT ![gate] = entryOf[gate]]
+  /\ \E v \in {"approved", "disapproved"} :
+       verdict' = [verdict EXCEPT ![gate] = v]
   /\ phase' = "advance"
   /\ decision' = "none"
-  /\ UNCHANGED <<gate, entryOf, round, everParked, deadline, deadlineKey, until, now>>
+  /\ UNCHANGED <<gate, entryOf, round, everParked>>
 
-\* Nobody answered: the deadline came first, so the key expires and the job parks on a fresh round.
-ExpireGate ==
-  /\ phase = "gate"
-  /\ until # "none"
-  /\ now >= until
-  /\ memo[GateKey(gate, entryOf[gate])] = "none"
+\* The gate disapproved: the job parks on a fresh round, `from` = the gate it was answering. The receipt already names
+\* the answered entry, so a later retry re-opens the gate one entry outward.
+DisapprovePark ==
+  /\ phase = "advance"
+  /\ verdict[gate] = "disapproved"
   /\ CanPark
-  /\ memo' = [memo EXCEPT ![GateKey(gate, entryOf[gate])] = "expired"]
   /\ round' = NextRound
   /\ everParked' = TRUE
   /\ phase' = "park"
-  /\ until' = "none"
   /\ decision' = "none"
-  /\ UNCHANGED <<gate, entryOf, receipt, deadline, deadlineKey, now>>
+  /\ UNCHANGED <<gate, entryOf, receipt, verdict, memo>>
 
-\* The park's own deadline came first: both keys expire and the job re-parks one round outward, which is a fresh
-\* address by construction — the engine refuses to sleep on an expired key.
-ExpirePark ==
-  /\ phase = "park"
-  /\ until # "none"
-  /\ now >= until
-  /\ round < MaxPark
-  /\ memo[HumanKey(round)] = "none"
-  /\ memo[RetryKey(round)] = "none"
-  /\ memo' = [memo EXCEPT ![HumanKey(round)] = "expired", ![RetryKey(round)] = "expired"]
-  /\ round' = round + 1
-  /\ until' = "none"
+\* The gate approved: the loop continues to its next gate entry, one past the committed receipt (R-2.2).
+NextGate ==
+  /\ phase = "advance"
+  /\ verdict[gate] = "approved"
+  /\ receipt[gate] < MaxEntry
+  /\ entryOf' = [entryOf EXCEPT ![gate] = receipt[gate] + 1]
+  /\ phase' = "gate"
   /\ decision' = "none"
-  /\ UNCHANGED <<phase, gate, entryOf, receipt, everParked, deadline, deadlineKey, now>>
+  /\ UNCHANGED <<gate, receipt, verdict, round, everParked, memo>>
 
 \* A person intervenes: the intervention key is consumed and the routing decision is taken.
 WakeParkHuman ==
@@ -188,8 +169,7 @@ WakeParkHuman ==
   /\ memo' = [memo EXCEPT ![HumanKey(round)] = "consumed"]
   /\ decision' = <<"human", round>>
   /\ phase' = "routed"
-  /\ until' = "none"
-  /\ UNCHANGED <<gate, entryOf, receipt, round, everParked, deadline, deadlineKey, now>>
+  /\ UNCHANGED <<gate, entryOf, receipt, verdict, round, everParked>>
 
 \* A retry is asked for: the retry key is consumed, with its own decision.
 WakeParkRetry ==
@@ -198,8 +178,7 @@ WakeParkRetry ==
   /\ memo' = [memo EXCEPT ![RetryKey(round)] = "consumed"]
   /\ decision' = <<"retry", round>>
   /\ phase' = "routed"
-  /\ until' = "none"
-  /\ UNCHANGED <<gate, entryOf, receipt, round, everParked, deadline, deadlineKey, now>>
+  /\ UNCHANGED <<gate, entryOf, receipt, verdict, round, everParked>>
 
 \* An intervention resumes the phase the park receipt names; the next gate entry is one past the receipt (R-2.2).
 RouteHuman ==
@@ -209,8 +188,7 @@ RouteHuman ==
   /\ entryOf' = [entryOf EXCEPT ![gate] = receipt[gate] + 1]
   /\ phase' = "gate"
   /\ decision' = "none"
-  /\ until' = "none"
-  /\ UNCHANGED <<gate, receipt, round, everParked, memo, deadline, deadlineKey, now>>
+  /\ UNCHANGED <<gate, receipt, verdict, round, everParked, memo>>
 
 \* A retry re-runs its scope; the gate that follows answers on a fresh entry, again one past the receipt.
 RouteRetry ==
@@ -220,23 +198,23 @@ RouteRetry ==
   /\ entryOf' = [entryOf EXCEPT ![gate] = receipt[gate] + 1]
   /\ phase' = "gate"
   /\ decision' = "none"
-  /\ until' = "none"
-  /\ UNCHANGED <<gate, receipt, round, everParked, memo, deadline, deadlineKey, now>>
+  /\ UNCHANGED <<gate, receipt, verdict, round, everParked, memo>>
 
-\* The process dies with a wake taken and its route uncommitted. The consumed key and the receipts are durable, so the
-\* router re-derives the decision from the keys it can still read — and only from a key that actually woke a wait.
+\* The process dies with a park wake taken and its route uncommitted. The consumed key is durable, so the router
+\* re-derives the decision from evidence — never from nothing (the tightened review note).
 DeriveRoute ==
-  IF memo[HumanKey(round)] = "consumed" THEN <<"human", round>> ELSE <<"retry", round>>
+  IF memo[HumanKey(round)] = "consumed" THEN <<"human", round>>
+  ELSE IF memo[RetryKey(round)] = "consumed" THEN <<"retry", round>>
+  ELSE "none"
 
 CrashAndRestart ==
   /\ phase = "routed"
   /\ decision' = DeriveRoute
-  /\ UNCHANGED <<phase, gate, entryOf, receipt, round, everParked, memo, deadline, deadlineKey, until, now>>
+  /\ UNCHANGED <<phase, gate, entryOf, receipt, verdict, round, everParked, memo>>
 
 Next ==
   \/ \E k \in Keys : Deliver(k)
-  \/ CommitDeadline \/ RerunCommit \/ Tick
-  \/ WakeGate \/ ExpireGate \/ ExpirePark
+  \/ WakeGate \/ DisapprovePark \/ NextGate
   \/ WakeParkHuman \/ WakeParkRetry
   \/ RouteHuman \/ RouteRetry \/ CrashAndRestart
 
@@ -250,35 +228,34 @@ OneReceiptPerKey == \A g \in Gates : receipt[g] # 0 => memo[GateKey(g, receipt[g
 EntryMonotonic == phase = "gate" => entryOf[gate] = receipt[gate] + 1
 
 \* No second wake from a consumed signal: every key the current wait sleeps on is unanswered (the engine refuses to
-\* sleep on a key a wake consumed or a deadline expired, which is why every re-park moves one key outward).
+\* sleep on a key a wake consumed, which is why every re-park moves one key outward).
 NoSecondWake == \A k \in WaitKeys : memo[k] \in {"none", "held"}
 
-\* The committed deadline is always a memoized one: a rerun can re-commit it, never recompute it.
-DeadlineIsMemoized == until # "none" => until = deadline
-
-\* A route always rests on a signal that actually arrived; the crash path cannot route from nothing.
+\* A route always rests on evidence: a gate verdict on a committed receipt, a park route on a consumed key. The crash
+\* path cannot route from nothing.
 NoRoutingFromNothing ==
-  IF decision = "none" THEN TRUE
-  ELSE IF decision[1] = "human" THEN memo[HumanKey(decision[2])] = "consumed"
-  ELSE memo[RetryKey(decision[2])] = "consumed"
+  /\ \A g \in Gates : verdict[g] # "none" => receipt[g] # 0
+  /\ IF decision = "none" THEN TRUE
+     ELSE IF decision[1] = "human" THEN memo[HumanKey(decision[2])] = "consumed"
+     ELSE memo[RetryKey(decision[2])] = "consumed"
 
-\* Liveness for an admitted decision: a signal held on the key the job is waiting on is eventually consumed.
+\* Liveness for an admitted decision: a signal held on the wait the job sleeps on is eventually consumed, or the job
+\* routes away from that wait (a park route consumes one key and drops the other; both are progress).
 HeldOnWait(k) == k \in WaitKeys /\ memo[k] = "held"
-Liveness == \A k \in Keys : (HeldOnWait(k) ~> (memo[k] = "consumed"))
+Liveness == \A k \in Keys : (HeldOnWait(k) ~> (memo[k] = "consumed" \/ ~HeldOnWait(k)))
 
 \* ----------------------------------------------------------------------------------------------------------------
 \* The broken variant used for mutation validation. Replace the `EntryMonotonic`-preserving body of `RouteRetry` above
 \* with this one (it forgets to move the entry outward), then TLC must report `EntryMonotonic` and `NoSecondWake`
-\* violated. Not part of the shipped spec: TLA+ has no way to comment out an operator, so the variant lives as a
-\* definition that nothing references and `Next` above never names.
+\* violated on the reachable state traced in the header. Not part of the shipped spec: TLA+ has no way to comment out an
+\* operator, so the variant lives as a definition that nothing references and `Next` above never names.
 \*
 \* RouteRetryBroken ==
 \*   /\ phase = "routed"
 \*   /\ decision = <<"retry", round>>
 \*   /\ phase' = "gate"
 \*   /\ decision' = "none"
-\*   /\ until' = "none"
-\*   /\ UNCHANGED <<gate, entryOf, receipt, round, everParked, memo, deadline, deadlineKey, now>>
+\*   /\ UNCHANGED <<gate, entryOf, receipt, verdict, round, everParked, memo>>
 \* ----------------------------------------------------------------------------------------------------------------
 
 =============================================================================

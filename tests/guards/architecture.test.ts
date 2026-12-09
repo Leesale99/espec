@@ -4,7 +4,8 @@
  * What: rule 10's import allowlist per zone (the vocabulary zone from Phase 1, the workflow zone from Phase 2), and the
  * Phase-2 ownership assertions that land with the first code to cross each boundary: rule 1 (tasks defined only in
  * `workflow/`, `espec.` names, `version` + `migrate`), rule 2 (the `JobDoc` writers), rule 5 (no external command outside
- * `workflow/checks/`), rule 9 (`signals:` only in the park helpers) and rule 11 (`background: true` nowhere in `src/`).
+ * `workflow/checks/`), rule 9 (`signals:` only in the park helpers, and no `until` anywhere in `src/`), and rule 11
+ * (`background: true` nowhere in `src/`).
  * Why: the contract's import direction and sole-writer rules decay silently under ordinary edits, so a boundary needs an
  * assertion that fails on violation instead of a convention a reviewer must remember. Each rule below is one
  * `node:test` case named after its rule and subject, so a red run names the broken boundary. Phase 9 completes the suite
@@ -109,6 +110,14 @@ function isAllowedWorkflowImport(specifier: string): boolean {
 	if (specifier === "../state/index.ts" || specifier === "../../state/index.ts") return true;
 	return specifier.startsWith("./") && !specifier.includes("../");
 }
+
+/**
+ * A sleep deadline the guard refuses: an `until` property on a committed sleeping state, or a direct `sleepUntil(` call.
+ * Deliberately narrow — a computed property key (`{ ["until"]: t }`), a deadline assembled in a variable, or an alias
+ * to `sleepUntil` is invisible to it, so review owns those. The token scan is comment-stripped like every matcher here,
+ * because prose naming `until` is not a deadline.
+ */
+const UNTIL = /\buntil\s*:|\bsleepUntil\s*\(/;
 
 /** The files allowed to mention the `JobDoc` family: its definition, its re-export, and the supervisor's writers. */
 const JOB_DOC_FILES = new Set([
@@ -222,7 +231,17 @@ test("rule 9: only the park helpers commit a sleeping state that carries `signal
 	assert.deepEqual(
 		holders,
 		["workflow/needs-human.ts"],
-		"gateSleep/parkForHuman own every signals-carrying sleep, so the Z2 deadline cannot be bypassed",
+		"gateSleep/parkForHuman own every signals-carrying sleep, so a park cannot gain an unmodelled wait",
+	);
+});
+
+test("rule 9 (no deadlines): no src/ sleeping state carries `until` and nothing calls `sleepUntil(`", () => {
+	const all = sourcesDeep(SRC, "");
+	const offenders = all.filter((source) => UNTIL.test(codeOf(source.text))).map((source) => `src/${source.rel}`);
+	assert.deepEqual(
+		offenders,
+		[],
+		`gates and parks are signals-only (Z2 deferred, D26): no deadline may be committed or scheduled:\n${offenders.join("\n")}`,
 	);
 });
 

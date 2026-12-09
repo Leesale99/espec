@@ -77,7 +77,7 @@ for (const config of configs) {
 	console.log(`\n== TLC ${module} (${config})`);
 	const run = spawnSync(
 		java,
-		["-cp", jar, "tlc2.TLC", "-cleanup", "-config", join(SPEC, config), modulePath],
+		["-cp", jar, "tlc2.TLC", "-cleanup", "-workers", "auto", "-config", join(SPEC, config), modulePath],
 		{ encoding: "utf8" },
 	);
 	const output = `${run.stdout ?? ""}${run.stderr ?? ""}`;

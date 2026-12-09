@@ -75,8 +75,10 @@ export type SpecApprovalReceipt = GateReceipt & {
   approvedPlan?: ApprovedPlan;
 };
 
-/** Why a job parked: a failed phase, a spent budget, a disapproval, unsatisfied promote evidence, or a deadline. */
-export type ParkReason = "failed" | "budget" | "disapproved" | "promote-unsatisfied" | "expired";
+/** Why a job parked: a failed phase, a spent budget, a disapproval, or unsatisfied promote evidence. The `expired`
+ * reason left with the Z2 deadline (deferred, D26); expiry returns post-MVP as an explicit `expireJob` verb whose
+ * typed signal is answered by the same park machinery. */
+export type ParkReason = "failed" | "budget" | "disapproved" | "promote-unsatisfied";
 
 /**
  * The park receipt: which round of `needs-human` the job is in and which phase to resume.

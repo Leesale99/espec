@@ -132,7 +132,6 @@ export async function joinPhase<CR>(input: {
 	planId: string;
 	phase: SpawnedPhase;
 	child: TaskId;
-	gateTimeoutMs?: number;
 	join: PhaseJoin<CR>;
 }): Promise<void> {
 	const [outcome] = await input.runtime.outcomes([input.child], input.context);
@@ -143,7 +142,6 @@ export async function joinPhase<CR>(input: {
 			planId: input.planId,
 			from: input.phase,
 			reason: "failed",
-			gateTimeoutMs: input.gateTimeoutMs,
 			record: (job, at) => endRun(job, input.phase, at),
 		});
 		return;
@@ -157,7 +155,6 @@ export async function joinPhase<CR>(input: {
 			planId: input.planId,
 			from: input.phase,
 			reason,
-			gateTimeoutMs: input.gateTimeoutMs,
 			record: (job, at) => {
 				endRun(job, input.phase, at);
 				input.join.record?.(job, result, at);
@@ -181,7 +178,6 @@ export async function joinPromote<CR>(input: {
 	context: JobContext;
 	planId: string;
 	child: TaskId;
-	gateTimeoutMs?: number;
 	record?: (job: JobDocValue, result: CR, at: number) => void;
 }): Promise<void> {
 	const [outcome] = await input.runtime.outcomes([input.child], input.context);
@@ -192,7 +188,6 @@ export async function joinPromote<CR>(input: {
 			planId: input.planId,
 			from: "promote",
 			reason: "failed",
-			gateTimeoutMs: input.gateTimeoutMs,
 		});
 		return;
 	}

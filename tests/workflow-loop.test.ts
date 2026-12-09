@@ -27,17 +27,11 @@ const PLAN_ID = "cache-2026";
 const START = Date.UTC(2026, 11, 9, 9);
 
 /** Open a Harness over the workflow registry, admit `PLAN`, and hand back the session plus the job's id. */
-async function admitted(options: { gateTimeoutMs?: number } = {}) {
+async function admitted() {
 	const clock = createClock(START);
 	const { harness, close } = await openMemory({ registry: workflowRegistry(), now: clock.now });
 	const root = await harness.root(BACKGROUND_CONTEXT);
-	const { jobTaskId } = await commitPlan({
-		root,
-		planId: PLAN_ID,
-		plan: PLAN,
-		now: clock.now,
-		...(options.gateTimeoutMs === undefined ? {} : { gateTimeoutMs: options.gateTimeoutMs }),
-	});
+	const { jobTaskId } = await commitPlan({ root, planId: PLAN_ID, plan: PLAN, now: clock.now });
 	return { harness, close, clock, jobTaskId };
 }
 

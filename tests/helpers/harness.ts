@@ -27,7 +27,7 @@ export type HarnessSetup = {
 	readonly registry: Registry;
 	/** The environment builder, called by the engine at each use; omit for a session without one. */
 	readonly env?: (target: EnvTarget, context: Context) => ExecutionEnv | undefined | Promise<ExecutionEnv | undefined>;
-	/** The engine clock (epoch ms), so a test clock can move deadlines; omit for `Date.now`. */
+	/** The engine clock (epoch ms), so a test clock can stamp receipts; omit for `Date.now`. */
 	readonly now?: () => number;
 	/** The model catalog; omit for `fauxModel([])`, which answers nothing until a suite scripts it. */
 	readonly models?: Models | (() => Models);

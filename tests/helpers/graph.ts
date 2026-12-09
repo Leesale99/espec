@@ -39,16 +39,23 @@ export type SleepingNode = TaskGraphNode & {
 };
 
 /**
- * Resolve once task `taskId` is sleeping at `phase`: the state a gate park is observed in.
+ * Resolve once task `taskId` is sleeping at `phase` (and, when `key` is given, also on that signal key): the state a
+ * gate park is observed in.
  *
  * `phase` is the sleeping checkpoint's phase — the phase the task resumes at, which a gate park stores as the
- * phase it is parked in. The graph observation is attached before this returns, so calling it and then
- * triggering the transition (a signal, a verb) cannot miss a durable sleep — a parked task stays parked until
- * something wakes it. On timeout the error names the awaited state and carries `harness.inspect` plus the last
- * graph seen; an observation that ends or fails early (the session closed) fails at once instead of waiting out
- * the bound.
+ * phase it is parked in. `key` narrows the wait to one address, which a test needs when a task can return to the same
+ * phase on a new entry (a re-opened gate) and the old sleep must not satisfy the wait. The graph observation is attached
+ * before this returns, so calling it and then triggering the transition (a signal, a verb) cannot miss a durable sleep —
+ * a parked task stays parked until something wakes it. On timeout the error names the awaited state and carries
+ * `harness.inspect` plus the last graph seen; an observation that ends or fails early (the session closed) fails at once
+ * instead of waiting out the bound.
  */
-export async function parkedIn(harness: Harness, taskId: TaskId, phase: string): Promise<SleepingNode> {
+export async function parkedIn(
+	harness: Harness,
+	taskId: TaskId,
+	phase: string,
+	key?: string,
+): Promise<SleepingNode> {
 	let latest: TaskGraph | undefined;
 	let ended: WatchEnd | undefined;
 	const observation = await harness.observeTaskGraph(
@@ -75,6 +82,7 @@ export async function parkedIn(harness: Harness, taskId: TaskId, phase: string):
 				}
 				const node = latest?.tasks[String(taskId)];
 				if (node === undefined || node.state.status !== "sleeping" || node.state.phase !== phase) return undefined;
+				if (key !== undefined && node.state.signals?.some((listed) => listed.key === key) !== true) return undefined;
 				return node as SleepingNode;
 			},
 			() => inspectDump(harness, [`last task graph: ${print(latest ?? { tasks: {} })}`]),

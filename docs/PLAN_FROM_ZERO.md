@@ -7,7 +7,7 @@ watch-based dashboard, the architecture guards, and the fault drills. Spec kits,
 are not here (see Out of scope).
 
 **Precedence.** `docs/DESIGN_FROM_ZERO.md` is authoritative. Where this plan and the design doc could drift — names,
-signal keys, commit contents, zone boundaries, deadlines, digest, reconciliation — the design doc wins and this file
+signal keys, commit contents, zone boundaries, park routing, digest, reconciliation — the design doc wins and this file
 is corrected in the same change. `AGENTS.md` is authoritative on ownership and file shape. The v2 coverage bar is
 the table at the end of this file (the v2 suite survives at tag `v2-final`, which a builder should consult only if a
 row of that table needs more detail than this plan and `docs/DESIGN_FROM_ZERO.md` already give — not as a source to
@@ -92,7 +92,7 @@ tokens with derived keys, and the five entry tokens. Pure vocabulary — no task
 - **R-1.4** `planSignalKey(planId)` and `attemptSignalKey(planId, n)` are pure (same inputs ⇒ same key; no clock, no randomness), contain the planId, distinguish distinct planIds and distinct `n`, and satisfy `attemptSignalKey(planId, 1) === planSignalKey(planId)`. No other file in `src/` concatenates a gate key.
 - **R-1.5** The five signals declare `espec.*` names, `version: 1`, and payloads exactly as §5: `StartRequest {by, at}`; `SpecApproval {approved, note?, planDigest}` (**`planDigest` required**); `PromoteRequest {by}`; `RetryRequest {scope: "red" | "green" | "prove"}`; `HumanIntervention {instruction}`.
 - **R-1.6** Entries: `GateDecision` requires `planId`, `verb` (the nine verb names), `key`, `payload`, `planDigest`; `ReconciliationEvent` requires `planId`, `kind` ∈ `consistent | landed-unreceipted | target-diverged | unknown`, `targetHead`, optional `receiptTip`/`sourceTip`, `at`; `ToolAudit` carries tool name, verbatim arguments, outcome, `at`.
-- **R-1.7** `JobDoc` types fixes the receipt shapes: gate receipt `{ key, entry, at, approved?, approvedPlan? }` with `approvedPlan.planDigest` required on a freeze; park receipt `{ round, from, reason }` with `reason` ∈ `failed | budget | disapproved | promote-unsatisfied | expired`; `runs[]` entries carry `phase`, `attempt`, `conversationId?`, `requestId?`, `startedAt`; attempts are per phase.
+- **R-1.7** `JobDoc` types fixes the receipt shapes: gate receipt `{ key, entry, at, approved?, approvedPlan? }` with `approvedPlan.planDigest` required on a freeze; park receipt `{ round, from, reason }` with `reason` ∈ `failed | budget | disapproved | promote-unsatisfied`; `runs[]` entries carry `phase`, `attempt`, `conversationId?`, `requestId?`, `startedAt`; attempts are per phase.
 
 **Acceptance** (`tests/state.test.ts`).
 - given one planId, when `planSignalKey` is called twice, then equal; when `attemptSignalKey(p, 1)` then equals the plan key; `attemptSignalKey(p, 2)` differs; two planIds differ.
@@ -109,20 +109,20 @@ tokens with derived keys, and the five entry tokens. Pure vocabulary — no task
 ## Phase 2 — workflow skeleton, no model
 
 **Goal.** The supervisor exists on durable mechanics alone: gates sleeping on typed signals, spawn/join with one
-atomic create-and-wait commit, the `needs-human` park and its wake router, the Z2 deadline, and the check skeleton.
+atomic create-and-wait commit, the `needs-human` park and its wake router, and the check skeleton.
 Phase tasks are spawnable v1 stubs that settle immediately; tests drive signals directly because the controller does
 not exist yet.
 
 **Files.**
 - `src/workflow/job.ts` — `JobTask` v1: `plan-gate → red → spec-gate → green → prove → promote-gate → promote → terminal | needs-human`; sole `JobDoc` writer.
 - `src/workflow/phase-runs.ts` — `spawnPhase`/`joinPhase`, `PhaseRun` registration, the fork point, failed-run record.
-- `src/workflow/needs-human.ts` — `gateSleep`, `parkForHuman`, `gateEntryKey`, `nextEntry`, `humanKey`, `retryKey`, the deadline memo, the wake router.
+- `src/workflow/needs-human.ts` — `gateSleep`, `parkForHuman`, `gateEntryKey`, `nextEntry`, `humanKey`, `retryKey`, the wake router.
 - `src/workflow/red.ts`, `green.ts`, `prove.ts`, `promote.ts` — v1 definitions with typed, immediately-terminal stub bodies.
 - `src/workflow/checks/skeleton.ts` — intent → effect → outcome sandwich, memoized effect key, streamed output counter.
 - `src/workflow/checks/index.ts`, `src/workflow/index.ts` — barrels.
 - `tests/helpers/plan.ts` — the test-local `commitPlan` commit the controller will own in Phase 7 (documented as test-only, mirrors v2).
 - `spec/Gates.tla`, `spec/Gates.cfg` — the gate-machine mechanism spec (D22): gate sleep on derived keys,
-  duplicate delivery, re-opened-gate entry counting, the needs-human park, deadline expiry, `CrashAndRestart`.
+  duplicate delivery, re-opened-gate entry counting, the needs-human park, `CrashAndRestart`.
 - `scripts/tlc.ts` — `pnpm tla`: one TLC run per `spec/*.cfg` (Java 11+, `tla2tools.jar` at `$TLA2TOOLS` or
   `.tla/`); excluded from `pnpm test`.
 
@@ -131,25 +131,25 @@ not exist yet.
 - **R-2.2** Gate keys come from committed receipts: a first gate entry sleeps on `planSignalKey(planId)`; a re-opened gate sleeps on `attemptSignalKey(planId, entry)` with `entry = nextEntry(receipt)`; the sleep and the answering verb compute the key with the same helper (`gateEntryKey`), so they cannot disagree.
 - **R-2.3** `spawnPhase` creates the child, registers the `PhaseRun`, and commits `{ status: "waiting", on: [child], policy: "allSettled" }` in **one** commit; `joinPhase` reads `runtime.outcomes()` and records the run's receipt and next phase in the advancing commit. A rerun after a crash cannot create a second child.
 - **R-2.4** `parkForHuman(runtime, planId, from, ctx, receipt?)` derives `round` from the committed receipts inside the parking commit (never passed in), writes `job.park = { round, from, reason }` whole-field (never `??=`), and sleeps on `humanKey(planId, round)` and `retryKey(planId, round)`.
-- **R-2.5** Deadline: when the task input carries `gateTimeoutMs`, `gateSleep`/`parkForHuman` memoize `` `gate.until.${signalKey}` `` first-write-wins as `now() + gateTimeoutMs` and commit it as `until`; when unset, they commit no `until` (signals-only sleep). A rerun at the same park returns the same `until`.
-- **R-2.6** Wake routing: a `signal` wake reads `runtime.readSignal`; a gate whose answer is absent, or whose state is `{ kind: "expired" }`, or whose `task.state.wake.reason === "expired"`, parks in `needs-human` with reason `expired`; a retry wake routes to `routedCheckpoint(scope)` and spends the next attempt; a human wake routes to the park's `from`. A re-opened gate takes `entry + 1`.
+- **R-2.5** Parks and gates are signals-only: no `until` is ever committed (Z2 deferred, D26); a gate sleep or a park sleeps on its derived signal keys only, and `harness.wake(taskId)` reports inactive with no `at` for every parked task.
+- **R-2.6** Wake routing routes by the wake's signal (`task.state.wake.signal`), never by re-reading both keys: a `RetryRequest` wake routes to `routedCheckpoint(scope)` and spends the next attempt; a `HumanIntervention` wake routes to the park's `from`; anything else at a park fails closed. A re-opened gate takes `entry + 1`.
 - **R-2.7** The check skeleton exposes `commandCheck({ key, input, probe })`: the intent commit stores the effect key, the effect runs only after the intent commit returns, and the outcome commit stores `{ passed, exit, outputRef? }`; the key is a pure function of `(planId, checkName, attempt)`.
 - **R-2.8** `JobDoc` is written only by `job.ts` and its in-zone helpers (`phase-runs.ts`, `needs-human.ts`) — guard rule 2's assertion for this family lands here.
 - **R-2.9** `background: true` appears exactly once in the system — the controller's `commitPlan` `createTask` of `espec.job` (R-7.2), the sanctioned anchor detaching the job tree from the root conversation's lifecycle; no phase, check, or any other creation is background (the engine forbids background children outright, and conversation-owned checks must cascade). Guard rule 11 asserts exactly that shape.
 - **R-2.10** `spec/Gates.tla` (D22) models the gate machine — committed receipts, the entry counter, the park
-  round, the deadline as state; delivery, expiry, retry routing, and `CrashAndRestart` as actions — with
-  invariants one-receipt-per-key, entry monotonicity, no second wake from a consumed signal, and liveness for an
-  admitted decision. The header names its unmodelled parts and the code methods it mirrors; the spec is
-  mutation-validated on introduction (a broken variant must fail TLC). TLC is not part of `pnpm test`.
+  round; delivery, the approved/disapproved gate advance, the disapproval park, retry/human routing, and
+  `CrashAndRestart` as actions — with invariants one-receipt-per-key, entry monotonicity, no second wake from a
+  consumed signal, no routing without evidence, and liveness for an admitted decision. The header names its
+  unmodelled parts and the code methods it mirrors; the spec is mutation-validated on introduction (a broken
+  variant must fail TLC). TLC is not part of `pnpm test`.
 
-**Acceptance** (`tests/workflow-loop.test.ts`, `tests/deadline.test.ts`, `tests/checks.test.ts`).
+**Acceptance** (`tests/workflow-loop.test.ts`, `tests/parks.test.ts`, `tests/checks.test.ts`).
 - given a hand-admitted plan, when `StartRequest` is delivered on the plan key, then RED is spawned and joined on its journaled outcome and the spec gate sleeps on the same key.
 - given a job parked at the spec gate, when the same `SpecApproval` is delivered twice on the same key, then the first advances once and the second is an idempotent no-op with one receipt.
 - given a disapproving `SpecApproval`, when the gate wakes, then no GREEN is spawned, `JobDoc.park.reason = "disapproved"`, and the job sleeps on `humanKey(planId, 0)`.
 - given that park, when `RetryRequest { scope: "red" }` is delivered on `retryKey(planId, 0)`, then RED re-runs and the spec gate sleeps on `attemptSignalKey(planId, 2)`.
-- given `gateTimeoutMs` and a fake clock at `until`, when the engine resumes, then the wake reason is `expired` and the park receipt reason is `expired`.
-- given the same park invoked twice (or a registry publication), when the phase runs again, then the committed `until` is unchanged.
-- given no `gateTimeoutMs`, when the job parks, then `harness.wake(taskId)` is `active: false` with no `at`.
+- given any parked gate or park, when observed, then its sleeping state carries `signals` and no `until`, and `harness.wake(taskId)` is inactive with no `at`.
+- given both a retry and an intervention delivered on the park's two keys before a single wake, then the wake consumes the human key (first listed) and the router routes the intervention to `park.from` — the retry's scope does not route.
 - given the skeleton key for one attempt, when derived twice, then equal; another attempt differs.
 - given the Gates spec, when TLC runs (`pnpm tla`), then every `spec/*.cfg` reports ok; given the deliberately
   broken variant, then TLC fails.
@@ -317,13 +317,13 @@ auto-fix.
 
 **Goal.** The host: session lock and SQLite, registry assembly with per-plan context reinstall on reopen, the open
 order, the nine controller verbs (each one commit except the abort pair), the plan digest, the env callback, the
-live settings plus the host gate policy, telemetry pass-through, the reconciliation pass, and command serialization.
+live settings, telemetry pass-through, the reconciliation pass, and command serialization.
 
 **Files.**
 - `src/composition/session.ts` — one directory, one exclusive `proper-lockfile` lock, one SQLite storage; typed `SessionLockedError`.
 - `src/composition/registry.ts` — task/extension registry; reinstalls each admitted plan's context by scanning `PlanDoc` before scheduling resumes.
 - `src/composition/plan-digest.ts` — canonical-JSON sha-256 of plan content (the one digest implementation).
-- `src/composition/settings.ts` — `createLiveSettings()` (`HarnessSettings` getter + `update(next)`) + `createHostPolicy()` (`{ gateTimeoutMs?: number }`).
+- `src/composition/settings.ts` — `createLiveSettings()` (`HarnessSettings` getter + `update(next)`).
 - `src/composition/environment.ts` — `SandboxDoc` → `ExecutionEnv`, or `undefined` (fail closed).
 - `src/composition/backend-git.ts` — registered per job at `commitPlan`: the backend choice from the plan's `workspace` is frozen into the `JobTask` input; the registry assembles every workflow task definition through factories parameterized by the backend (D23).
 - `src/composition/controller.ts` — the nine verbs.
@@ -332,7 +332,7 @@ live settings plus the host gate policy, telemetry pass-through, the reconciliat
 
 **Requirements.**
 - **R-7.1** `openEspec(options)` runs the design doc §8 order exactly; nothing in the open path runs workflow code beyond installing definitions, and the first call that needs scheduling enables it.
-- **R-7.2** `commitPlan` validates the seed **before** any write, then one commit: `tx.doc(PlanDoc, planId, seed)` materialized with content + fresh `jobTaskId` + `createdAt`/`amendedAt`, `PlanEvent { committed }`, and `tx.createTask(JobTask, { planId, capture?, prove?, workspace?, gateTimeoutMs? }, { ownership: { kind: "conversation" }, background: true })` — the one sanctioned background anchor (R-2.9), its input carrying the backend selection and the target frozen from the validated plan. An invalid plan throws `PlanValidationError` with zero writes; a duplicate planId throws `PlanAlreadyCommittedError` with zero writes. `amendPlan(planId, plan)` validates the same seed and commits the rewritten `PlanDoc` content plus `PlanEvent { amended }` in one commit, and refuses an unknown planId.
+- **R-7.2** `commitPlan` validates the seed **before** any write, then one commit: `tx.doc(PlanDoc, planId, seed)` materialized with content + fresh `jobTaskId` + `createdAt`/`amendedAt`, `PlanEvent { committed }`, and `tx.createTask(JobTask, { planId, capture?, prove?, workspace? }, { ownership: { kind: "conversation" }, background: true })` — the one sanctioned background anchor (R-2.9), its input carrying the backend selection and the target frozen from the validated plan. An invalid plan throws `PlanValidationError` with zero writes; a duplicate planId throws `PlanAlreadyCommittedError` with zero writes. `amendPlan(planId, plan)` validates the same seed and commits the rewritten `PlanDoc` content plus `PlanEvent { amended }` in one commit, and refuses an unknown planId.
 - **R-7.3** Every gate verb validates outside the commit that the job sleeps in the phase it addresses (reading `JobDoc` with `harness.snapshot()`; composition never `tx.doc()`s a `JobDoc`) and refuses with `WrongGateError`, zero writes. `UnknownPlanError` for a planId with no `PlanDoc`.
 - **R-7.4** Signal verbs commit `tx.signal(...)` **before** the first table write, then append `GateDecision { planId, verb, key, payload, planDigest }`; `planDigest` is `plan-digest.ts` over the `PlanDoc` content read in that commit, and no other file hashes.
 - **R-7.5** Keys: `start` uses `planSignalKey(planId)`; `approve`/`promote` use `gateEntryKey(planId, nextEntry(JobDoc.gates.spec|promote))`; `retry`/`intervene` use the committed park round (`retryKey`, `humanKey`) read from the snapshot. Verbs return the engine's `SignalResult`, never a settlement.
@@ -340,7 +340,7 @@ live settings plus the host gate policy, telemetry pass-through, the reconciliat
 - **R-7.7** `abortJob`/`cancelPlan` commit the `GateDecision` intent first, then call `harness.abortTask` and wait for the terminal receipt; `cancelPlan` on an unstarted backlog job ends `aborted` and leaves the plan readable. The reconciliation pass runs after each abort settles.
 - **R-7.8** Commands serialize through a promise queue; aborts jump the queue, wait for the in-flight command, then wait for the job tree's terminal receipt.
 - **R-7.9** `env(target)` resolves the conversation's committed `SandboxDoc` or returns `undefined`; no sandbox doc ⇒ no environment ⇒ tools and checks fail closed. The callback never runs on the Session line and never invents a workspace.
-- **R-7.10** `gateTimeoutMs` lives only in the host policy holder and is snapshotted into the `JobTask` input at `commitPlan` (it cannot ride `HarnessSettings`: the type is closed and `resolveSettings()` drops unknown fields); a job admitted without it sleeps indefinitely, and a later holder change affects only jobs admitted afterwards. Harness policy fields tune live; `gateTimeoutMs` remains the per-job snapshot. `telemetry` is passed straight through to `Harness.open`; default none. Controller and Harness share one injected clock.
+- **R-7.10** The live settings holder tunes harness policy fields mid-session (retry, compaction, progress, `restartLimit`); `telemetry` is passed straight through to `Harness.open`; default none. Controller and Harness share one injected clock.
 - **R-7.11** The live holder is part of the machine: `openEspec` returns `machine.settings.update(next)` — the same holder whose `current` getter was passed to `Harness.open` (a host may pass its own; absent, the composition creates one) — so retry, compaction, progress, and `restartLimit` tune mid-session without a reopen, the operational need being `restartLimit` on a flaky long run.
 
 **Acceptance** (`tests/composition.test.ts`, `tests/spec-gate-freeze.test.ts`, `tests/run-tests.test.ts` extension).
@@ -354,7 +354,6 @@ live settings plus the host gate policy, telemetry pass-through, the reconciliat
 - given one injected clock, when verbs stamp receipts, then the controller's decisions and the engine's receipts carry the same time.
 - given a parked gate and its receipts, when the machine closes and reopens, then the gate still sleeps on the same key and an `approve` delivers.
 - given concurrent verbs, when they are issued together, then they serialize; an abort issued mid-queue runs after the in-flight command.
-- given `gateTimeoutMs: 10` on admission, then the admitted `JobTask` record's input carries 10 and the committed deadline is `now + 10`; given no policy, then no `until` is committed.
 - given `restartLimit: 5` at open, when `machine.settings.update({ restartLimit: 2 })` runs mid-session and the next task is cut off twice, then the task faults with `restart_limit` at the new limit and no reopen was needed.
 - given no `SandboxDoc`, when a check runs, then the env callback returns `undefined` and the check fails closed; given a sandbox doc, then the env is built from its ref.
 
@@ -397,13 +396,13 @@ engine or calling a verb.
 ## Phase 9 — guards and contract
 
 **Goal.** Complete the architecture guard suite so every AGENTS.md boundary is a named, runnable assertion, and settle
-the contract text for the two new boundaries the design introduced (reconciliation, the settings deadline policy).
+the contract text for the new boundaries the design introduced (reconciliation, the job backend's git seam).
 Rules 2 and the import half of rule 10 run as an AST pass on the TypeScript compiler API; every other rule stays a
 named text assertion.
 
 **Files.**
 - `tests/guards/architecture.test.ts` — rules 1–11 as named `node:test` cases over `src/`; rules 2 and 10's import allowlist are an AST pass built on the `typescript` compiler API (already a devDependency), the rest are text assertions.
-- `AGENTS.md` — the new boundary statements finalized (the `JobBackend` port as the only git; `reconcile.ts` reads only through `backend.verify`; the host gate-policy holder snapshotted into the `JobTask` input; `plan-digest.ts` as the one hasher; rule 2 names the spec-gate freeze's in-commit `PlanDoc` read).
+- `AGENTS.md` — the new boundary statements finalized (the `JobBackend` port as the only git; `reconcile.ts` reads only through `backend.verify`; `plan-digest.ts` as the one hasher; rule 2 names the spec-gate freeze's in-commit `PlanDoc` read).
 
 **Requirements.**
 - **R-9.1** Rule 1: task definitions only in `workflow/`, every name `espec.`-prefixed, every definition declares `version` and `migrate`, and a bumped version's `migrate` is not a bare cast.
@@ -412,7 +411,7 @@ named text assertion.
 - **R-9.4** Rule 8: the implemented text assertion that the token `??=` appears in no `src/` file (crude, and stronger than the doc-writing set the rule needs). Rule 9: every workflow sleeping state carrying `signals` comes from `gateSleep` or `parkForHuman`.
 - **R-9.5** Rule 10: per-zone import allowlists (downward only, AST-based), within-zone imports only through barrels, every `src/` file opens with a ≥2-line intent comment, 500-line ceiling, one-heading-per-file proxy; UI imports only its own files plus two barrels.
 - **R-9.6** The suite declares `RULES = [1..11]` and one test asserts every rule id has an assertion, so a deleted rule fails the run. Each remaining text-proxy rule's top comment documents its limits (a receiver bound through a call, a dynamically built specifier) and review owns what the proxy cannot see; the two AST rules no longer rely on review for aliases.
-- **R-9.7** `AGENTS.md` names the new boundaries at the point they are enforced: `composition/backend-git.ts` is the only file that invokes git and `composition/reconcile.ts` reads only through `backend.verify`, its only effect one `ReconciliationEvent` append; `gateTimeoutMs` lives in `composition/settings.ts` and reaches `workflow/` **only** as a `JobTask` input field, so `workflow/` never imports `composition/`; and rule 2 names the freeze's in-commit `PlanDoc` read. If a future change needs a direct read, the import allowlists must name it first.
+- **R-9.7** `AGENTS.md` names the new boundaries at the point they are enforced: `composition/backend-git.ts` is the only file that invokes git and `composition/reconcile.ts` reads only through `backend.verify`, its only effect one `ReconciliationEvent` append; and rule 2 names the freeze's in-commit `PlanDoc` read. If a future change needs a direct read, the import allowlists must name it first.
 - **R-9.8** Rule 11: `background: true` appears exactly once in `src/` — the controller's `commitPlan` `createTask` of `espec.job` (R-7.2); every other creation site (`tx.createTask`, `harness.createTask`, hook tasks) is asserted background-free — the anchor is a property of admission, the cascade below it a property of the tree.
 
 **Acceptance** (`tests/guards/architecture.test.ts`).
@@ -427,11 +426,11 @@ named text assertion.
 ## Phase 10 — drills and hardening
 
 **Goal.** Turn the design's failure paths into product tests and prove the release is durable across real process
-death, duplicate storms, reopen, deadline expiry, and a store written under a bumped definition.
+death, duplicate storms, reopen, and a store written under a bumped definition.
 
 **Files.**
 - `tests/helpers/crash.ts`, `tests/helpers/crash-host.ts` — a subprocess host whose real env wrapper runs one real effect (a check command, a git merge) and then `SIGKILL`s the process before the outcome commit; the parent reopens the same SQLite file.
-- `tests/drills.test.ts` — crash, storm, reopen, deadline drills.
+- `tests/drills.test.ts` — crash, storm, reopen drills.
 - `tests/upgrade.test.ts` — the seeded-store upgrade drill (the v2 migration suite's shape).
 - `tests/e2e.test.ts` — the full loop through `openEspec` on a real git repository.
 
@@ -439,8 +438,7 @@ death, duplicate storms, reopen, deadline expiry, and a store written under a bu
 - **R-10.1** Crash between a check's effect and its outcome commit: a rerun reruns the command with no duplicate journaling and exactly one outcome.
 - **R-10.2** Crash between the promotion effect and its outcome commit (real `SIGKILL` where feasible, else the same injected-kill window): resume verifies with reads and no second merge.
 - **R-10.3** Duplicate-signal storm: N same-key deliveries yield one `delivered`, N−1 `duplicate`, exactly one receipt, and one advance.
-- **R-10.4** Reopen with one live run and one parked gate: both resume from committed facts; `restartLimit` charges the crash; the parked gate's receipts and sleep key are intact; the memoized deadline does not slide.
-- **R-10.5** Deadline expiry across close/reopen: the `until` is durable on the shared injected clock, reopening does not re-arm it, and expiry routes to `needs-human` with reason `expired`.
+- **R-10.4** Reopen with one live run and one parked gate: both resume from committed facts; `restartLimit` charges the crash; the parked gate's receipts and sleep key are intact.
 - **R-10.6** Seeded-store upgrade: a store seeded under a test-only **base-version** stand-in task parked exactly as v1 parks is reopened with a test-only **bumped** definition (same task name, `version` 2, a real `migrate`); the parked checkpoint converts, driving continues, and both task records end at the bumped version. The test also pins the store's schema version so a silent rollback is caught.
 - **R-10.7** Full loop on a real git repository through `openEspec`: `commitPlan → start → approve → promote` reaches the terminal receipt, and a final read proves the chain `PlanDoc → JobDoc receipts (with digests) → ProofDoc → promotion receipt → ReconciliationEvent` is internally consistent, with both worktrees landed onto the feature branch and merged to the target.
 - **R-10.8** Abort mid-promotion: an abort delivered after the merge settles the handler with `effectStatus` `landed` and the job carries the divergence record (Phase 6); an abort before the effect settles `not-landed` with none; a crash between the effect and the handler has no handler to lean on, so reconciliation's `landed-unreceipted` is the only record (the honest limit, design doc §6).
@@ -450,7 +448,6 @@ death, duplicate storms, reopen, deadline expiry, and a store written under a bu
 - given a crash-killed promote host, when reopened, then `main` contains one merge and the job settles from verification.
 - given 20 same-key signals, when all are delivered, then exactly one receipt exists and the job advanced once.
 - given a live RED and a parked spec gate, when the machine reopens, then RED resumes and the gate still sleeps on its key.
-- given `until = t`, when the machine reopens and the clock reaches `t`, then the park receipt reason is `expired` and an intervention re-opens the gate.
 - given the seeded stand-in store, when reopened under the bumped definition, then the migrated checkpoint routes correctly and both records report the bumped version.
 - given an abort after the merge, when the handler runs, then the job carries the divergence record; given `SIGKILL` between the merge and the handler, when the host reopens, then only reconciliation reports `landed-unreceipted`.
 - given a real repository, when the full loop runs, then `main` is promoted and every document/receipt in the chain agrees.
@@ -477,9 +474,10 @@ The v2 tree met the bar below (56 tests, 10 files). Each row names where this pl
 | `migration.test.ts` — seeded store, legacy park routed, records end at v2 | 1 | P10 (R-10.6) |
 | `guards/architecture.test.ts` — AGENTS.md boundaries as named assertions (rules 2 and 10's import allowlist AST-based) | 15 | P9 (11 rules, 20+ assertions) |
 
-**Beyond the v2 bar (the design's seven deltas):** exact pins and the pin test (P0, Z1); derived key invariants,
-`planDigest` on every `GateDecision`, and the freeze storing the decision digest (P1/P7, Z3); `gateTimeoutMs` as a
-durable per-job fact with the memoized `until` and `expired` routing (P2/P3/P10, Z2); the reconciliation observer
+**Beyond the v2 bar (the design's deltas):** exact pins and the pin test (P0, Z1); derived key invariants,
+`planDigest` on every `GateDecision`, and the freeze storing the decision digest (P1/P7, Z3); the removal of the Z2
+deadline mechanism and its signals-only parks, asserted by the guard suite (P2/P9, Z2 deferred, D26); the
+reconciliation observer
 and its idempotency (P6/P10, Z4); fault drills as acceptance tests, including real `SIGKILL` windows (P10, Z5);
 `telemetry` pass-through (P7, Z6); identity `migrate` stubs plus the upgrade drill (P2/P10, Z7); the check-sandwich
 key test (P2); and the new guard rules 6–11, two of them AST-based (P6/P7/P9); and the two TLA+ mechanism
@@ -498,7 +496,7 @@ first, not a phase here.
 - The sandbox backends (`sbx`, `sbx-detached`, `remote`) and D24 runner-mode phase admission: the `JobBackend` port (D23) is MVP vocabulary with the host backend built; the sandbox rows of the D23 matrix are post-MVP (D13/D18/D19/D20/D21 remain the design home).
 - Remote tier: Durable Object control plane, branch-as-work-boundary, push notifications.
 - TUI/CLI client (a future renderer over `boundary.ts`), plan-drafting assistance.
-- Abandoned-plan expiry; re-arming a parked job's deadline (`expireJob`/`armDeadline`).
+- Expiry of a parked job (Z2 deferred, D26): an explicit `expireJob` verb delivering a typed signal; abandoned-plan expiry rides the same verb.
 - Compaction threshold values; `onYield` self-verification continuations.
 - Live-phase steering (`SubmissionDraft.whenBusy: "steer"`): the phase parks on the **original** submission's `SubmissionSettled`, so a steered run settles with nobody waiting — a race (design doc §12a), not a policy; fork-based intervention (D1) stays.
 - Maintenance holds: a drain/resume verb pair, after the `pi-durable-subagents` pattern.

@@ -10,7 +10,7 @@
  * deleted and nothing in `src/` changes. It lives in `tests/` precisely so `background: true` appears nowhere in `src/`
  * (guard rule 11 asserts that).
  * Depends on: the state barrel (`PlanDoc`, `PlanEvent`, the seed validator) and the workflow barrel (`JobTask`, its
- * siblings for the registry, and `JobInput`). Consumers: `tests/workflow-loop.test.ts`, `tests/deadline.test.ts`, and
+ * siblings for the registry, and `JobInput`). Consumers: `tests/workflow-loop.test.ts`, `tests/parks.test.ts`, and
  * later suites that need an admitted job.
  */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -58,8 +58,6 @@ export type CommitPlanInput = {
 	planId: string;
 	/** The unvalidated seed; validation happens before the first write. */
 	plan: unknown;
-	/** The host gate policy snapshotted into the job (Z2), when a suite wants deadlines. */
-	gateTimeoutMs?: number;
 	/** The Harness clock, so the plan's stamps agree with the engine's. */
 	now: () => number;
 };
@@ -79,7 +77,6 @@ export async function commitPlan(input: CommitPlanInput): Promise<{ jobTaskId: T
 		...(plan.capture === undefined ? {} : { capture: plan.capture }),
 		...(plan.prove === undefined ? {} : { prove: plan.prove }),
 		...(plan.workspace === undefined ? {} : { workspace: plan.workspace }),
-		...(input.gateTimeoutMs === undefined ? {} : { gateTimeoutMs: input.gateTimeoutMs }),
 	};
 	const jobTaskId = await input.root.commit(async (tx) => {
 		const created = await tx.createTask(JobTask, jobInput, {
