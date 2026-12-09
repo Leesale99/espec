@@ -9,12 +9,17 @@
  *
  * TLC's exit code alone is not trusted: it is version-dependent, and the macOS `java` stub exits 0 while printing
  * "Unable to locate a Java Runtime". The runner therefore checks that `java -version` produces a version string and
- * scans TLC's output for a failure marker as well.
- * Depends on: `node:child_process`, `node:fs`, `node:path`, and a Java 11+ runtime. Consumers: a developer or CI with a
- * JDK, per `docs/PLAN_FROM_ZERO.md` ("TLC is not part of a phase's exit bar — run where a JDK exists").
+ * scans TLC's output for a failure marker as well. Each run gets a fresh TLC metadata directory under the system temp
+ * dir (`-metadir` for its states, `-teSpecOutDir` for the trace spec an error produces), so neither a clean nor a
+ * failing run writes into the repo tree; that directory is pruned on a clean run, kept (and named) when TLC reports an
+ * error, so the trace spec survives. Java also starts with the parallel (throughput) GC TLA+ recommends on Java 11+,
+ * which is what keeps a clean run free of TLC's collector warning.
+ * Depends on: `node:child_process`, `node:fs`, `node:os`, `node:path`, and a Java 11+ runtime. Consumers: a developer or
+ * CI with a JDK, per `docs/PLAN_FROM_ZERO.md` ("TLC is not part of a phase's exit bar — run where a JDK exists").
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -75,9 +80,25 @@ for (const config of configs) {
 		continue;
 	}
 	console.log(`\n== TLC ${module} (${config})`);
+	const metaDir = mkdtempSync(join(tmpdir(), "espec-tla-"));
 	const run = spawnSync(
 		java,
-		["-cp", jar, "tlc2.TLC", "-cleanup", "-workers", "auto", "-config", join(SPEC, config), modulePath],
+		[
+			"-XX:+UseParallelGC",
+			"-cp",
+			jar,
+			"tlc2.TLC",
+			"-cleanup",
+			"-metadir",
+			metaDir,
+			"-teSpecOutDir",
+			metaDir,
+			"-workers",
+			"auto",
+			"-config",
+			join(SPEC, config),
+			modulePath,
+		],
 		{ encoding: "utf8" },
 	);
 	const output = `${run.stdout ?? ""}${run.stderr ?? ""}`;
@@ -85,9 +106,11 @@ for (const config of configs) {
 	const reported = FAILURE.test(output);
 	if (run.status !== 0 || reported) {
 		console.error(`== ${config}: FAILED (exit ${String(run.status)}${reported ? ", TLC reported an error" : ""})`);
+		console.error(`   kept TLC metadata and trace spec: ${metaDir}`);
 		failed += 1;
 		continue;
 	}
+	rmSync(metaDir, { recursive: true, force: true });
 	console.log(`== ${config}: ok`);
 }
 
@@ -96,3 +119,4 @@ if (failed > 0) {
 	process.exit(1);
 }
 console.log(`\nall ${configs.length} specification(s) ok`);
+

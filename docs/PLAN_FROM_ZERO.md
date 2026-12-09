@@ -125,6 +125,8 @@ not exist yet.
   duplicate delivery, re-opened-gate entry counting, the needs-human park, `CrashAndRestart`.
 - `scripts/tlc.ts` — `pnpm tla`: one TLC run per `spec/*.cfg` (Java 11+, `tla2tools.jar` at `$TLA2TOOLS` or
   `.tla/`); excluded from `pnpm test`.
+  Toolchain: JDK 11+ (`brew install openjdk@21`, `export PATH="/opt/homebrew/opt/openjdk@21/bin:$PATH"`), then
+  `mkdir -p .tla && curl -fL -o .tla/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar` (v1.8.0; `.tla/` gitignored).
 
 **Requirements.**
 - **R-2.1** `JobTask` declares `version: 1`, `initial: () => ({ phase: "plan-gate" })`, and exactly the eight checkpoint phases (`plan-gate`, `red`, `spec-gate`, `green`, `prove`, `promote-gate`, `promote`, `needs-human`); `terminal` is an outcome, not a phase. Every gate sleep and every park commits through `gateSleep`/`parkForHuman` — no other workflow sleeping state carries `signals` (guard rule 9).

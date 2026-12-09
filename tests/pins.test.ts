@@ -50,7 +50,11 @@ test("package.json pins every engine dependency exactly", async () => {
 	}
 
 	assert.equal(manifest.scripts?.test, "node --test", "tests run on Node's own runner");
-	assert.equal(manifest.scripts?.typecheck, "tsc -p tsconfig.json --noEmit", "typecheck is a no-emit tsc run");
+	assert.equal(
+		manifest.scripts?.typecheck,
+		"tsc -p tsconfig.json --noEmit && tsc -p tsconfig.scripts.json",
+		"typecheck is a no-emit tsc run over `src` and `scripts`",
+	);
 });
 
 test("pnpm-lock.yaml resolves exactly one version of every engine dependency", async () => {
