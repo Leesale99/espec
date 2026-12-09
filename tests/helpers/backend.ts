@@ -6,7 +6,8 @@
  * RED slice's host-backend test uses `composition/backend-git.ts` for the real thing. `land`/`verify` fail closed just as
  * the host backend's Phase-3 stubs do, so a test cannot accidentally depend on a landing that does not exist yet.
  * Depends on node's `fs`/`os`/`path`, pi-durable's `NodeExecutionEnv`, and the state barrel's `JobBackend` port. Used by:
- * `tests/helpers/plan.ts` (the default registry backend) and the phase suites until Phase 5/6 need real worktrees.
+ * `tests/helpers/plan.ts` (the default registry backend) and the phase suites that do not need real worktrees; the PROVE
+ * and PROMOTE suites use the host backend for the real ones.
  */
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

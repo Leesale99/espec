@@ -9,10 +9,10 @@
  * Why: a check is the only place the workflow learns an external fact, so a crash between "we ran it" and "it passed"
  * must be recoverable without a second run (design record D6, the effect sandwich): the intent is durable before the
  * effect starts, and an outcome already journaled short-circuits the effect on a rerun. This phase injects the probe so
- * no command is executed here at all — the external executors land in `checks/command.ts` and `checks/capture.ts` in
- * Phases 3–6, on this skeleton.
+ * no command is executed here at all — the external executors are `checks/capture.ts` and `checks/command.ts`, on this
+ * skeleton.
  * Depends on: pi-durable's task runtime only (the key is pure; the outcome is a memo and a terminal result).
- * Consumers: the evidence check tasks of Phases 3–6.
+ * Consumers: the evidence check tasks.
  */
 import type { JsonObject, PhaseHandler } from "@earendil-works/pi-durable";
 

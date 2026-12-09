@@ -1,12 +1,12 @@
 /**
  * Architecture guards — the AGENTS.md zone contract as named, runnable assertions over `src/`.
  *
- * What: rule 10's import allowlist per zone (the vocabulary zone from Phase 1, the workflow zone from Phase 2), and the
+ * What: rule 10's import allowlist per zone (the vocabulary zone from Phase 1, the workflow zone from Phase 2), the
  * ownership assertions that land with the first code to cross each boundary: rule 1 (tasks defined only in
- * `workflow/`, `espec.` names, `version` + `migrate`), rule 2 (the `JobDoc` writers), rule 3's `run_tests` exception and
- * `git`-only-in-the-backend site for rule 5, rule 4 (tools/sections/hooks only in `context/`), rule 9 (`signals:` only in
- * the park helpers and the sanctioned phase answer sleep, and no `until` anywhere in `src/`), and rule 11
- * (`background: true` nowhere in `src/`).
+ * `workflow/`, `espec.` names, `version` + `migrate`), rule 2 (the `JobDoc` and `ProofDoc` writers), rule 3 (external
+ * verification commands only under `workflow/checks/`, plus the two sanctioned sites), rule 4 (tools/sections/hooks only
+ * in `context/`), rule 9 (`signals:` only in the park helpers and the sanctioned phase answer sleep, and no `until`
+ * anywhere in `src/`), and rule 11 (`background: true` nowhere in `src/`).
  * Why: the contract's import direction and sole-writer rules decay silently under ordinary edits, so a boundary needs an
  * assertion that fails on violation instead of a convention a reviewer must remember. Each rule below is one
  * `node:test` case named after its rule and subject, so a red run names the broken boundary. Phase 9 completes the suite
@@ -143,8 +143,31 @@ const JOB_DOC_FILES = new Set([
  */
 const EXECUTION = /child_process|\bexecSync\b|\bexecFileSync\b|\bexecFile\b|\b(?:exec|spawn|fork)\s*\(/;
 
+/**
+ * The files allowed to mention the `ProofDoc` family: its definition, its re-export, PROVE (its sole writer), and the
+ * supervisor, which only names the family kind in the proof receipt.
+ */
+const PROOF_DOC_FILES = new Set([
+	"state/proof.ts",
+	"state/index.ts",
+	"workflow/prove.ts",
+	"workflow/job.ts",
+]);
+
 /** The two self-verification executors outside `workflow/checks/` that AGENTS.md sanctions (rule 3/4). */
 const EXECUTION_EXCEPTIONS = new Set(["context/run-tests.ts", "composition/backend-git.ts"]);
+
+/** The files that invoke an external command or process, by the narrow proxy `EXECUTION` describes. */
+function executionOffenders(sources: readonly Source[]): string[] {
+	return sources
+		.filter(
+			(source) =>
+				EXECUTION.test(codeOf(source.text)) &&
+				!source.rel.startsWith("workflow/checks/") &&
+				!EXECUTION_EXCEPTIONS.has(source.rel),
+		)
+		.map((source) => source.rel);
+}
 
 /** The sanctioned phase sleep on `SubmissionSettled`: RED from Phase 3, GREEN joining in Phase 4. */
 const PHASE_SIGNAL_SLEEPS = ["workflow/green.ts", "workflow/red.ts"] as const;
@@ -234,6 +257,22 @@ test("rule 2 (JobDoc): the family is mentioned only by its definition and the su
 	assert.ok(mentioning.includes("workflow/job.ts"), "the supervisor still writes the family");
 });
 
+test("rule 2 (ProofDoc): the family is written only by workflow/prove.ts", () => {
+	const all = sourcesDeep(SRC, "");
+	const mentioning = all.filter((source) => /\bProofDoc\b/.test(codeOf(source.text))).map((source) => source.rel);
+	assert.ok(mentioning.length > 0, "the family is defined and written somewhere");
+	const outside = mentioning.filter((rel) => !PROOF_DOC_FILES.has(rel));
+	assert.deepEqual(
+		outside,
+		[],
+		`ProofDoc is written only by workflow/prove.ts; workflow/job.ts may name the family kind in its receipt:\n${outside.join("\n")}`,
+	);
+
+	// Proxies stop here: an alias (`const proof = await tx.doc(ProofDoc, …); proof.verdict = …`) is not detected, and
+	// Phase 9's AST pass owns it.
+	assert.ok(mentioning.includes("workflow/prove.ts"), "PROVE still writes the family");
+});
+
 test("rule 4: tools, sections, and hooks are defined only in src/context/", () => {
 	const all = sourcesDeep(SRC, "");
 	const offenders = all
@@ -249,19 +288,33 @@ ${offenders.join("\n")}`,
 
 test("rule 5: external commands execute only in workflow/checks/ and the two sanctioned sites", () => {
 	const all = sourcesDeep(SRC, "");
-	const offenders = all
-		.filter(
-			(source) =>
-				EXECUTION.test(codeOf(source.text)) &&
-				!source.rel.startsWith("workflow/checks/") &&
-				!EXECUTION_EXCEPTIONS.has(source.rel),
-		)
-		.map((source) => `src/${source.rel}`);
+	const offenders = executionOffenders(all);
 	assert.deepEqual(
 		offenders,
 		[],
 		`external commands appear only under workflow/checks/, context/run-tests.ts, and composition/backend-git.ts:\n${offenders.join("\n")}`,
 	);
+});
+
+test("rule 3: external verification commands execute only in workflow/checks/ and the two sanctioned sites", () => {
+	const all = sourcesDeep(SRC, "");
+	const offenders = executionOffenders(all);
+	assert.deepEqual(
+		offenders,
+		[],
+		`external verification commands appear only under workflow/checks/, context/run-tests.ts, and composition/backend-git.ts:\n${offenders.join("\n")}`,
+	);
+
+	// PROVE's executor is the new check: if it ever stopped running the command itself, rule 3 would be vacuous.
+	const command = all.find((source) => source.rel === "workflow/checks/command.ts");
+	assert.ok(command !== undefined, "the command check exists");
+	assert.match(codeOf(command.text), EXECUTION, "the command check is the external executor PROVE spawns");
+	for (const rel of EXECUTION_EXCEPTIONS) {
+		assert.ok(
+			all.some((source) => source.rel === rel && EXECUTION.test(codeOf(source.text))),
+			`the sanctioned executor ${rel} still runs its command`,
+		);
+	}
 });
 
 test("rule 9: only the park helpers and the sanctioned phase answer sleep commit `signals`", () => {

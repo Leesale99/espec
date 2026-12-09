@@ -24,8 +24,8 @@
  * Still absent in this phase: PROMOTE mints no promotion receipt (Phase 6 runs the effect); the job document's field
  * already exists for it.
  *
- * The definition is a factory because RED and GREEN are parameterized by the job backend (D23): `createJobTask(redTask,
- * greenTask)` closes over the backend-bound phase tokens, while PROVE still uses its stub definition.
+ * The definition is a factory because RED, GREEN and PROVE are parameterized by the job backend (D23):
+ * `createJobTask(redTask, greenTask, proveTask)` closes over the backend-bound phase tokens.
  */
 import { defineTask, type PhaseHandler, type Task, type TaskId } from "@earendil-works/pi-durable";
 import {
@@ -49,7 +49,7 @@ import { gateAnswer, gateSleep, parkForHuman, readJob, routeParkedJob } from "./
 import { joinPhase, joinPromote, spawnPhase, spawnPromote } from "./phase-runs.ts";
 import type { RedResult, RedTaskToken } from "./red.ts";
 import type { GreenResult, GreenTaskToken } from "./green.ts";
-import { ProveTask, type ProveStubResult } from "./prove.ts";
+import type { ProveResult, ProveTaskToken } from "./prove.ts";
 import { PromoteTask, type PromoteStubResult } from "./promote.ts";
 
 /**
@@ -205,6 +205,7 @@ async function runPhase(
 	phase: "red" | "green" | "prove",
 	redTask?: RedTaskToken,
 	greenTask?: GreenTaskToken,
+	proveTask?: ProveTaskToken,
 ): Promise<void> {
 	const { planId } = task.input;
 	const child = task.state.checkpoint.child;
@@ -238,7 +239,24 @@ async function runPhase(
 					...(task.input.workspace === undefined ? {} : { workspace: task.input.workspace }),
 				}),
 			});
-		} else await spawnPhase({ runtime, context, planId, phase, child: ProveTask });
+		} else {
+			if (proveTask === undefined) throw new Error(`plan ${planId}: PROVE was spawned without its backend-bound task`);
+			await spawnPhase({
+				runtime,
+				context,
+				planId,
+				phase,
+				child: proveTask,
+				// The plan's evidence values travel frozen from admission: PROVE never re-reads a plan a human can amend.
+				childInput: (attempt) => ({
+					planId,
+					attempt,
+					...(task.input.capture === undefined ? {} : { capture: task.input.capture }),
+					...(task.input.prove === undefined ? {} : { prove: task.input.prove }),
+					...(task.input.workspace === undefined ? {} : { workspace: task.input.workspace }),
+				}),
+			});
+		}
 		return;
 	}
 	switch (phase) {
@@ -287,7 +305,7 @@ async function runPhase(
 		case "prove":
 			// A completed PROVE run with a failed verdict parks: the evidence is committed on the job first, so the human
 			// sees the proof that justified the park rather than a sentence claiming one.
-			await joinPhase<ProveStubResult>({
+			await joinPhase<ProveResult>({
 				runtime,
 				context,
 				planId,
@@ -297,6 +315,8 @@ async function runPhase(
 					next: "promote-gate",
 					parkOn: (result) => (result.verdict === "passed" ? undefined : "failed"),
 					record: (doc, result, at) => {
+						const run = doc.runs.findLast((candidate) => candidate.phase === "prove");
+						if (run !== undefined) run.conversationId = result.conversationId;
 						doc.proof = {
 							verdict: result.verdict,
 							attempt: result.attempt,
@@ -310,9 +330,6 @@ async function runPhase(
 			return;
 	}
 }
-
-/** PROVE: the attempt that judges the evidence. */
-const provePhase: JobHandler = async (task, runtime, context) => runPhase(task, runtime, context, "prove");
 
 /** The promote gate: sleep on `PromoteRequest`, then hand the job to the landing child. */
 const promoteGate: JobHandler = async (task, runtime, context) => {
@@ -377,8 +394,8 @@ const abortJob: JobHandler = async (task, runtime, context) => {
 
 export type JobTaskToken = Task<JobInput, JobCheckpoint, JobResult, object>;
 
-/** Build the supervisor for the backend-bound RED and GREEN tasks (D23). */
-export function createJobTask(redTask: RedTaskToken, greenTask: GreenTaskToken): JobTaskToken {
+/** Build the supervisor for the backend-bound RED, GREEN and PROVE tasks (D23). */
+export function createJobTask(redTask: RedTaskToken, greenTask: GreenTaskToken, proveTask: ProveTaskToken): JobTaskToken {
 	return defineTask<JobInput, JobCheckpoint, JobResult>({
 		name: "espec.job",
 		version: 1,
@@ -390,7 +407,7 @@ export function createJobTask(redTask: RedTaskToken, greenTask: GreenTaskToken):
 			red: async (task, runtime, context) => runPhase(task, runtime, context, "red", redTask),
 			"spec-gate": specGate,
 			green: async (task, runtime, context) => runPhase(task, runtime, context, "green", redTask, greenTask),
-			prove: provePhase,
+			prove: async (task, runtime, context) => runPhase(task, runtime, context, "prove", redTask, greenTask, proveTask),
 			"promote-gate": promoteGate,
 			promote: promotePhase,
 			"needs-human": needsHuman,

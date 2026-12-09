@@ -15,7 +15,8 @@
  *
  * The fork point stays inside the phase task: `tx.createTask` names no conversation, so the phase decides whether its
  * attempt is fresh or a fork of its own previous conversation. `spawnPhase` is generic over the child's checkpoint, so a
- * phase persists its own attempt union (RED and GREEN do) while PROVE keeps the stub union until Phase 5; `childInput`
+ * phase persists its own attempt union (RED, GREEN and PROVE do) and PROMOTE keeps the stub union until Phase 6;
+ * `childInput`
  * lets a phase carry the plan's frozen capture/workspace values into its child without re-reading a plan.
  */
 import { JobDoc, type JobDocValue, type JobPhase, type ParkReason, type PhaseRun } from "../state/index.ts";
@@ -29,7 +30,7 @@ export type SpawnedPhase = PhaseRun["phase"];
 /** What a spawned phase task is given: the plan it works on and the attempt number it spends. */
 export type PhaseAttemptInput = { planId: string; attempt: number };
 
-/** The v1 stub checkpoint PROVE has until Phase 5: one immediately-terminal phase. */
+/** The v1 stub checkpoint PROMOTE has until Phase 6: one immediately-terminal phase. */
 export type PhaseStubState = { phase: "run" };
 
 /** How a completed phase run is read: the phase it advances to, whether it still parks, and what that commit records. */

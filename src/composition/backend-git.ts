@@ -3,15 +3,21 @@
  *
  * What: `createHostBackend({ repository, worktrees?, base? })` implements the `JobBackend` port for the `host` tier:
  * `prepareJob` creates the job's feature branch and three detached worktrees at one base commit (`spec`, `src`,
- * `union`) idempotently, reattaching by name and failing closed on a content mismatch; `envFor` returns a
- * `NodeExecutionEnv` rooted at the reference whose write operations are confined to that directory (T0, D13),
- * resolving symlinks so a planted link cannot redirect a write out of scope. A planId's shape is checked before it
- * becomes a worktree path or a git ref. `land`/`verify` are declared by the complete port but fail closed until Phase 6
- * fills the effect and its probe; `close` removes a worktree by reference.
+ * `union`) idempotently, reattaching by name and failing closed on a content mismatch, and re-applies the union overlay
+ * (`base` then RED's `/spec` working tree then GREEN's `/src` working tree, both including untracked files and
+ * deletions); `envFor` returns a `NodeExecutionEnv` rooted at the reference whose write operations are confined to that
+ * directory (T0, D13), resolving symlinks so a planted link cannot redirect a write out of scope. A planId's shape is
+ * checked before it becomes a worktree path or a git ref. `land`/`verify` are declared by the complete port but fail
+ * closed until Phase 6 fills the effect and its probe; `close` removes a worktree by reference.
  * Why: D23 makes one backend per job own provisioning, environment resolution, landing and teardown, so the workflow
  * never sees git. Keeping every `git` invocation here is what lets the guards assert "git appears only in
  * `composition/backend-git.ts`" and what makes the sandbox tiers a drop-in behind the same port later. The worktrees are
- * detached because git refuses two worktrees on one branch; the feature branch exists for PROTECT/PROMOTE to land.
+ * detached because git refuses two worktrees on one branch; the feature branch exists for PROTECT/PROMOTE to land. The
+ * union overlay is recomputed on every `prepareJob` call: it resets the union checkout to the base commit and then
+ * copies each worktree's changed paths in `spec`-then-`src` order, so PROVE always verifies exactly what the landing
+ * will produce (a worktree's uncommitted writes are the only changes a phase makes, and a bare `git diff HEAD` would
+ * miss the untracked files GREEN creates). Recomputation keeps the reattach path honest — RED's early call sees empty
+ * diffs, which is harmless.
  * Every git invocation runs with `gitEnvironment()`, so no ambient `GIT_DIR`/`GIT_WORK_TREE` can redirect the backend.
  * Depends on: node's `child_process`/`fs`/`path`, pi-durable's `NodeExecutionEnv` and env result types, the state
  * barrel's backend port, and `jobBranch(planId)`. Consumers: the composition env callback and task registry (Phase 7),
@@ -19,7 +25,7 @@
  */
 import { execFile as execFileCallback } from "node:child_process";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { cp, mkdir, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { err, FileError, type ExecutionEnv } from "@earendil-works/pi-durable/env";
@@ -119,6 +125,72 @@ async function resolveBase(repository: string, base: string | undefined): Promis
 /** The path each worktree of one job occupies. */
 function worktreePaths(root: string): { spec: string; src: string; union: string } {
 	return { spec: join(root, "spec"), src: join(root, "src"), union: join(root, "union") };
+}
+
+/** One working-tree change of a phase worktree, as the union overlay replays it: a path, or a rename's two paths. */
+type WorktreeChange = { status: string; from?: string; to: string };
+
+/**
+ * Every way a phase worktree differs from the job's base commit: tracked modifications/deletions (including renames)
+ * from `git diff --name-status`, plus untracked files from `git ls-files --others`.
+ *
+ * `-z` is load-bearing: it keeps paths NUL-separated, so whitespace and newlines in a filename cannot be confused with
+ * the record separator. Ignored files are excluded (`--exclude-standard`), because a build artifact is not a change the
+ * phase declared — copying `node_modules` into the union view would defeat the point.
+ */
+async function worktreeChanges(worktree: string, base: string): Promise<WorktreeChange[]> {
+	const changes: WorktreeChange[] = [];
+	const tokens = (await git(worktree, ["diff", "--name-status", "-z", base])).split("\0");
+	let index = 0;
+	while (index < tokens.length) {
+		const status = tokens[index];
+		index += 1;
+		if (status === undefined || status.length === 0) continue;
+		if (status.startsWith("R") || status.startsWith("C")) {
+			const from = tokens[index];
+			const to = tokens[index + 1];
+			index += 2;
+			if (from !== undefined && from.length > 0 && to !== undefined && to.length > 0) {
+				changes.push({ status, from, to });
+			}
+			continue;
+		}
+		const path = tokens[index];
+		index += 1;
+		if (path !== undefined && path.length > 0) changes.push({ status, to: path });
+	}
+	const untracked = (await git(worktree, ["ls-files", "--others", "--exclude-standard", "-z"])).split("\0");
+	for (const path of untracked) {
+		if (path.length > 0) changes.push({ status: "??", to: path });
+	}
+	return changes;
+}
+
+/** Reset the union checkout to the base commit so the overlay is recomputed, never accumulated. */
+async function resetUnion(union: string, base: string): Promise<void> {
+	await git(union, ["reset", "--hard", base]);
+	// `-x` too: a previous check's ignored build output is not part of `base ∘ /spec ∘ /src` and must not survive a retry.
+	await git(union, ["clean", "-fdxq"]);
+}
+
+/** Apply one worktree's changes to the union checkout: deletions remove, everything else copies the working-tree file. */
+async function overlayWorktree(union: string, source: string, base: string): Promise<void> {
+	for (const change of await worktreeChanges(source, base)) {
+		if (change.from !== undefined && change.status.startsWith("R")) {
+			await rm(join(union, change.from), { recursive: true, force: true });
+		}
+		const destination = join(union, change.to);
+		if (change.status.startsWith("D")) {
+			await rm(destination, { recursive: true, force: true });
+			continue;
+		}
+		const origin = join(source, change.to);
+		if (!existsSync(origin)) continue;
+		await mkdir(dirname(destination), { recursive: true });
+		// Remove first so a file replacing a base directory (or a symlink) cannot make `cp` fail on the type mismatch.
+		await rm(destination, { recursive: true, force: true });
+		await cp(origin, destination, { recursive: true, force: true });
+	}
 }
 
 /** The paths git currently has registered as worktrees of this repository. */
@@ -289,6 +361,12 @@ class HostBackend implements JobBackend {
 			}
 			await git(repository, ["worktree", "add", "--detach", path, base]);
 		}
+
+		// The union view is `base ∘ /spec ∘ /src`, recomputed on every call (D23): the landing will apply the same two
+		// worktree diffs in the same order, so PROVE verifies exactly the tree PROMOTE produces.
+		await resetUnion(paths.union, base);
+		await overlayWorktree(paths.union, paths.spec, base);
+		await overlayWorktree(paths.union, paths.src, base);
 
 		return {
 			planId,

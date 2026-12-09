@@ -32,7 +32,8 @@ export type JobPrepareInput = {
  * The three workspace references `prepareJob` returns, all detached at the job's base commit.
  *
  * `spec` is RED's whole world, `src` is GREEN's, and `union` is the view PROVE reads (a third checkout on the host
- * backend, with the two diffs overlaid by Phase 5). The refs are `SandboxRef` values, so a phase writes one into its
+ * backend, with the two worktree diffs overlaid on every `prepareJob`). The refs are `SandboxRef` values, so a phase
+ * writes one into its
  * conversation's `SandboxDoc` and the env callback resolves exactly what the backend provisioned.
  */
 export type JobWorkspace = {

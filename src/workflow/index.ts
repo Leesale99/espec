@@ -4,7 +4,7 @@
  * What: the durable task tree — the job supervisor, the phase tasks (red, green, prove), promote, and the evidence
  * checks under `checks/` — expressed in pi-durable's task DSL, plus the gate and park key helpers the controller verbs
  * derive their signal addresses with, and `createWorkflowTasks(backend)`, the one place a host assembles the tree around
- * its job backend (D23: RED's and GREEN's definitions are backend-parameterized).
+ * its job backend (D23: RED's, GREEN's and PROVE's definitions are backend-parameterized).
  * Why: the RED/GREEN/PROVE loop is engine code, not a prompt, so its spawn/join decisions, gates, and parks live here
  * and nowhere else. This barrel is how composition sees them: the task tokens a registry installs, the `JobInput`
  * admission freezes, and exactly the key derivation the Phase-7 verbs need (R-7.5) — `gateEntryKey`/`nextEntry` for
@@ -17,31 +17,34 @@ import type { JobBackend } from "../state/index.ts";
 import { createJobTask, type JobTaskToken } from "./job.ts";
 import { createRedTask, type RedTaskToken } from "./red.ts";
 import { createGreenTask, type GreenTaskToken } from "./green.ts";
-import { ProveTask } from "./prove.ts";
+import { createProveTask, type ProveTaskToken } from "./prove.ts";
 import { PromoteTask } from "./promote.ts";
-import { CaptureTask } from "./checks/index.ts";
+import { CaptureTask, CommandCheckTask } from "./checks/index.ts";
 
 /** The task tokens one job backend binds: the supervisor and every child it may spawn. */
 export type WorkflowTasks = {
 	JobTask: JobTaskToken;
 	RedTask: RedTaskToken;
 	GreenTask: GreenTaskToken;
-	ProveTask: typeof ProveTask;
+	ProveTask: ProveTaskToken;
 	PromoteTask: typeof PromoteTask;
 	CaptureTask: typeof CaptureTask;
+	CommandCheckTask: typeof CommandCheckTask;
 };
 
 /** Assemble the workflow tree for one host-injected job backend: what a registry installs. */
 export function createWorkflowTasks(backend: JobBackend): WorkflowTasks {
 	const RedTask = createRedTask(backend);
 	const GreenTask = createGreenTask(backend);
+	const ProveTask = createProveTask(backend);
 	return {
-		JobTask: createJobTask(RedTask, GreenTask),
+		JobTask: createJobTask(RedTask, GreenTask, ProveTask),
 		RedTask,
 		GreenTask,
 		ProveTask,
 		PromoteTask,
 		CaptureTask,
+		CommandCheckTask,
 	};
 }
 
@@ -55,7 +58,12 @@ export {
 	type GreenResult,
 	type GreenTaskToken,
 } from "./green.ts";
-export { ProveTask } from "./prove.ts";
+export { createProveTask, type ProveCheckpoint, type ProveInput, type ProveResult, type ProveTaskToken } from "./prove.ts";
 export { PromoteTask, type PromoteInput } from "./promote.ts";
 export { gateEntryKey, humanKey, nextEntry, retryKey } from "./needs-human.ts";
-export { CaptureTask, type CaptureInput } from "./checks/index.ts";
+export {
+	CaptureTask,
+	CommandCheckTask,
+	type CaptureInput,
+	type CommandCheckTaskInput,
+} from "./checks/index.ts";

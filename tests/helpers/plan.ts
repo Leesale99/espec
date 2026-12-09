@@ -70,7 +70,15 @@ export function workflowRegistry(options: WorkflowRegistryOptions): Registry {
 	registry.install(
 		defineExtension({
 			name: "espec",
-			tasks: [tasks.JobTask, tasks.RedTask, tasks.GreenTask, tasks.ProveTask, tasks.PromoteTask, tasks.CaptureTask],
+			tasks: [
+				tasks.JobTask,
+				tasks.RedTask,
+				tasks.GreenTask,
+				tasks.ProveTask,
+				tasks.PromoteTask,
+				tasks.CaptureTask,
+				tasks.CommandCheckTask,
+			],
 		}),
 	);
 	registry.install(createEspecContext(planId));
@@ -153,8 +161,9 @@ export const PLAN: PlanContent = {
 		{ action: "Add the cache module with an injectable clock.", files: ["src/session/cache.ts"] },
 		{ action: "Wire the cache into the session store.", files: ["src/session/store.ts"] },
 	],
-	// A failing suite is RED's expected evidence; the real command is irrelevant to the durable-mechanics suites.
+	// A failing suite is RED's expected evidence; PROVE's single check must then pass in the fake union directory, so
+	// both commands are node invocations rather than a real toolchain (the git suites run the real ones).
 	capture: { command: "node -e \"process.exit(1)\"" },
-	prove: [{ name: "typecheck", command: "pnpm typecheck" }],
+	prove: [{ name: "typecheck", command: "node -e \"process.exit(0)\"" }],
 	workspace: { backend: "host", target: "main" },
 };

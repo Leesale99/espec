@@ -1,15 +1,16 @@
 /**
  * A real git repository fixture and the read-only probes a suite needs around one.
  *
- * What: `createGitFixture({ links? })` creates one temporary repository with one commit (optionally with symlinks
- * planted in that base content), exposes its base SHA and a `git()` runner, and lets the suite choose where the
- * backend's worktrees live.
- * Why: the RED slice's host-backend cases must prove the branch and both worktrees exist at the job's base commit, that
- * the workspace boundary is real, and that a symlink in the base content cannot redirect a write; a mocked filesystem
- * would prove none of them. The fixture realpaths its temp root so git's registered worktree paths match lexically on
- * macOS (`/var/folders/…` is `/private/var/folders/…` once resolved), and it runs git with the backend's sanitized
- * environment so a developer's `GIT_DIR`/`GIT_WORK_TREE` cannot leak into the fixture. Phase 5 extends this helper with
- * union-view and landing probes; nothing in `src/` imports it.
+ * What: `createGitFixture({ files?, links? })` creates one temporary repository with one base commit carrying the
+ * caller's content (and optionally symlinks), exposes its base SHA and a `git()` runner, and lets the suite choose where
+ * the backend's worktrees live.
+ * Why: the RED and PROVE suites must prove the branch and the three worktrees exist at the job's base commit, that the
+ * workspace boundary is real, that a symlink in the base content cannot redirect a write, and that the union view
+ * reflects both worktrees' uncommitted changes; a mocked filesystem would prove none of them. The fixture realpaths its
+ * temp root so git's registered worktree paths match lexically on macOS (`/var/folders/…` is `/private/var/folders/…`
+ * once resolved), and it runs git with the backend's sanitized environment so a developer's `GIT_DIR`/`GIT_WORK_TREE`
+ * cannot leak into the fixture. The backend, not this helper, creates the `spec`/`src`/`union` worktrees — the prove
+ * suite writes through the phase tools and reads the merged union. Nothing in `src/` imports it.
  * Depends on node's `child_process`, `fs`, `os`, `path`, and `composition/backend-git.ts`'s `gitEnvironment` (the one
  * definition of which ambient variables git may see). Used by: `tests/red-slice.test.ts` (and later phase suites).
  */
@@ -34,8 +35,10 @@ export type GitFixture = {
 	cleanup(): void;
 };
 
-/** How a fixture may differ from the plain one: symlinks planted in the base commit. */
+/** How a fixture may differ from the plain one: base content files and symlinks planted in the base commit. */
 export type GitFixtureOptions = {
+	/** Repository-relative files written as base content before the commit, so a check can read committed state. */
+	files?: Record<string, string>;
 	/**
 	 * Symlinks committed as base repository content: repository-relative link path → target relative to the fixture
 	 * root (deliberately outside the repository, so a write through the link would leave the worktree).
@@ -57,6 +60,11 @@ export function createGitFixture(options: GitFixtureOptions = {}): GitFixture {
 	git(repository, ["config", "user.email", "tests@example.invalid"]);
 	git(repository, ["config", "user.name", "espec tests"]);
 	writeFileSync(join(repository, "README.md"), "fixture\n", "utf8");
+	for (const [path, content] of Object.entries(options.files ?? {})) {
+		const filePath = join(repository, path);
+		mkdirSync(dirname(filePath), { recursive: true });
+		writeFileSync(filePath, content, "utf8");
+	}
 	for (const [link, target] of Object.entries(options.links ?? {})) {
 		const linkPath = join(repository, link);
 		mkdirSync(dirname(linkPath), { recursive: true });
