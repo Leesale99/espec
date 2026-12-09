@@ -107,7 +107,9 @@ gate nobody saw.
 - ✅ **Conflict-free landing by construction**: RED works in a `/spec`-scoped worktree, GREEN in a `/src`-scoped one;
   the union view is what PROVE inspects.
 - ⚠️ **Not claimed**: that a dedicated RED agent outperforms one conversation (open architectural bet); that passing
-  tests mean intent (a human gate stays load-bearing forever); that text guards are proofs (they are tripwires).
+  tests mean intent (human gates are the default and load-bearing; a human may explicitly delegate gates to an LLM
+  judge per job, journaled with digest, always keeping race rights — delegation is recorded, never silent); that text
+  guards are proofs (they are tripwires).
 
 ## Where the build stands
 

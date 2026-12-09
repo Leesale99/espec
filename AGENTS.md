@@ -1,6 +1,6 @@
 # espec — architecture contract for agents (v2)
 
-Read this before changing `src/`. This file is the contract; `docs/DESIGN_FROM_ZERO.md` is the authoritative target design, `docs/DECISION_LEDGER.md` the settled decisions D1–D24 (D7–D21 are designed but unbuilt; D22 and D23 — the TLA+ specs and the job backend port with its host backend — are MVP scope landing with Phases 2–7, while D23's sandbox backends and D24 are post-MVP), and `docs/research/pi-durable/` the API reference — the design targets the **pi-durable 1.8.0 vocabulary**: read `06-version-delta-v1-to-v1.8.md` (the delta) and the example corpus `07`–`09` (all 48 canonical examples) before trusting any snippet; the examples are not in `node_modules`, read them at `/Users/aleksrdvn/Projects/pi-v1.8.0/packages/durable/test/examples`. `docs/PLAN_FROM_ZERO.md` is the build order and orients a fresh session.
+Read this before changing `src/`. This file is the contract; `docs/DESIGN_FROM_ZERO.md` is the authoritative target design, `docs/DECISION_LEDGER.md` the settled decisions D1–D25 (D7–D21 are designed but unbuilt; D22 and D23 — the TLA+ specs and the job backend port with its host backend — are MVP scope landing with Phases 2–7, while D23's sandbox backends, D24, and D25 are post-MVP), and `docs/research/pi-durable/` the API reference — the design targets the **pi-durable 1.8.0 vocabulary**: read `06-version-delta-v1-to-v1.8.md` (the delta) and the example corpus `07`–`09` (all 48 canonical examples) before trusting any snippet; the examples are not in `node_modules`, read them at `/Users/aleksrdvn/Projects/pi-v1.8.0/packages/durable/test/examples`. `docs/PLAN_FROM_ZERO.md` is the build order and orients a fresh session.
 
 The guards (in `tests/`) read the sources and fail on violations — extend them with new rules, never weaken one without updating this file first. The guards must be implemented in the same change as the first code that crosses the boundaries below.
 
@@ -35,9 +35,9 @@ Every workflow verb is one atomic commit — except the recorded abort pair (`ab
 | Vocabulary | `src/state/` | doc families, signal tokens, entry tokens — the typed truth, the `JobBackend` port interface | pi-durable DSL, pi-schema |
 | Workflow | `src/workflow/` | the durable task tree: job, red, green, prove, checks/, promote | state, context, pi-durable DSL |
 | Agent shape | `src/context/` | extensions, sections, role packs, audit wraps | state, pi-durable DSL |
-| Projection | `src/ui/` | watches only: view source, dashboard | state types + composition boundary; never the engine |
+| Projection | `src/ui/` | watches only: view source, dashboard | state types + composition boundary types (plain values only); never the engine, never a controller method |
 
-Import direction is downward only: `composition` → {state, workflow, context, ui-boundary}; `workflow` → {state, context}; `context` → {state}. Nothing outside `composition` imports `pi-durable/storage/*` or calls `Harness.open`. No Harness objects cross into `ui` — plain values and controller methods only.
+Import direction is downward only: `composition` → {state, workflow, context, ui-boundary}; `workflow` → {state, context}; `context` → {state}. Nothing outside `composition` imports `pi-durable/storage/*` or calls `Harness.open`. Nothing but plain values crosses into `ui`: no Harness object, no storage or watch handle, and no controller method (rule 7) — controller methods cross to clients, never to projections.
 
 ## Ownership rules the guards enforce
 

@@ -4,7 +4,8 @@ The forward-looking half of the v2 design record: every decision this project ha
 status. The architectural contract is `AGENTS.md`; the target design is `DESIGN_FROM_ZERO.md` (which defers the
 out-of-scope rows to this file); the build order is `PLAN_FROM_ZERO.md`. D7–D21 are not built and are not part of
 the local MVP; D22 is MVP scope and lands with Phases 2 and 6; D23's port and its host backend are MVP scope (they
-amend the workspace model of Phases 3–6), while D23's sandbox backends and D24 are post-MVP, designed and unbuilt.
+amend the workspace model of Phases 3–6), while D23's sandbox backends, D24, and D25 are post-MVP, designed and
+unbuilt.
 
 ## The loop decisions (D1–D6, settled and built in v2)
 
@@ -81,6 +82,14 @@ Every workflow verb is one atomic commit (typed evidence entry + `tx.signal`) �
 - No multi-writer, peer-to-peer, or offline approvals: a decision made while the host is down is delivered on reconnect.
 - Controller commands serialize through a promise queue; `abort` jumps the queue and waits for idle (the durable coding-agent pattern).
 - Rule: **no gate verb ever does anything but one commit — therefore no client ever needs anything but a verb.**
+
+**Amendment (December 2026): the client seam is a named contract.** The verbs stay the only interface a client
+needs, but the surface a client is handed should be explicit rather than implicitly the composition barrel, which
+also exports `openEspec`, the live-settings holder, and the host handle. Two shapes are recorded and neither is
+chosen — a thin gateway facade in `composition/` serializing onto the existing command queue, or a port interface
+typed in `state/` vocabulary with the implementation injected at composition (the `JobBackend` pattern, D23).
+Deferred with the remote tier (D18); design doc §9 carries the paragraph, and the decision point is the first
+non-process client.
 
 ### D6 — Two-tier checks: evidence checks are child tasks; progress checks are capability calls (settled)
 
@@ -292,6 +301,43 @@ Honest limits to carry:
   rerun — the same `landed-unreceipted` window promote already carries.
 - The MVP is unchanged: host-driven phases never create the orphan. But the phase admission goes through one helper
   (never inline submission code), so runner-mode is a later admission mode, not a rewrite.
+
+## The gate-delegation decision (D25, settled — designed, unbuilt, post-MVP)
+
+### D25 — LLM gate judgment: delegated gates, human by default (settled — designed, unbuilt, post-MVP)
+
+A human may delegate gate decisions to an LLM judge, per job — the whole run or named gates — and the human remains
+the default. Delegation is explicit and journaled, and the human always keeps race rights: first writer wins. The
+human's signal and the judge's completion race the same sleep; the gate advances once, and the loser's decision has
+no effect — the engine's key discipline (a key names one wait, and a consumed key cannot wake a second sleep)
+supplies the typed refusal instead of a workflow-level lock. There is no exclusive handover and no revoke path:
+delegation changes who may answer a gate, never who owns the job.
+
+Mechanics reuse the park machinery rather than adding shapes. A delegated gate is `gateSleep` sleeping on two signal
+keys — the human's gate key plus the judge conversation's built-in `SubmissionSettled` key, the
+`SubmissionDraft.notify` pattern D2 already uses for phase conversations. The judge is a conversation-owned child
+task in `workflow/` with a judge role pack in `context/`: a fresh conversation seeded only from committed documents
+(rule 6), reading exactly the evidence sections a human would read, with no coding tools. Its verdict is journaled
+as gate evidence before the gate reads it (D6), carrying the `planDigest` the delegation was authorised against —
+the same binding every `GateDecision` commits (Z3), so audit can prove which plan content the judge acted on.
+
+D3 is preserved in letter: no model mediates any workflow *verb*; a model satisfies a *gate* only after a human verb
+sanctioned the delegation. PROVE is untouched — mechanical evidence is never delegated, and a judge reads evidence
+but never produces it. Promote-gate delegation is possible but flagged: it hands the model the decision that
+releases the one landing effect (D23), making it the riskiest delegation and a likely human-keep default.
+
+The surface is explicitly not settled: a tenth verb (`delegate`) versus a delegation/policy field settable through
+`commitPlan`/`amendPlan`. A new verb is a lockstep contract change — the nine-verb list, `GateDecision.verb` values,
+the guards, and D22's `Gates.tla`.
+
+Obligations when built: `Gates.tla` changes in the same change (the wake router gains a second producer) and re-runs
+its broken-variant mutation check; the OVERVIEW gate guarantee sentence and the "human gate stays load-bearing
+forever" language are amended in the same change, never ahead of it.
+
+Zone impact: none. Every new shape is additive inside existing zones — a `workflow/judge` task, a `context/` judge
+role pack, `state/` verdict and delegation types. Steering remains a separate lane: gate judgment composes with
+existing park machinery, while prose steering is an input-side problem (raw events needing an inbox and a
+classification layer, the pi-durable-bot waker problem) and stays out of scope.
 
 **Honest annotations the design must carry.**
 

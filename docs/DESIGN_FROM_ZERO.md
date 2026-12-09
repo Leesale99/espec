@@ -308,6 +308,17 @@ must resolve parked jobs' definitions before scheduling resumes) → `Harness.op
 settings, env, now, telemetry?, onReport })` → `harness.root()` → reconciliation pass → `controller`. Nothing in the
 open path runs workflow code; scheduling is enabled by the first call that needs it.
 
+**One storage file; host tables only by exception.** The session is one SQLite file under one exclusive lock,
+forever: engine state — docs, entries, tasks, signals, memos — *is* the journal, and there is no separate
+application database beside it. If host tables ever become necessary, the trigger is machinery pi-durable's task
+vocabulary cannot express — a prose-steering inbox of raw events needing classification; notification delivery state
+for the remote tier (push receipts, retries) — never convenience and never duplicated truth. Host tables then carry
+an `espec_` prefix on the same connection, are opened only by `composition/` (the sole zone that may touch storage,
+rule 3), and never model state the engine already owns; anything a host table must make true for the engine is
+committed by a normal engine commit carrying a deterministic `requestId`. This is pi-durable-bot's shared-file
+`gw_`/`bot_`/`pi_` namespace split and its "what the engine keeps is stored only there" rule, carried to one SQLite
+file.
+
 **Pin discipline (Z1).** All five `@earendil-works/*` packages are pinned at exact `1.8.0`. A bump is a coordinated
 five-package change plus the seeded-store upgrade drill (§10.2): the packages are mutual transitive dependencies in
 pnpm, so nothing moves alone, and SQLite migrations roll forward only (§3) — a store touched by a later engine is
@@ -392,6 +403,14 @@ the optional `divergence` field); `dashboard.ts` is a deterministic pure rendere
 every method, so a projection that quietly gained a capability fails the suite instead of passing through dead code.
 Because verbs are single commits, no client ever needs anything but a verb: a CLI, a `pi-tui` renderer, an HTTP
 endpoint, or a remote adapter is an adapter over the same nine verbs (D5; transports deferred, §13).
+
+The verbs are the whole interface; the client-facing *surface* should nevertheless be a named, narrow contract
+rather than implicitly the whole composition barrel, which also exports `openEspec`, the live-settings handle, and
+the host handle. Two candidate shapes are recorded, neither chosen: a thin gateway facade module in `composition/`
+that serializes client calls onto the existing command queue, or a port interface typed in `state/` vocabulary with
+the implementation injected at composition — the `JobBackend` port pattern (D23) applied to admission. The decision
+belongs with the remote tier (D18) and lands when the first non-process client is built; until then a client is a
+local adapter over the nine verbs and D5's rule holds unchanged.
 
 ## 10. Guards and the test bar
 
