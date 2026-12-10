@@ -5,7 +5,7 @@
  * What: `gateSleep` (the only way a job gate parks on typed signals), `gateAnswer` (read a woken gate's answer),
  * `parkForHuman` (the only way a job enters `needs-human`), the pure key functions
  * `gateEntryKey`/`nextEntry`/`humanKey`/`retryKey` that the Phase-7 verbs call too, and `routeParkedJob`, which turns
- * one wake into a re-opened gate, a re-run phase, or one park further out.
+ * one wake into a re-opened gate, a re-run phase (carrying a human instruction as `feedback`), or one park further out.
  * Why: a gate is an address both sides derive from committed receipts, so the sleeping task and the answering verb
  * cannot disagree about it (D3/D5); and a wake is routed only by what the committed park receipt and the delivered
  * signal say, never by prose a model could soften. Two rules keep the addresses safe: a re-opened gate sleeps one entry
@@ -238,7 +238,9 @@ export async function routeParkedJob(input: ParkedJobInput): Promise<void> {
 				`plan ${planId}: park wake named ${HumanIntervention.name} on ${humanKey(planId, round)} but no value is readable`,
 			);
 		}
-		await resumeAt(input, routedCheckpoint(from, planId));
+		// The instruction travels on the resumed checkpoint for exactly one spawn: the routing commit cannot pass an
+		// argument into the next handler invocation, and the spawn's own commit drops it again.
+		await resumeAt(input, routedCheckpoint(from, planId), human.value.instruction);
 		return;
 	}
 	if (wake.signal === RetryRequest.name) {
@@ -256,19 +258,20 @@ export async function routeParkedJob(input: ParkedJobInput): Promise<void> {
 	);
 }
 
-/** Leave the park: one commit hands the job back to `phase` at a fresh checkpoint.
+/** Leave the park: one commit hands the job back to `phase` at a fresh checkpoint, with an intervention's instruction
+ * when the wake carried one (the phase task folds it into its next prompt).
  *
  * The park receipt deliberately stays: the round is the park's entry counter, and a consumed key can never be slept on
  * again, so the *next* park must derive its round from the last one or it would re-sleep on a spent key. The job's
  * phase — not the presence of a receipt — is what says whether it is parked right now, which is also what the UI
  * boundary reads.
  */
-async function resumeAt(input: ParkedJobInput, phase: JobPhase): Promise<void> {
+async function resumeAt(input: ParkedJobInput, phase: JobPhase, feedback?: string): Promise<void> {
 	const planId = input.task.input.planId;
 	await input.runtime.commit(async (tx) => {
 		const job = await tx.doc(JobDoc, planId, { planId });
 		job.phase = phase;
-		return { status: "running", checkpoint: checkpointAt(phase) };
+		return { status: "running", checkpoint: checkpointAt(phase, undefined, feedback) };
 	}, input.context);
 }
 
@@ -287,6 +290,9 @@ export async function readJob(
  * The checkpoint type is a per-phase union so a phase handler narrows to the `child` only a spawn/join phase carries;
  * the members differ only in that literal, so one documented cast builds all of them.
  */
-export function checkpointAt(phase: JobPhase, child?: TaskId): JobCheckpoint {
-	return (child === undefined ? { phase } : { phase, child }) as JobCheckpoint;
+export function checkpointAt(phase: JobPhase, child?: TaskId, feedback?: string): JobCheckpoint {
+	const checkpoint: { phase: JobPhase; child?: TaskId; feedback?: string } = { phase };
+	if (child !== undefined) checkpoint.child = child;
+	if (feedback !== undefined) checkpoint.feedback = feedback;
+	return checkpoint as JobCheckpoint;
 }

@@ -29,8 +29,10 @@ import { test } from "node:test";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { RedRolePack, RunTests, createEspecContext } from "../src/context/index.ts";
 import type { PlanContent } from "../src/state/index.ts";
-import { testBackend } from "./helpers/backend.ts";
+import { testBackend, type TestBackend } from "./helpers/backend.ts";
 import { createClock } from "./helpers/clock.ts";
+import { parkedIn } from "./helpers/graph.ts";
+import { jobDocOf, openMachine } from "./helpers/machine.ts";
 import { FAUX_MODEL, fauxModel } from "./helpers/faux.ts";
 import { openMemory } from "./helpers/harness.ts";
 import { PLAN, commitPlan, sandboxEnv, workflowRegistry } from "./helpers/plan.ts";
@@ -171,5 +173,65 @@ test("run_tests fails closed when the plan declares no capture command", async (
 	} finally {
 		backend.dispose();
 		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("run_tests after an amendment runs the frozen approved plan's capture command", async () => {
+	// Three capture commands, each leaving a distinct marker in GREEN's `/src` worktree: the one admitted, the one the
+	// spec gate freezes, and one committed after the freeze. Only the frozen one may run in GREEN.
+	const before: PlanContent = {
+		...PLAN,
+		summary: "the admitted plan",
+		capture: { command: `node -e "require('fs').writeFileSync('before.txt','1');process.exit(1)"` },
+	};
+	const frozen: PlanContent = {
+		...PLAN,
+		summary: "the amended plan the gate freezes",
+		capture: { command: `node -e "require('fs').writeFileSync('frozen.txt','1');process.exit(1)"` },
+	};
+	const late: PlanContent = {
+		...PLAN,
+		summary: "a late amendment the job never sees",
+		capture: { command: `node -e "require('fs').writeFileSync('late.txt','1');process.exit(1)"` },
+	};
+	const planId = "frozen-capture";
+	const session = await openMachine({
+		steps: [
+			fauxAssistantMessage("RED wrote the failing suite."),
+			toolStep("run_tests", {}),
+			fauxAssistantMessage("GREEN ran the plan's command."),
+			toolStep("run_tests", {}),
+			fauxAssistantMessage("GREEN ran it again after the late amendment."),
+		],
+	});
+	try {
+		const { machine, backend } = session;
+		const workspace = join((backend as TestBackend).rootFor(planId), "src");
+		const { jobTaskId } = await machine.commitPlan(planId, before);
+		await parkedIn(machine.harness, jobTaskId, "plan-gate");
+		await machine.start(planId);
+		await parkedIn(machine.harness, jobTaskId, "spec-gate");
+		// The amendment lands before the freeze, so the frozen content and its command are this one.
+		await machine.amendPlan(planId, frozen);
+		await machine.approve(planId, { approved: true });
+		await parkedIn(machine.harness, jobTaskId, "promote-gate");
+		assert.equal(existsSync(join(workspace, "frozen.txt")), true, "GREEN's run_tests ran the frozen capture command");
+		assert.equal(existsSync(join(workspace, "before.txt")), false, "the pre-amendment command never ran in GREEN");
+
+		// A late amendment changes PlanDoc only; a second run in the same GREEN conversation still runs the frozen one.
+		await machine.amendPlan(planId, late);
+		rmSync(join(workspace, "frozen.txt"), { force: true });
+		const job = await jobDocOf(machine.harness, planId);
+		const green = job?.runs.findLast((run) => run.phase === "green" && run.conversationId !== undefined);
+		assert.ok(green?.conversationId !== undefined, "GREEN's conversation is registered");
+		const conversation = await machine.harness.conversation(green.conversationId, BACKGROUND_CONTEXT);
+		assert.ok(conversation !== undefined);
+		await (await conversation.submit({ type: "input", content: "Run the tests again." }, BACKGROUND_CONTEXT)).wait(
+			BACKGROUND_CONTEXT,
+		);
+		assert.equal(existsSync(join(workspace, "frozen.txt")), true, "the frozen command ran again");
+		assert.equal(existsSync(join(workspace, "late.txt")), false, "the late amendment never reached the job");
+	} finally {
+		await session.dispose();
 	}
 });

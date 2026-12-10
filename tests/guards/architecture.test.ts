@@ -137,6 +137,9 @@ const JOB_DOC_FILES = new Set([
 	"workflow/phase-runs.ts",
 	"context/sections.ts",
 	"composition/reconcile.ts",
+	// The controller verbs read the committed job with `harness.snapshot()` to validate the phase a verb addresses
+	// (R-7.3) and the committed park round the retry/intervention keys derive from; they never write it.
+	"composition/controller.ts",
 ]);
 
 /**
@@ -145,6 +148,24 @@ const JOB_DOC_FILES = new Set([
  * `context/run-tests.ts` matches through `env.exec(`, `composition/backend-git.ts` through its git runner.
  */
 const EXECUTION = /child_process|\bexecSync\b|\bexecFileSync\b|\bexecFile\b|\b(?:exec|spawn|fork)\s*\(/;
+
+/**
+ * The files allowed to mention the `PlanDoc` family: its definition and re-export, the two admission verbs that write
+ * it, the one sanctioned cross-family read in the spec gate, and the readers that render or reconcile it. Rule 2 makes
+ * the verbs the sole writers; the mention allowlist names every legitimate reader so a surprise file fails the guard.
+ */
+const PLAN_DOC_FILES = new Set([
+	"state/plan.ts",
+	"state/index.ts",
+	// The one sanctioned cross-family read: the spec gate re-reads the plan inside the commit that freezes it (Z3/R-7.6).
+	"workflow/job.ts",
+	// The commitPlan/amendPlan writers; the gate verbs read the plan only to digest it inside their own commits.
+	"composition/controller.ts",
+	// Reconciliation reads the workspace of each admitted plan to probe its target.
+	"composition/reconcile.ts",
+	// The plan section renders the committed plan for every phase conversation.
+	"context/sections.ts",
+]);
 
 /**
  * The files allowed to mention the `ProofDoc` family: its definition, its re-export, PROVE (its sole writer), and the
@@ -169,6 +190,22 @@ const RECONCILIATION_EVENT_FILES = new Set([
 	"state/index.ts",
 	"composition/reconcile.ts",
 ]);
+
+/**
+ * The admission boundary's engine entry points: opening storage, the session lock, opening a Harness, delivering a
+ * signal, and creating a task. Rule 3 (admission half) and rule 4 (signal half) are text proxies over these tokens;
+ * `composition/` is the only zone allowed to open or signal, and `controller.ts` alone may create a task at admission.
+ */
+const ENGINE_ADMISSION = /\bopenNodeSqliteStorage\b|pi-durable\/storage|\bproper-lockfile\b|\bHarness\s*\.\s*open\s*\(/;
+const SIGNAL_DELIVERY = /\btx\.signal\s*\(|\bharness\.signal\s*\(/;
+const TASK_CREATION = /\btx\.createTask\s*\(|\bharness\.createTask\s*\(/;
+
+/** The one hasher (rule 7): the plan digest's canonical-JSON sha-256. */
+const HASHING = /\bcreateHash\b|\bsha256\b/;
+const DIGEST_FILE = "composition/plan-digest.ts";
+
+/** The files that may admit a plan: the controller's `commitPlan` is the one sanctioned `createTask` at admission. */
+const ADMISSION_FILE = "composition/controller.ts";
 
 /** The files that invoke an external command or process, by the narrow proxy `EXECUTION` describes. */
 function executionOffenders(sources: readonly Source[]): string[] {
@@ -266,8 +303,42 @@ test("rule 2 (JobDoc): the family is mentioned only by its definition and the su
 		`JobDoc is written only by workflow/job.ts, workflow/phase-runs.ts and workflow/needs-human.ts; context/sections.ts and composition/reconcile.ts may read it:\n${outside.join("\n")}`,
 	);
 
+	// The readers outside the zone read with `snapshot()` only: composition never `tx.doc()`s the supervisor's document.
+	for (const rel of ["context/sections.ts", "composition/reconcile.ts", "composition/controller.ts"]) {
+		const reader = all.find((source) => source.rel === rel);
+		assert.ok(reader !== undefined, `${rel} exists`);
+		assert.doesNotMatch(codeOf(reader.text), /tx\.doc\(\s*JobDoc/, `${rel} reads JobDoc with snapshot(), never tx.doc()`);
+	}
+
 	// Proxies stop here: an alias (`const job = …; job.park = …`) is not detected, and Phase 9's AST pass owns it.
 	assert.ok(mentioning.includes("workflow/job.ts"), "the supervisor still writes the family");
+});
+
+test("rule 2 (PlanDoc): the family is mentioned only by its writers, its sanctioned reader, and its projections", () => {
+	const all = sourcesDeep(SRC, "");
+	const mentioning = all.filter((source) => /\bPlanDoc\b/.test(codeOf(source.text))).map((source) => source.rel);
+	assert.ok(mentioning.length > 0, "the family is defined and written somewhere");
+	const outside = mentioning.filter((rel) => !PLAN_DOC_FILES.has(rel));
+	assert.deepEqual(
+		outside,
+		[],
+		`PlanDoc is written by the admission verbs and read only by workflow/job.ts, composition/reconcile.ts, and context/sections.ts:\n${outside.join("\n")}`,
+	);
+
+	// The sanctioned pair: admission writes through tx.doc(), the spec gate reads through the same transaction API inside
+	// the commit that freezes the plan. Every other mention reads with snapshot() or names the family type.
+	const writers = all
+		.filter((source) => /tx\.doc\(\s*PlanDoc/.test(codeOf(source.text)))
+		.map((source) => source.rel);
+	assert.deepEqual(
+		writers.sort(),
+		["composition/controller.ts", "workflow/job.ts"],
+		`tx.doc(PlanDoc) appears only in the admission verbs and the spec gate:\n${writers.join("\n")}`,
+	);
+
+	// Proxies stop here: a document family reached through an alias is invisible to this scan, and Phase 9's AST pass
+	// owns the alias hole; review owns the rest.
+	assert.ok(mentioning.includes("composition/controller.ts"), "the admission verbs still write the family");
 });
 
 test("rule 2 (ProofDoc): the family is written only by workflow/prove.ts", () => {
@@ -397,12 +468,100 @@ test("rule 9 (no deadlines): no src/ sleeping state carries `until` and nothing 
 	);
 });
 
-test("rule 11: `background: true` appears nowhere in src/ until the controller's commitPlan owns the anchor", () => {
+test("rule 11: `background: true` appears exactly once in src/, in the controller's commitPlan", () => {
 	const all = sourcesDeep(SRC, "");
-	const offenders = all.filter((source) => /background\s*:\s*true/.test(codeOf(source.text))).map((source) => source.rel);
+	const anchors = all.filter((source) => /background\s*:\s*true/.test(codeOf(source.text))).map((source) => source.rel);
+	assert.deepEqual(
+		anchors,
+		[ADMISSION_FILE],
+		`the one sanctioned background anchor is the controller's commitPlan creating espec.job (R-7.2):\n${anchors.join("\n")}`,
+	);
+
+	// The anchor is a property of admission, not of the tree: it is the token that creates the job, so the file that
+	// carries it must also be the one file that creates a task at admission.
+	const controller = all.find((source) => source.rel === ADMISSION_FILE);
+	assert.ok(controller !== undefined, "the controller exists");
+	const created = [...codeOf(controller.text).matchAll(/tx\.createTask\s*\(/g)];
+	assert.equal(created.length, 1, "commitPlan creates exactly one task: the job");
+	assert.match(codeOf(controller.text), /background\s*:\s*true/, "and that creation is the background anchor");
+
+	// Admission creates nothing else: the only task-creating file in the zone is the controller.
+	const creators = all
+		.filter((source) => source.rel.startsWith("composition/") && TASK_CREATION.test(codeOf(source.text)))
+		.map((source) => source.rel);
+	assert.deepEqual(creators, [ADMISSION_FILE], "composition creates tasks only in the controller's commitPlan");
+});
+
+test("rule 3 (admission): storage, the session lock, and Harness.open live only in src/composition/", () => {
+	const all = sourcesDeep(SRC, "");
+	const offenders = all
+		.filter((source) => ENGINE_ADMISSION.test(codeOf(source.text)) && !source.rel.startsWith("composition/"))
+		.map((source) => `src/${source.rel}`);
 	assert.deepEqual(
 		offenders,
 		[],
-		`the one sanctioned anchor is the test-local commitPlan today; Phase 7 flips this to exactly one, in composition/controller.ts:\n${offenders.join("\n")}`,
+		`only composition/ may import pi-durable/storage, take the session lock, or open a Harness:\n${offenders.join("\n")}`,
 	);
+
+	// Inside the zone the seam is single too: one file opens storage, one file takes the lock, one file opens the Harness.
+	const rels = (token: RegExp) => all.filter((source) => token.test(codeOf(source.text))).map((source) => source.rel);
+	assert.deepEqual(
+		rels(/\bopenNodeSqliteStorage\b|pi-durable\/storage/),
+		["composition/session.ts"],
+		"one file opens the session's storage",
+	);
+	assert.deepEqual(
+		rels(/\bproper-lockfile\b/),
+		["composition/proper-lockfile.d.ts", "composition/session.ts"],
+		"one file takes the session's lock (plus its ambient types)",
+	);
+	assert.deepEqual(
+		rels(/\bHarness\s*\.\s*open\s*\(/),
+		["composition/main.ts"],
+		"one file opens the Harness: the open order",
+	);
+
+	// Proxies stop here: a specifier built at run time (`import("./" + name)`) is invisible, and Phase 9's AST import
+	// pass owns the allowlist; review owns what neither sees.
+});
+
+test("rule 4 (signals): hand signals are delivered only from src/composition/controller.ts", () => {
+	const all = sourcesDeep(SRC, "");
+	const senders = all.filter((source) => SIGNAL_DELIVERY.test(codeOf(source.text))).map((source) => source.rel);
+	assert.deepEqual(
+		senders,
+		[ADMISSION_FILE],
+		`the controller's verbs are the only signal senders (R-7.4):\n${senders.join("\n")}`,
+	);
+
+	const controller = all.find((source) => source.rel === ADMISSION_FILE);
+	assert.ok(controller !== undefined, "the controller exists");
+	const code = codeOf(controller.text);
+	assert.match(code, /tx\.signal\s*\(/, "the verbs deliver through tx.signal");
+	for (const token of ["StartRequest", "SpecApproval", "PromoteRequest", "RetryRequest", "HumanIntervention"]) {
+		assert.match(code, new RegExp(`\\b${token}\\b`), `${token} is delivered by a verb`);
+	}
+
+	// Proxies stop here: an alias to `tx.signal` or a signal delivered under another name is invisible to this scan.
+});
+
+test("rule 7: sha-256 is computed only in src/composition/plan-digest.ts, and every verb's decision carries a digest", () => {
+	const all = sourcesDeep(SRC, "");
+	const hashers = all.filter((source) => HASHING.test(codeOf(source.text))).map((source) => source.rel);
+	assert.deepEqual(
+		hashers,
+		[DIGEST_FILE],
+		`one digest implementation, called only by the controller verbs (R-7.4):\n${hashers.join("\n")}`,
+	);
+
+	const digest = all.find((source) => source.rel === DIGEST_FILE);
+	assert.ok(digest !== undefined, "the digest module exists");
+	assert.match(codeOf(digest.text), /planDigest/, "it exports the digest function");
+
+	// Every `GateDecision` the controller journals carries the digest it read or wrote in that commit: the shape is
+	// checked at the writer by the compiled validator, so the proxy asserts the writer names it.
+	const controller = all.find((source) => source.rel === ADMISSION_FILE);
+	assert.ok(controller !== undefined, "the controller exists");
+	assert.match(codeOf(controller.text), /planDigest\s*\(/, "the verbs compute the plan digest");
+	assert.match(codeOf(controller.text), /GateDecisionValidator\.validate/, "the journaled decision is validated");
 });

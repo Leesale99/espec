@@ -294,11 +294,13 @@ pushes, espec awaits the push, and the sandbox is never load-bearing.
 
 ## 8. Composition
 
-**Open order** (load-bearing): lock and storage → registry (coding tools, sections, tools, all tasks) → reinstall
-every admitted plan's context by scanning `PlanDoc` (the registry is process state, plans are durable, so a reopen
-must resolve parked jobs' definitions before scheduling resumes) → `Harness.open(storage, { models, registry,
-settings, env, now, telemetry?, onReport })` → `harness.root()` → reconciliation pass → `controller`. Nothing in the
-open path runs workflow code; scheduling is enabled by the first call that needs it.
+**Open order** (load-bearing): lock and storage → registry (coding tools, sections, tools, all tasks) →
+`Harness.open(storage, { models, registry, settings, env, now, telemetry?, onReport })` → `harness.root()` → reinstall
+every admitted plan's context by scanning the root's `PlanEvent` entries (the registry is process state, plans are
+durable, so a reopen must resolve parked jobs' definitions first; the engine exposes no cross-family key scan, so the
+committed events are the durable index of admitted plans) → reconciliation pass → `controller`. Reinstall completes
+before scheduling is enabled — nothing in the open path runs workflow code or calls `resume()` — so a reopen resolves
+parked jobs' definitions and contexts before anything schedules. Scheduling is enabled by the first call that needs it.
 
 **One storage file; host tables only by exception.** The session is one SQLite file under one exclusive lock,
 forever: engine state — docs, entries, tasks, signals, memos — *is* the journal, and there is no separate

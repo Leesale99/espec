@@ -106,8 +106,8 @@ async function git(cwd: string, args: readonly string[]): Promise<string> {
 /**
  * The base commit of a job: explicitly chosen, or the repository's HEAD at preparation.
  *
- * A rerun reattaches against this value and fails closed if HEAD moved. Phase 7's `commitPlan` freezes the resolved SHA
- * into the job input at admission, so a rerun reattaches against the admitted base instead of whatever HEAD is then.
+ * A rerun reattaches against this value and fails closed if HEAD moved. Base resolution stays here, in `prepareJob`:
+ * `commitPlan` freezes the plan's workspace, never a resolved SHA, so the host's base (or HEAD at preparation) is used.
  */
 async function resolveBase(repository: string, base: string | undefined): Promise<string> {
 	return base ?? (await git(repository, ["rev-parse", "HEAD"]));

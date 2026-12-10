@@ -1,18 +1,18 @@
 /**
- * The test-local admission of a plan: the workflow registry a suite installs, and the one commit that mirrors the
- * `commitPlan` verb the controller will own in Phase 7.
+ * The phase suites' test-local admission of a plan: the workflow registry a suite installs, and a hand-written copy of
+ * the `commitPlan` commit the controller owns.
  *
- * Why: nothing admits plans yet — the controller is Phase 7 — but the supervisor's gates, spawns and parks can only be
- * driven from an admitted job, so the suite needs exactly one hand-written admission. It is deliberately the *same*
- * commit R-7.2 specifies, in the same order: validate the seed before any write, then in one root commit create the job
- * (`background: true`, the sanctioned anchor that keeps the job tree out of the root conversation's lifecycle), stamp
- * `PlanDoc` with the new `jobTaskId` and the clock, and append the `PlanEvent`. When the controller lands, this file is
- * deleted and nothing in `src/` changes. It lives in `tests/` precisely so `background: true` appears nowhere in `src/`
- * (guard rule 11 asserts that).
+ * Why: the phase-slice suites drive one job's gates, spawns and parks directly (`harness.signal`, a test-local
+ * admission), which keeps each slice about the engine rather than about the composition root; the machine has its own
+ * suites (`tests/composition.test.ts`, `tests/spec-gate-freeze.test.ts`) that drive the real verbs. This admission is the
+ * *same* commit R-7.2 specifies, in the same order: validate the seed before any write, create the job
+ * (`background: true`, the sanctioned anchor), stamp `PlanDoc` with the new `jobTaskId` and the clock, and append the
+ * `PlanEvent`. Migrating these suites onto the controller is not Phase 7's scope, so the helper stays until that
+ * migration lands; `src/` never depends on it.
  * Depends on: the state barrel (`PlanDoc`, `PlanEvent`, `SandboxDoc`, the seed validator, the `JobBackend` port), the
  * workflow barrel (`createWorkflowTasks`, `JobInput`), the context barrel (the plan sections and the RED/GREEN role
- * packs), and the fake backend helper. Consumers: the phase suites; the env callback below is test-only until Phase 7
- * wires the real composition callback.
+ * packs), and the fake backend helper. Consumers: the phase suites. `sandboxEnv` below is the phase suites' local copy of
+ * `composition/environment.ts`; `tests/composition.test.ts` asserts the production callback.
  */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
@@ -88,8 +88,8 @@ export function workflowRegistry(options: WorkflowRegistryOptions): Registry {
 }
 
 /**
- * The test-only environment callback: a phase conversation's committed `SandboxDoc` resolves through the job backend.
- * Production wires this in `composition/environment.ts` in Phase 7; until then a suite passes this to `openMemory`.
+ * The phase suites' environment callback: a conversation's committed `SandboxDoc` resolves through the job backend.
+ * Production wires `composition/environment.ts`; the copy keeps these suites independent of the machine.
  */
 export function sandboxEnv(backend: JobBackend): NonNullable<HarnessOptions["env"]> {
 	return async (target, context) => {

@@ -16,7 +16,9 @@
  * The fork point stays inside the phase task: `tx.createTask` names no conversation, so the phase decides whether its
  * attempt is fresh or a fork of its own previous conversation. `spawnPhase` is generic over the child's checkpoint, so a
  * phase persists its own attempt union (RED, GREEN and PROVE do) and PROMOTE keeps its single `run` checkpoint;
- * `childInput` lets a phase carry the plan's frozen capture/workspace values into its child without re-reading a plan.
+ * `childInput` lets a phase carry the plan's frozen capture/workspace values into its child without re-reading a plan,
+ * and receives the committing job document so a supervisor-level re-entry can hand the phase its previous conversation
+ * (`forkOf`) and a human instruction (`feedback`) without a second read.
  * `spawnPromote` alone creates a conversation-owned child, in GREEN's committed conversation, because that is where
  * the landing must sit for the job's abort cascade to reach its own abort handler.
  */
@@ -55,7 +57,7 @@ async function startChild<CI, CS extends { phase: string }, CR>(input: {
 	planId: string;
 	phase: JobPhase;
 	child: Task<CI, CS, CR, object>;
-	childInput: (attempt: number) => CI;
+	childInput: (attempt: number, job: JobDocValue) => CI;
 	spend: (job: JobDocValue) => number;
 	conversationId?: ConversationId;
 	record?: (job: JobDocValue, at: number, attempt: number) => void;
@@ -65,7 +67,7 @@ async function startChild<CI, CS extends { phase: string }, CR>(input: {
 		const attempt = input.spend(job);
 		const child = await tx.createTask(
 			input.child,
-			input.childInput(attempt),
+			input.childInput(attempt, job),
 			input.conversationId === undefined
 				? { ownership: { kind: "task", taskId: input.runtime.taskId } }
 				: { ownership: { kind: "conversation" }, conversationId: input.conversationId },
@@ -89,7 +91,7 @@ export async function spawnPhase<CI, CS extends { phase: string }, CR>(input: {
 	phase: SpawnedPhase;
 	child: Task<CI, CS, CR, object>;
 	/** Default: `{ planId, attempt }`, the attempt-spending phases' input. */
-	childInput?: (attempt: number) => CI;
+	childInput?: (attempt: number, job: JobDocValue) => CI;
 }): Promise<void> {
 	const { planId, phase } = input;
 	await startChild({

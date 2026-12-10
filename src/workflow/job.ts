@@ -30,7 +30,7 @@
  * The definition is a factory because RED, GREEN, PROVE and PROMOTE are parameterized by the job backend (D23):
  * `createJobTask(redTask, greenTask, proveTask, promoteTask)` closes over the backend-bound phase tokens.
  */
-import { defineTask, type PhaseHandler, type Task, type TaskId } from "@earendil-works/pi-durable";
+import { defineTask, type ConversationId, type PhaseHandler, type Task, type TaskId } from "@earendil-works/pi-durable";
 import {
 	ABSENT_PLAN_SEED,
 	JobDoc,
@@ -43,6 +43,7 @@ import {
 	type ApprovedPlan,
 	type GateReceipt,
 	type JobDivergence,
+	type JobDocValue,
 	type JobOutcome,
 	type PlanContent,
 	type PlanProveCheck,
@@ -77,17 +78,21 @@ export type JobInput = {
  *
  * The union (not one object with a `phase` field) is what lets a phase handler narrow to its own phase; `child` is
  * declared on every member so the join decision reads one property whichever phase holds it. A checkpoint carrying a
- * `child` means "this phase already spawned its run" — that is the crash-safe half of R-2.3.
+ * `child` means "this phase already spawned its run" — that is the crash-safe half of R-2.3. `feedback` is a human
+ * intervention routed back into a phase: it lives on the checkpoint for exactly one spawn, because the routing commit
+ * cannot pass an argument into the next handler invocation, and the spawn commit drops it again.
  */
+type JobCheckpointFields = { child?: TaskId; feedback?: string };
+
 export type JobCheckpoint =
-	| { phase: "plan-gate"; child?: TaskId }
-	| { phase: "red"; child?: TaskId }
-	| { phase: "spec-gate"; child?: TaskId }
-	| { phase: "green"; child?: TaskId }
-	| { phase: "prove"; child?: TaskId }
-	| { phase: "promote-gate"; child?: TaskId }
-	| { phase: "promote"; child?: TaskId }
-	| { phase: "needs-human"; child?: TaskId };
+	| ({ phase: "plan-gate" } & JobCheckpointFields)
+	| ({ phase: "red" } & JobCheckpointFields)
+	| ({ phase: "spec-gate" } & JobCheckpointFields)
+	| ({ phase: "green" } & JobCheckpointFields)
+	| ({ phase: "prove" } & JobCheckpointFields)
+	| ({ phase: "promote-gate" } & JobCheckpointFields)
+	| ({ phase: "promote" } & JobCheckpointFields)
+	| ({ phase: "needs-human" } & JobCheckpointFields);
 
 /** How a job ended, as the supervisor's own result carries it. */
 export type JobResult = { planId: string; outcome: JobOutcome; at: number };
@@ -201,6 +206,24 @@ const specGate: JobHandler = async (task, runtime, context) => {
 	}, context);
 };
 
+/**
+ * The supervisor-level re-entry fields a phase's next run receives (DECISION_LEDGER): the conversation the previous run
+ * of this phase registered, so the new run forks its own work, and the instruction a human handed the park, so the new
+ * run's prompt folds it in. The first run of a phase has neither — a fresh conversation is created instead.
+ */
+function reentry(
+	task: JobTaskRecord,
+	job: JobDocValue,
+	phase: "red" | "green",
+): { forkOf?: ConversationId; feedback?: string } {
+	const previous = job.runs.findLast((run) => run.phase === phase && run.conversationId !== undefined);
+	const feedback = task.state.checkpoint.feedback;
+	return {
+		...(previous?.conversationId === undefined ? {} : { forkOf: previous.conversationId }),
+		...(feedback === undefined ? {} : { feedback }),
+	};
+}
+
 /** One spawn/join phase: spawn on first entry, join once the checkpoint carries the child. */
 async function runPhase(
 	task: JobTaskRecord,
@@ -222,11 +245,12 @@ async function runPhase(
 				planId,
 				phase,
 				child: redTask,
-				childInput: (attempt) => ({
+				childInput: (attempt, job) => ({
 					planId,
 					attempt,
 					...(task.input.capture === undefined ? {} : { capture: task.input.capture }),
 					...(task.input.workspace === undefined ? {} : { workspace: task.input.workspace }),
+					...reentry(task, job, "red"),
 				}),
 			});
 		} else if (phase === "green") {
@@ -237,10 +261,11 @@ async function runPhase(
 				planId,
 				phase,
 				child: greenTask,
-				childInput: (attempt) => ({
+				childInput: (attempt, job) => ({
 					planId,
 					attempt,
 					...(task.input.workspace === undefined ? {} : { workspace: task.input.workspace }),
+					...reentry(task, job, "green"),
 				}),
 			});
 		} else {

@@ -5,7 +5,7 @@ status. The architectural contract is `AGENTS.md`; the target design is `DESIGN_
 out-of-scope rows to this file); the build order is `PLAN_FROM_ZERO.md`. D7–D21 are not built and are not part of
 the local MVP; D22 is MVP scope and lands with Phases 2 and 6; D23's port and its host backend are MVP scope (they
 amend the workspace model of Phases 3–6), while D23's sandbox backends, D24, D25, and D26 are post-MVP, designed
-and unbuilt.
+and unbuilt; D27 records two composition validation windows accepted for the MVP.
 
 ## The loop decisions (D1–D6, settled and built in v2)
 
@@ -429,6 +429,32 @@ Obligations carried with the deferral:
   whose instruction text is not journaled; the route is re-derivable only from `park.from` (the gate re-opens, the
   text is lost). This is a pre-existing narrow window opened by the engine's consume-on-wake semantics, not by this
   removal, and it is recorded for the post-MVP `expireJob`/prose-steering work rather than repaired in the MVP.
+
+## The composition validation window (D27, settled — accepted for the MVP)
+
+### D27 — Gate verbs validate outside the commit; two accepted windows (settled)
+
+The workflow verbs validate the park they address **outside** their commit, reading `JobDoc` with
+`harness.snapshot()` because composition must never `tx.doc()` a `JobDoc` member (R-7.3, rule 2). That is the design's
+own mandate, not an implementation shortcut: a verb must refuse a wrong gate with zero writes, and the supervisor alone
+owns the job document.
+
+The command queue serializes verbs, but it does not serialize a verb against the job's concurrent wake-and-routing
+commit. Two human decisions issued back-to-back can therefore both validate against the same park and the second can
+deliver on a key the first wake has already consumed — for example `intervene` followed immediately by `retry` on the
+same round. The engine latches the signal, the caller observes `delivered`, and the memo is stranded; the routing
+commit has already chosen the wake it saw. Hosts observe the park (as the composition and spec-gate suites do) before
+deciding; a client that fires decisions without observing the committed park is outside the MVP's supported shape.
+
+The companion window is documented in `src/workflow/needs-human.ts`: if the process dies between a park's signal
+consumption and the routing commit, an intervention's instruction text is not journaled and is lost — the route is
+re-derivable only from `park.from`, so the gate re-opens without the human's words. This comes from the engine's
+consume-on-wake semantics and is accepted for the signals-only MVP, consistent with Z2's deferral discipline (D26) and
+the post-MVP prose-steering work.
+
+Both windows are settled and accepted, not open: the MVP adds no durable retry of a typed signal and journals no
+instruction twice. A future fix would need a park check inside the signalling commit — which the rule against
+composition `tx.doc()`ing a `JobDoc` forbids — or a supervisor-side inbox the routing commit reads.
 
 **Honest annotations the design must carry.**
 
