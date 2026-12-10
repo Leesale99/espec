@@ -220,6 +220,21 @@ receipts under verb/crash interleavings, and the promote effect sandwich — are
 - **Relation to D17**: D17's "formal methods (TLA+/Kani) are opt-in for protocol invariants" governs what the kit
   recommends to *user projects*; D22 is about espec's own mechanisms and changes nothing in D17.
 
+**Promote record (Phase 6, landed).** `spec/Promote.tla` + `spec/Promote.cfg` model the effect sandwich as a durable
+journal (effect memo, receipt memo, target/branch heads, merge count, terminal outcome) plus an ephemeral program
+counter a crash resets. Actions: `Intent`, `Land`, `Receipt`, `Settle`, `MoveTarget`, `CrashAndRestart`, and the four
+recovery actions (`RecoverReceipt`, `RecoverLanded`, `RecoverNotLanded`, `RecoverDiverged`) that read the journal
+instead of trusting the lost invocation. Invariants: `NoSecondMerge`, `ReceiptAfterEffect`, `LandedFromBase` (the
+divergence fail-closed property), `DivergenceFailsClosed`, and `TypeOK`; liveness is deliberately not claimed because a
+crash loop can always starve the settle action. Honest boundary: git's own failures are not modelled, only our windows
+around the effect; the abort handler is not modelled because it performs no effect and cannot merge, so it adds no
+interleaving to these invariants. The correct spec explores 23 generated / 17 distinct states at depth 6 clean. Mutation
+validation on introduction, with the broken variants left commented in the module and the traces in its header:
+(1) `LandBroken` + `RecoverLandedBroken` (re-merge without verification) violates `NoSecondMerge` — 33 generated / 27
+distinct, depth 7, trace `merges = 0 → 1 → crash → intended → 2`; (2) `LandBroken` alone (no base/target guard) violates
+`LandedFromBase` — 28 generated / 21 distinct, depth 6, trace `MoveTarget → pre = Elsewhere → land → landed`. Both must
+fail on any change to the promote recovery mechanism, together with the rest of `pnpm tla`.
+
 Rationale:
 - The duplicate-signal storm drill samples one interleaving out of many; TLC exhausts all of them at this state
   machine's size. The Pots wake bug is the existence proof that this hazard class hides in interleavings drills miss.

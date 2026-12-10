@@ -8,12 +8,12 @@
  * (D23). Keeping the port here makes it state vocabulary every zone can name; git, sandbox APIs and process spawning
  * live only in `composition/backend-git.ts` (and, post-MVP, the sandbox backends), so `workflow/promote.ts` can call
  * `land`/`verify` without importing an executor and `composition/reconcile.ts` can probe read-only through the same
- * seam. The port is complete while Phase 3 implements `prepareJob`/`envFor`/`close`: `land`/`verify` fail closed in the
- * host backend until Phase 6 fills the effect and its probe.
+ * seam. `JobLandingRefused` is the port's one typed refusal, so the workflow can distinguish a fail-closed landing from
+ * an infrastructure fault without importing the implementation.
  * Depends on: the plan workspace vocabulary, the sandbox reference vocabulary, and pi-durable's root types (the
  * environment type is derived from `HarnessOptions["env"]`, so this file needs no `/env` import). Consumers:
  * `composition/backend-git.ts` (the host implementation), `workflow/red.ts` (through its factory), the env callback,
- * `workflow/promote.ts` (Phase 6) and the guard suite.
+ * `workflow/promote.ts` and the guard suite.
  */
 import type { HarnessOptions } from "@earendil-works/pi-durable";
 import type { PlanWorkspace } from "./plan.ts";
@@ -67,6 +67,31 @@ export type JobLandResult = {
 	preEffectTip: string;
 };
 
+/**
+ * The one typed landing failure: the declared target moved, so the landing fails closed (R-6.2).
+ *
+ * Why it lives in the vocabulary rather than in the host backend: `workflow/promote.ts` must tell a refused landing
+ * (a `promote-unsatisfied` park) from an infrastructure fault (a `failed` park), and the workflow zone may not import
+ * composition. The class is the port's contract, so every backend refuses in the same type; the host backend is the
+ * only implementation today. No force-merge and no reset ever repairs this — the human does.
+ */
+export class JobLandingRefused extends Error {
+  /** The plan whose landing was refused. */
+  readonly planId: string;
+  /** The landing branch the job declared. */
+  readonly target: string;
+  /** Why the landing was refused, for the supervisor's park receipt and the operator. */
+  readonly refusal: string;
+
+  constructor(planId: string, target: string, refusal: string) {
+    super(`plan ${planId}: landing into ${target} refused: ${refusal}`);
+    this.name = "JobLandingRefused";
+    this.planId = planId;
+    this.target = target;
+    this.refusal = refusal;
+  }
+}
+
 /** What a read-only verification probe needs: the branch, its target, and the receipt it is checking. */
 export type JobVerifyInput = {
 	planId: string;
@@ -100,7 +125,7 @@ export type JobBackend = {
 	prepareJob(input: JobPrepareInput): Promise<JobWorkspace>;
 	/** The environment for one workspace reference, or `undefined` when the backend cannot resolve it (fail closed). */
 	envFor(ref: SandboxRef): JobExecutionEnv | undefined;
-	/** Phase 6: apply both worktree diffs to the branch and merge it to the target. */
+	/** Apply both worktree diffs to the branch and merge it to the target (R-6.11). */
 	land(input: JobLandInput): Promise<JobLandResult>;
 	/** Read-only probes: worktree tip and `merge-base --is-ancestor` against the target. */
 	verify(input: JobVerifyInput): Promise<JobVerifyResult>;

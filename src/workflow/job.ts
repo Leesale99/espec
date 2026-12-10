@@ -21,11 +21,14 @@
  * never a stale out-of-commit read an `amendPlan` could have replaced. Every approving wake re-freezes, which is what
  * lets a re-opened gate pick up an amendment made during the park.
  *
- * Still absent in this phase: PROMOTE mints no promotion receipt (Phase 6 runs the effect); the job document's field
- * already exists for it.
+ * The promote phase spawns its landing child conversation-owned in GREEN's committed conversation (R-4.4's `runs`
+ * registry names it, so no inference is needed) and joins either a completed landing — minting `JobDoc.promotion` and
+ * settling `proved` — or a refused one, which parks `promote-unsatisfied`. The abort handler reads the child's settled
+ * `aborted` outcome and records `JobDoc.divergence` in the same terminal commit when the effect was `landed`/`unknown`
+ * (R-6.9). The engine runs the child's abort handler first (its result is durable before this one starts).
  *
- * The definition is a factory because RED, GREEN and PROVE are parameterized by the job backend (D23):
- * `createJobTask(redTask, greenTask, proveTask)` closes over the backend-bound phase tokens.
+ * The definition is a factory because RED, GREEN, PROVE and PROMOTE are parameterized by the job backend (D23):
+ * `createJobTask(redTask, greenTask, proveTask, promoteTask)` closes over the backend-bound phase tokens.
  */
 import { defineTask, type PhaseHandler, type Task, type TaskId } from "@earendil-works/pi-durable";
 import {
@@ -39,6 +42,7 @@ import {
 	isUncommittedPlan,
 	type ApprovedPlan,
 	type GateReceipt,
+	type JobDivergence,
 	type JobOutcome,
 	type PlanContent,
 	type PlanProveCheck,
@@ -50,7 +54,7 @@ import { joinPhase, joinPromote, spawnPhase, spawnPromote } from "./phase-runs.t
 import type { RedResult, RedTaskToken } from "./red.ts";
 import type { GreenResult, GreenTaskToken } from "./green.ts";
 import type { ProveResult, ProveTaskToken } from "./prove.ts";
-import { PromoteTask, type PromoteStubResult } from "./promote.ts";
+import type { PromoteAbortResult, PromoteResult, PromoteTaskToken } from "./promote.ts";
 
 /**
  * The job's frozen input: what `commitPlan` writes into the task at admission and the phases read forever after.
@@ -356,21 +360,53 @@ const promoteGate: JobHandler = async (task, runtime, context) => {
 	}, context);
 };
 
-/** PROMOTE: spawn the landing child and join it; a completed landing ends the job `proved`. */
-const promotePhase: JobHandler = async (task, runtime, context) => {
-	const { planId } = task.input;
-	const child = task.state.checkpoint.child;
-	if (child === undefined) {
-		await spawnPromote({ runtime, context, planId, child: PromoteTask, childInput: { planId } });
-		return;
-	}
-	await joinPromote<PromoteStubResult>({
-		runtime,
-		context,
-		planId,
-		child,
-	});
-};
+/** PROMOTE: spawn the landing child in GREEN's conversation and join it; only a completed landing ends the job
+ * `proved` and mints `JobDoc.promotion` (R-6.3). A refused landing parks `promote-unsatisfied`; any other fault parks
+ * `failed`, the join helper's default. */
+function promotePhase(promoteTask: PromoteTaskToken): JobHandler {
+	return async (task, runtime, context) => {
+		const { planId } = task.input;
+		const child = task.state.checkpoint.child;
+		if (child === undefined) {
+			const job = await readJob(runtime, context, planId);
+			// GREEN's committed run is the conversation the landing child is owned by (R-4.4); its env would resolve there.
+			const green = job?.runs.findLast(
+				(candidate) => candidate.phase === "green" && candidate.conversationId !== undefined,
+			);
+			if (green?.conversationId === undefined) {
+				throw new Error(`plan ${planId}: PROMOTE was reached without a committed GREEN conversation`);
+			}
+			const target = task.input.workspace?.target;
+			await spawnPromote({
+				runtime,
+				context,
+				planId,
+				child: promoteTask,
+				childInput: { planId, ...(target === undefined ? {} : { target }) },
+				conversationId: green.conversationId,
+			});
+			return;
+		}
+		await joinPromote<PromoteResult>({
+			runtime,
+			context,
+			planId,
+			child,
+			// A completed task that refused the landing is a human decision, not an infrastructure fault.
+			parkOn: (result) => (result.status === "unsatisfied" ? "promote-unsatisfied" : undefined),
+			record: (job, result, at) => {
+				if (result.status !== "landed") return;
+				job.promotion = {
+					branch: result.branch,
+					target: result.target,
+					tip: result.tip,
+					preEffectTip: result.preEffectTip,
+					at,
+				};
+			},
+		});
+	};
+}
 
 /** `needs-human`: route the park on the signal that woke it — an intervention or a retry. */
 const needsHuman: JobHandler = async (task, runtime, context) => {
@@ -381,21 +417,68 @@ const needsHuman: JobHandler = async (task, runtime, context) => {
  * The abort handler: one commit that records the outcome on the job and settles the task `aborted`.
  *
  * An abort handler runs in a fresh invocation after the abort mark, once the job's owned work has drained, and it may
- * not sleep or wait — so this is the only shape it can take.
+ * not sleep or wait — so this is the only shape it can take. The engine runs the promote child's own abort handler
+ * first (its settled `aborted` result is durable), so a `landed` or `unknown` effect is journaled as
+ * `JobDoc.divergence` in this same terminal commit (R-6.9); `not-landed` leaves none. A missing or still-live child
+ * simply means the job never reached the landing, which is a plain aborted settle.
  */
 const abortJob: JobHandler = async (task, runtime, context) => {
 	const { planId } = task.input;
+	const divergence = await observeAbortedPromotion(task, runtime, context);
 	await runtime.commit(async (tx) => {
 		const doc = await tx.doc(JobDoc, planId, { planId });
 		doc.outcome = "aborted";
+		if (divergence !== undefined) doc.divergence = divergence;
 		return { status: "terminal", outcome: { status: "aborted" } };
 	}, context);
 };
 
+/**
+ * The divergence an aborted promotion left, when the checkpoint's child is a terminal promote with `landed`/`unknown`.
+ *
+ * Every read is guarded: the child may be absent, still live, or fail to read, and none of those is a divergence to
+ * record — the abort still settles plainly.
+ */
+async function observeAbortedPromotion(
+	task: JobTaskRecord,
+	runtime: JobRuntime,
+	context: JobContext,
+): Promise<JobDivergence | undefined> {
+	const child = task.state.checkpoint.child;
+	if (child === undefined) return undefined;
+	let result: PromoteAbortResult | undefined;
+	try {
+		const record = await runtime.getTask(child, context);
+		const state = record?.state;
+		if (state?.status === "terminal" && state.outcome.status === "aborted") {
+			result = state.outcome.result as PromoteAbortResult | undefined;
+		}
+	} catch {
+		return undefined;
+	}
+	if (result === undefined) return undefined;
+	if (result.effectStatus !== "landed" && result.effectStatus !== "unknown") return undefined;
+	const verification = result.verification;
+	if (verification === undefined) return undefined;
+	return {
+		kind: verification.kind,
+		// `unknown` probes may carry no head; the record says so with an empty string rather than a guess.
+		targetHead: verification.targetHead ?? "",
+		...(verification.receiptTip === undefined ? {} : { receiptTip: verification.receiptTip }),
+		...(verification.sourceTip === undefined ? {} : { sourceTip: verification.sourceTip }),
+		at: runtime.now(),
+	};
+}
+
 export type JobTaskToken = Task<JobInput, JobCheckpoint, JobResult, object>;
 
-/** Build the supervisor for the backend-bound RED, GREEN and PROVE tasks (D23). */
-export function createJobTask(redTask: RedTaskToken, greenTask: GreenTaskToken, proveTask: ProveTaskToken): JobTaskToken {
+/** Build the supervisor for the backend-bound RED, GREEN, PROVE and PROMOTE tasks (D23). */
+export function createJobTask(
+	redTask: RedTaskToken,
+	greenTask: GreenTaskToken,
+	proveTask: ProveTaskToken,
+	promoteTask: PromoteTaskToken,
+): JobTaskToken {
 	return defineTask<JobInput, JobCheckpoint, JobResult>({
 		name: "espec.job",
 		version: 1,
@@ -409,7 +492,7 @@ export function createJobTask(redTask: RedTaskToken, greenTask: GreenTaskToken, 
 			green: async (task, runtime, context) => runPhase(task, runtime, context, "green", redTask, greenTask),
 			prove: async (task, runtime, context) => runPhase(task, runtime, context, "prove", redTask, greenTask, proveTask),
 			"promote-gate": promoteGate,
-			promote: promotePhase,
+			promote: promotePhase(promoteTask),
 			"needs-human": needsHuman,
 		},
 		abort: abortJob,

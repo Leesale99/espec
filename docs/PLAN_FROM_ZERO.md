@@ -272,7 +272,9 @@ the Z4 observer: read-only `backend.verify` probes that surface divergence as on
 auto-fix.
 
 **Files.**
-- `src/workflow/promote.ts` — real v1 body: effect key → `backend.land` → receipt; task-owned conversation; abort handler calls `backend.verify` and settles `{ effectStatus }` (the sandwich is workflow's, the git is composition's).
+- `src/workflow/promote.ts` — real v1 body: effect key → `backend.land` → receipt; conversation-owned in the GREEN
+  conversation, per DESIGN_FROM_ZERO.md §6 — engine-verified; abort handler calls `backend.verify` and settles
+  `{ effectStatus }` (the sandwich is workflow's, the git is composition's).
 - `src/composition/backend-git.ts` — grows `land` (apply both worktree diffs to the branch in `/spec`-then-`/src` order, merge to the target) and `verify` (read-only probes: `rev-parse`, `merge-base --is-ancestor`); the only git in the tree (D23).
 - `src/workflow/job.ts` — reads the joined promote outcome: a `landed`/`unknown` abort commits the divergence record with the job's terminal commit.
 - `src/state/job.ts` — the `JobDoc` type gains the optional divergence record beside the promotion receipt (the family itself is Phase 1's).

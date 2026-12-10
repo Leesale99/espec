@@ -15,12 +15,13 @@
  *
  * The fork point stays inside the phase task: `tx.createTask` names no conversation, so the phase decides whether its
  * attempt is fresh or a fork of its own previous conversation. `spawnPhase` is generic over the child's checkpoint, so a
- * phase persists its own attempt union (RED, GREEN and PROVE do) and PROMOTE keeps the stub union until Phase 6;
- * `childInput`
- * lets a phase carry the plan's frozen capture/workspace values into its child without re-reading a plan.
+ * phase persists its own attempt union (RED, GREEN and PROVE do) and PROMOTE keeps its single `run` checkpoint;
+ * `childInput` lets a phase carry the plan's frozen capture/workspace values into its child without re-reading a plan.
+ * `spawnPromote` alone creates a conversation-owned child, in GREEN's committed conversation, because that is where
+ * the landing must sit for the job's abort cascade to reach its own abort handler.
  */
 import { JobDoc, type JobDocValue, type JobPhase, type ParkReason, type PhaseRun } from "../state/index.ts";
-import type { Task, TaskId } from "@earendil-works/pi-durable";
+import type { ConversationId, Task, TaskId } from "@earendil-works/pi-durable";
 import { checkpointAt, parkForHuman } from "./needs-human.ts";
 import type { JobContext, JobResult, JobRuntime } from "./job.ts";
 
@@ -29,9 +30,6 @@ export type SpawnedPhase = PhaseRun["phase"];
 
 /** What a spawned phase task is given: the plan it works on and the attempt number it spends. */
 export type PhaseAttemptInput = { planId: string; attempt: number };
-
-/** The v1 stub checkpoint PROMOTE has until Phase 6: one immediately-terminal phase. */
-export type PhaseStubState = { phase: "run" };
 
 /** How a completed phase run is read: the phase it advances to, whether it still parks, and what that commit records. */
 export type PhaseJoin<CR> = {
@@ -47,7 +45,9 @@ export type PhaseJoin<CR> = {
  * The create-and-wait commit both spawn helpers use.
  *
  * `spend` runs inside the commit and returns the attempt number the child's input and its run share; `record` lands
- * the rest of the bookkeeping in that same commit, so a rerun sees one child, one attempt, and one run.
+ * the rest of the bookkeeping in that same commit, so a rerun sees one child, one attempt, and one run. `conversationId`
+ * selects conversation ownership (the landing child lives in GREEN's conversation, so the abort cascade reaches it
+ * through that conversation); without it the child is task-owned, as the phase attempts are.
  */
 async function startChild<CI, CS extends { phase: string }, CR>(input: {
 	runtime: JobRuntime;
@@ -57,14 +57,19 @@ async function startChild<CI, CS extends { phase: string }, CR>(input: {
 	child: Task<CI, CS, CR, object>;
 	childInput: (attempt: number) => CI;
 	spend: (job: JobDocValue) => number;
+	conversationId?: ConversationId;
 	record?: (job: JobDocValue, at: number, attempt: number) => void;
 }): Promise<void> {
 	await input.runtime.commit(async (tx) => {
 		const job = await tx.doc(JobDoc, input.planId, { planId: input.planId });
 		const attempt = input.spend(job);
-		const child = await tx.createTask(input.child, input.childInput(attempt), {
-			ownership: { kind: "task", taskId: input.runtime.taskId },
-		});
+		const child = await tx.createTask(
+			input.child,
+			input.childInput(attempt),
+			input.conversationId === undefined
+				? { ownership: { kind: "task", taskId: input.runtime.taskId } }
+				: { ownership: { kind: "conversation" }, conversationId: input.conversationId },
+		);
 		job.phase = input.phase;
 		input.record?.(job, input.runtime.now(), attempt);
 		return {
@@ -83,7 +88,7 @@ export async function spawnPhase<CI, CS extends { phase: string }, CR>(input: {
 	planId: string;
 	phase: SpawnedPhase;
 	child: Task<CI, CS, CR, object>;
-	/** Default: `{ planId, attempt }`, the stub phases' input. */
+	/** Default: `{ planId, attempt }`, the attempt-spending phases' input. */
 	childInput?: (attempt: number) => CI;
 }): Promise<void> {
 	const { planId, phase } = input;
@@ -105,13 +110,17 @@ export async function spawnPhase<CI, CS extends { phase: string }, CR>(input: {
 	});
 }
 
-/** Spawn the landing child and wait for it: no `PhaseRun` and no attempt, because the effect has its own receipt. */
+/** Spawn the landing child and wait for it: no `PhaseRun` and no attempt, because the effect has its own receipt.
+ * The child is conversation-owned in GREEN's conversation, so its abort handler is reached through the job's cascade
+ * and `runtime.env()` would resolve that phase workspace; never `background`, so no abort can skip it (rule 11). */
 export async function spawnPromote<CI, CS extends { phase: string }, CR>(input: {
 	runtime: JobRuntime;
 	context: JobContext;
 	planId: string;
 	child: Task<CI, CS, CR, object>;
 	childInput: CI;
+	/** GREEN's committed conversation, from `JobDoc.runs`; the landing child is conversation-owned there. */
+	conversationId: ConversationId;
 }): Promise<void> {
 	await startChild({
 		runtime: input.runtime,
@@ -121,6 +130,7 @@ export async function spawnPromote<CI, CS extends { phase: string }, CR>(input: 
 		child: input.child,
 		childInput: () => input.childInput,
 		spend: () => 0,
+		conversationId: input.conversationId,
 	});
 }
 
@@ -176,12 +186,15 @@ export async function joinPhase<CR>(input: {
 	}, input.context);
 }
 
-/** Join the landing child: a completed run ends the job `proved`, anything else parks it for a human. */
+/** Join the landing child: a completed run ends the job `proved`, a refused landing parks it, anything else parks
+ * `failed` — the distinction the backend's typed `JobLandingRefused` makes possible. */
 export async function joinPromote<CR>(input: {
 	runtime: JobRuntime;
 	context: JobContext;
 	planId: string;
 	child: TaskId;
+	/** A park reason a *completed* run still yields (a refused landing), when the phase has one. */
+	parkOn?: (result: CR) => ParkReason | undefined;
 	record?: (job: JobDocValue, result: CR, at: number) => void;
 }): Promise<void> {
 	const [outcome] = await input.runtime.outcomes([input.child], input.context);
@@ -195,13 +208,25 @@ export async function joinPromote<CR>(input: {
 		});
 		return;
 	}
+	const result = outcome.result as CR;
+	const reason = input.parkOn?.(result);
+	if (reason !== undefined) {
+		await parkForHuman({
+			runtime: input.runtime,
+			context: input.context,
+			planId: input.planId,
+			from: "promote",
+			reason,
+		});
+		return;
+	}
 	const at = input.runtime.now();
-	const result: JobResult = { planId: input.planId, outcome: "proved", at };
+	const jobResult: JobResult = { planId: input.planId, outcome: "proved", at };
 	await input.runtime.commit(async (tx) => {
 		const job = await tx.doc(JobDoc, input.planId, { planId: input.planId });
-		input.record?.(job, outcome.result as CR, at);
+		input.record?.(job, result, at);
 		job.outcome = "proved";
-		return { status: "terminal", outcome: { status: "completed", result } };
+		return { status: "terminal", outcome: { status: "completed", result: jobResult } };
 	}, input.context);
 }
 

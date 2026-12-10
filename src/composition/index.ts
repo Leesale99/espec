@@ -10,7 +10,8 @@
  * zone touches storage or `Harness.open`. Consumers: the host entry point, the ui projections, and the guard
  * suite.
  *
- * Until Phase 7 the verbs do not exist; the host job backend is this barrel's first export, so the registry and env
- * callback can be assembled without reaching into composition internals.
+ * Until Phase 7 the verbs do not exist; the host job backend and the reconciliation observer are this barrel's first
+ * exports, so the registry and env callback can be assembled without reaching into composition internals.
  */
 export { InvalidPlanId, createHostBackend, type HostBackendOptions } from "./backend-git.ts";
+export { reconcile, type ReconcileContext, type ReconcileOptions } from "./reconcile.ts";

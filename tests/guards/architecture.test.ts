@@ -5,8 +5,9 @@
  * ownership assertions that land with the first code to cross each boundary: rule 1 (tasks defined only in
  * `workflow/`, `espec.` names, `version` + `migrate`), rule 2 (the `JobDoc` and `ProofDoc` writers), rule 3 (external
  * verification commands only under `workflow/checks/`, plus the two sanctioned sites), rule 4 (tools/sections/hooks only
- * in `context/`), rule 9 (`signals:` only in the park helpers and the sanctioned phase answer sleep, and no `until`
- * anywhere in `src/`), and rule 11 (`background: true` nowhere in `src/`).
+ * in `context/`), rule 6 (git only behind the job backend; `composition/reconcile.ts` reads through `backend.verify` and
+ * is the sole `ReconciliationEvent` writer), rule 9 (`signals:` only in the park helpers and the sanctioned phase answer
+ * sleep, and no `until` anywhere in `src/`), and rule 11 (`background: true` nowhere in `src/`).
  * Why: the contract's import direction and sole-writer rules decay silently under ordinary edits, so a boundary needs an
  * assertion that fails on violation instead of a convention a reviewer must remember. Each rule below is one
  * `node:test` case named after its rule and subject, so a red run names the broken boundary. Phase 9 completes the suite
@@ -124,8 +125,9 @@ const UNTIL = /\buntil\s*:|\bsleepUntil\s*\(/;
 
 /**
  * The files allowed to mention the `JobDoc` family: its definition, its re-export, the supervisor's writers, and the
- * phase sections. `context/sections.ts` only *reads* `JobDoc` through the `DocumentReader` in a render; rule 2 constrains
- * writers, so the mention allowlist names the one sanctioned reader outside the workflow zone.
+ * sanctioned readers. `context/sections.ts` only *reads* `JobDoc` through the `DocumentReader` in a render, and
+ * `composition/reconcile.ts` only reads it with `harness.snapshot()` to reconcile promotion receipts and divergence;
+ * rule 2 constrains writers, so the mention allowlist names the readers outside the workflow zone.
  */
 const JOB_DOC_FILES = new Set([
 	"state/job.ts",
@@ -134,6 +136,7 @@ const JOB_DOC_FILES = new Set([
 	"workflow/needs-human.ts",
 	"workflow/phase-runs.ts",
 	"context/sections.ts",
+	"composition/reconcile.ts",
 ]);
 
 /**
@@ -156,6 +159,16 @@ const PROOF_DOC_FILES = new Set([
 
 /** The two self-verification executors outside `workflow/checks/` that AGENTS.md sanctions (rule 3/4). */
 const EXECUTION_EXCEPTIONS = new Set(["context/run-tests.ts", "composition/backend-git.ts"]);
+
+/**
+ * The files allowed to mention the `ReconciliationEvent` entry: its definition and re-export, and its sole writer. The
+ * abort handler records the same verdict shape on `JobDoc.divergence`, never an entry, so it is not on this list.
+ */
+const RECONCILIATION_EVENT_FILES = new Set([
+	"state/entries.ts",
+	"state/index.ts",
+	"composition/reconcile.ts",
+]);
 
 /** The files that invoke an external command or process, by the narrow proxy `EXECUTION` describes. */
 function executionOffenders(sources: readonly Source[]): string[] {
@@ -250,7 +263,7 @@ test("rule 2 (JobDoc): the family is mentioned only by its definition and the su
 	assert.deepEqual(
 		outside,
 		[],
-		`JobDoc is written only by workflow/job.ts, workflow/phase-runs.ts and workflow/needs-human.ts; context/sections.ts may read it:\n${outside.join("\n")}`,
+		`JobDoc is written only by workflow/job.ts, workflow/phase-runs.ts and workflow/needs-human.ts; context/sections.ts and composition/reconcile.ts may read it:\n${outside.join("\n")}`,
 	);
 
 	// Proxies stop here: an alias (`const job = …; job.park = …`) is not detected, and Phase 9's AST pass owns it.
@@ -315,6 +328,41 @@ test("rule 3: external verification commands execute only in workflow/checks/ an
 			`the sanctioned executor ${rel} still runs its command`,
 		);
 	}
+});
+
+test("rule 6: git's probes live only in the job backend; reconcile reads through backend.verify and is the sole ReconciliationEvent writer", () => {
+	const all = sourcesDeep(SRC, "");
+	const reconcile = all.find((source) => source.rel === "composition/reconcile.ts");
+	assert.ok(reconcile !== undefined, "the reconciliation observer exists");
+
+	// The observer reaches git only through the port: no executor token, no backend-git import, no node builtin import.
+	assert.equal(
+		EXECUTION.test(codeOf(reconcile.text)),
+		false,
+		"reconcile.ts runs no command: its probes are the JobBackend's read-only verify",
+	);
+	assert.match(codeOf(reconcile.text), /\.verify\s*\(/, "reconcile.ts probes through `backend.verify`");
+	assert.deepEqual(
+		importSpecifiers(reconcile.text).filter(
+			(specifier) => specifier !== "@earendil-works/pi-durable" && specifier !== "../state/index.ts",
+		),
+		[],
+		"reconcile.ts imports only pi-durable's root and the state barrel (the port), never backend-git or a node executor",
+	);
+
+	const mentioning = all
+		.filter((source) => /\bReconciliationEvent\b/.test(codeOf(source.text)))
+		.map((source) => source.rel);
+	const outside = mentioning.filter((rel) => !RECONCILIATION_EVENT_FILES.has(rel));
+	assert.deepEqual(
+		outside,
+		[],
+		`ReconciliationEvent is written only by composition/reconcile.ts (state/entries.ts defines it):\n${outside.join("\n")}`,
+	);
+	assert.ok(mentioning.includes("composition/reconcile.ts"), "the observer still writes the entry");
+
+	// Proxies stop here: a dynamically built specifier or an executor hidden behind an alias is invisible to this scan,
+	// and Phase 9's AST pass owns the import allowlist; review owns the rest.
 });
 
 test("rule 9: only the park helpers and the sanctioned phase answer sleep commit `signals`", () => {

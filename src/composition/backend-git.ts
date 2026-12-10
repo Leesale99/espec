@@ -1,27 +1,17 @@
 /**
  * The host job backend — git worktrees and a path-scoped environment — the only file in the tree that invokes git.
  *
- * What: `createHostBackend({ repository, worktrees?, base? })` implements the `JobBackend` port for the `host` tier:
- * `prepareJob` creates the job's feature branch and three detached worktrees at one base commit (`spec`, `src`,
- * `union`) idempotently, reattaching by name and failing closed on a content mismatch, and re-applies the union overlay
- * (`base` then RED's `/spec` working tree then GREEN's `/src` working tree, both including untracked files and
- * deletions); `envFor` returns a `NodeExecutionEnv` rooted at the reference whose write operations are confined to that
- * directory (T0, D13), resolving symlinks so a planted link cannot redirect a write out of scope. A planId's shape is
- * checked before it becomes a worktree path or a git ref. `land`/`verify` are declared by the complete port but fail
- * closed until Phase 6 fills the effect and its probe; `close` removes a worktree by reference.
- * Why: D23 makes one backend per job own provisioning, environment resolution, landing and teardown, so the workflow
- * never sees git. Keeping every `git` invocation here is what lets the guards assert "git appears only in
- * `composition/backend-git.ts`" and what makes the sandbox tiers a drop-in behind the same port later. The worktrees are
- * detached because git refuses two worktrees on one branch; the feature branch exists for PROTECT/PROMOTE to land. The
- * union overlay is recomputed on every `prepareJob` call: it resets the union checkout to the base commit and then
- * copies each worktree's changed paths in `spec`-then-`src` order, so PROVE always verifies exactly what the landing
- * will produce (a worktree's uncommitted writes are the only changes a phase makes, and a bare `git diff HEAD` would
- * miss the untracked files GREEN creates). Recomputation keeps the reattach path honest — RED's early call sees empty
- * diffs, which is harmless.
- * Every git invocation runs with `gitEnvironment()`, so no ambient `GIT_DIR`/`GIT_WORK_TREE` can redirect the backend.
- * Depends on: node's `child_process`/`fs`/`path`, pi-durable's `NodeExecutionEnv` and env result types, the state
- * barrel's backend port, and `jobBranch(planId)`. Consumers: the composition env callback and task registry (Phase 7),
- * the RED slice's host-backend tests, and Phase 6's PROMOTE/reconcile work.
+ * What: `createHostBackend({ repository, worktrees?, base? })` implements the `JobBackend` port for `host`. `prepareJob`
+ * creates the feature branch and three detached worktrees at one base (`spec`, `src`, `union`) idempotently, and
+ * recomputes the union view as `base ∘ /spec ∘ /src` so PROVE verifies exactly what the landing will produce; `envFor`
+ * scopes a `NodeExecutionEnv` to the reference's directory (T0, D13), resolving symlinks; `land` applies the two diffs
+ * in that same order then merges into the target, refusing a moved target; `verify` classifies read-only; `close`
+ * removes a worktree.
+ * Why: D23 gives one backend per job every external effect except checks, so the workflow never sees git and the
+ * sandbox tiers stay drop-ins. Keeping every `git` invocation here is what the guard asserts. Worktrees are detached
+ * because git refuses two on one branch, and the overlay is recomputed so reattach stays honest.
+ * Depends on: node `child_process`/`fs`/`path`, pi-durable's env types, the state barrel, and `jobBranch`.
+ * Consumers: composition (Phase 7) and the RED/PROVE/PROMOTE suites.
  */
 import { execFile as execFileCallback } from "node:child_process";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
@@ -32,6 +22,7 @@ import { err, FileError, type ExecutionEnv } from "@earendil-works/pi-durable/en
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import {
 	jobBranch,
+	JobLandingRefused,
 	type JobBackend,
 	type JobExecutionEnv,
 	type JobLandInput,
@@ -166,6 +157,37 @@ async function worktreeChanges(worktree: string, base: string): Promise<Worktree
 	return changes;
 }
 
+/** Whether `ancestor` is reachable from `descendant`; exit 1 is the ordinary "no", every other failure is a probe error. */
+async function isAncestor(cwd: string, ancestor: string, descendant: string): Promise<boolean> {
+	try {
+		await execFile("git", ["merge-base", "--is-ancestor", ancestor, descendant], {
+			cwd,
+			maxBuffer: 16 * 1024 * 1024,
+			env: gitEnvironment(),
+		});
+		return true;
+	} catch (error) {
+		if ((error as { code?: number }).code === 1) return false;
+		const message = error instanceof Error ? error.message : String(error);
+		throw new Error(`git merge-base --is-ancestor ${ancestor} ${descendant} failed in ${cwd}: ${message}`);
+	}
+}
+
+/** The working-tree path a `SandboxRef` names; another kind is a contract violation the host cannot land. */
+function worktreePath(ref: SandboxRef): string {
+	if (ref.kind !== "worktree") {
+		throw new Error(`the host backend lands only host worktrees, not a ${ref.kind} reference`);
+	}
+	return ref.path;
+}
+
+/** Remove a worktree the backend owns, whether git still registers it or a previous crash left only the directory. */
+async function removeWorktree(repository: string, path: string): Promise<void> {
+	const registered = await registeredWorktrees(repository);
+	if (registered.has(resolve(path))) await git(repository, ["worktree", "remove", "--force", path]);
+	await rm(path, { recursive: true, force: true });
+}
+
 /** Reset the union checkout to the base commit so the overlay is recomputed, never accumulated. */
 async function resetUnion(union: string, base: string): Promise<void> {
 	await git(union, ["reset", "--hard", base]);
@@ -214,13 +236,7 @@ function absolute(root: string, path: string): string {
 	return resolve(isAbsolute(path) ? path : join(root, path));
 }
 
-/**
- * `path` resolved through every symlink that exists on the way, or `undefined` when it cannot be resolved safely.
- *
- * A write target usually does not exist yet, so this realpaths the deepest existing ancestor and re-appends the
- * missing components. An existing path that does not realpath is a dangling symlink (or something unreadable): node's
- * `fs` would create or follow its target, so the answer is `undefined`, never "treat it as absent".
- */
+/** `path` resolved through every existing symlink, or `undefined` when it cannot be resolved safely (a dangling link). */
 function resolvedPath(root: string, path: string): string | undefined {
 	let current = absolute(root, path);
 	const missing: string[] = [];
@@ -245,14 +261,7 @@ function resolvedPath(root: string, path: string): string | undefined {
 	}
 }
 
-/**
- * Whether a write to `path` stays inside `root` once symlinks are resolved: the real T0 test (D13).
- *
- * A lexical check is not enough: node's `fs.writeFile` follows symlinks, so a link planted in the base repository
- * content (`reports -> /etc`) would redirect a write outside the declared scope. Resolving the target through the
- * filesystem and re-checking containment refuses a symlink out of the worktree exactly as a literal `../` is refused,
- * and a dangling link is refused too, since following it would create a file outside the scope.
- */
+/** Whether a write to `path` stays inside `root` once symlinks are resolved: the real T0 test (D13). */
 function writableWithin(root: string, path: string): boolean {
 	const resolved = resolvedPath(root, path);
 	return resolved !== undefined && contains(root, resolved);
@@ -264,16 +273,9 @@ function denied(path: string, root: string): Promise<ReturnType<typeof err<never
 }
 
 /**
- * Confine an environment's path mutations to `root` (T0 path scoping, D13).
- *
- * Reads stay freely available (the CLI needs to inspect the job), while every operation that can create, change,
- * rename, or remove a path is checked first and fails with `permission_denied` outside the declared scope, following
- * symlinks before deciding. Shell execution keeps the environment's `cwd`; a backend that mounts a real sandbox replaces
- * this wrapper entirely.
- *
- * The exec trust boundary: a scoped `exec` is scoped by cwd, not by path. The capture command is human-committed plan
- * content, so its reach is the plan author's trust rather than a T0 gap — T0 scopes tool *writes*, which this wrapper
- * owns.
+ * Confine an environment's path mutations to `root` (T0, D13): reads stay free, every create/change/remove is checked
+ * (after symlink resolution) and fails `permission_denied` outside the scope. A real sandbox replaces this wrapper.
+ * `exec` is scoped by cwd, not path: the capture command is human-committed plan content (the plan author's trust).
  */
 function scopedEnv(base: ExecutionEnv, root: string): ExecutionEnv {
 	const overrides: Partial<ExecutionEnv> = {
@@ -391,12 +393,96 @@ class HostBackend implements JobBackend {
 		return scopedEnv(new NodeExecutionEnv({ cwd: root }), root);
 	}
 
-	async land(_input: JobLandInput): Promise<JobLandResult> {
-		throw new Error("the host backend's land arrives in Phase 6; the port is complete but the effect is not");
+	/**
+	 * Apply RED's `/spec` diff then GREEN's `/src` diff to the feature branch, then merge it into the target (R-6.11):
+	 * the union view's order, so the merged tree is exactly what PROVE verified. The branch advances through a
+	 * short-lived worktree (it is checked out nowhere else); an empty overlay commits nothing, so a resume after a crash
+	 * between the branch commit and the merge is idempotent, and `--no-ff` records exactly one merge commit.
+	 * R-6.2: a moved target or a checkout not on the declared target is refused before any write, never force-merged.
+	 */
+	async land(input: JobLandInput): Promise<JobLandResult> {
+		const planId = checkedPlanId(input.planId);
+		const repository = this.#repository;
+		const { branch, target } = input;
+		const preEffectTip = await this.#readCommit(repository, target, planId, target);
+		const head = await git(repository, ["symbolic-ref", "--short", "-q", "HEAD"]).catch(() => "");
+		if (head !== target) {
+			throw new JobLandingRefused(
+				planId,
+				target,
+				`the repository checkout is on ${JSON.stringify(head)}, not the declared target ${target}`,
+			);
+		}
+		const branchTip = await this.#readCommit(repository, branch, planId, branch);
+		if (!(await isAncestor(repository, preEffectTip, branchTip))) {
+			throw new JobLandingRefused(
+				planId,
+				target,
+				`the target moved to ${preEffectTip}, which does not contain the job's base ${branchTip}`,
+			);
+		}
+		const specPath = worktreePath(input.spec);
+		const srcPath = worktreePath(input.src);
+		const base = await git(specPath, ["rev-parse", "HEAD"]);
+		const landing = join(this.#worktrees, planId, "landing");
+		await removeWorktree(repository, landing);
+		await git(repository, ["worktree", "add", landing, branch]);
+		try {
+			await git(landing, ["reset", "--hard", branchTip]);
+			await git(landing, ["clean", "-fdxq"]);
+			await overlayWorktree(landing, specPath, base);
+			await overlayWorktree(landing, srcPath, base);
+			await git(landing, ["add", "-A"]);
+			const staged = await git(landing, ["status", "--porcelain"]);
+			if (staged.length > 0) await git(landing, ["commit", "-m", `espec: land ${planId}`]); // no-op overlay: keep the branch tip
+		} finally {
+			// Best effort: a failed cleanup must not hide the overlay's own error, and the next run removes a leftover.
+			await removeWorktree(repository, landing).catch(() => undefined);
+		}
+		try {
+			await git(repository, ["merge", "--no-ff", "--no-edit", branch]);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			throw new JobLandingRefused(planId, target, `the merge of ${branch} into ${target} was not clean: ${message}`);
+		}
+		const tip = await git(repository, ["rev-parse", "HEAD"]);
+		return { branch, target, tip, preEffectTip };
 	}
 
-	async verify(_input: JobVerifyInput): Promise<JobVerifyResult> {
-		throw new Error("the host backend's verify arrives in Phase 6; the port is complete but the probe is not");
+	/**
+	 * Read-only verification (R-6.5): with a receipt tip, `consistent` when the target is or descends from it and
+	 * `target-diverged` otherwise; without one, `landed-unreceipted` when the source tip is reachable from the target
+	 * and `unknown` when it is not. A probe failure is `unknown`, never a guess; nothing here writes.
+	 */
+	async verify(input: JobVerifyInput): Promise<JobVerifyResult> {
+		const repository = this.#repository;
+		checkedPlanId(input.planId);
+		try {
+			const targetHead = await git(repository, ["rev-parse", "--verify", `${input.target}^{commit}`]);
+			const sourceTip = await git(repository, ["rev-parse", "--verify", `${input.branch}^{commit}`]);
+			if (input.receiptTip !== undefined) {
+				const consistent =
+					input.receiptTip === targetHead || (await isAncestor(repository, input.receiptTip, targetHead));
+				return {
+					kind: consistent ? "consistent" : "target-diverged",
+					targetHead,
+					receiptTip: input.receiptTip,
+					sourceTip,
+				};
+			}
+			const landed = sourceTip === targetHead || (await isAncestor(repository, sourceTip, targetHead));
+			return { kind: landed ? "landed-unreceipted" : "unknown", targetHead, sourceTip };
+		} catch {
+			return { kind: "unknown" };
+		}
+	}
+	/** Resolve one branch or commit to its sha, or refuse the landing with the port's typed error. */
+	async #readCommit(repository: string, ref: string, planId: string, target: string): Promise<string> {
+		try {
+			return await git(repository, ["rev-parse", "--verify", `${ref}^{commit}`]);
+		} catch {
+			throw new JobLandingRefused(planId, target, `cannot resolve ${ref}`);
+		}
 	}
 
 	async close(ref: SandboxRef): Promise<void> {

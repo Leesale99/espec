@@ -354,7 +354,11 @@ test("the happy path advances receipt by receipt and settles the job proved", as
 		assert.deepEqual(job.gates.promote, { key: planSignalKey(PLAN_ID), entry: 1, at: clock.now() });
 		assert.equal(job.proof?.verdict, "passed", "the joined proof receipt records the stub's verdict");
 		assert.equal(job.proof?.doc, "espec.proof");
-		assert.equal(job.promotion, undefined, "a stub landing mints no promotion receipt");
+		// PROMOTE is real from Phase 6: the fake backend's no-op landing still mints the receipt the supervisor joined.
+		assert.equal(job.promotion?.target, "main");
+		assert.equal(job.promotion?.preEffectTip, "0".repeat(40));
+		assert.equal(job.promotion?.tip, "1".repeat(40));
+		assert.equal(job.promotion?.at, clock.now());
 	} finally {
 		await close();
 	}

@@ -3,8 +3,9 @@
  *
  * Why: the durable-mechanics suites drive RED's conversation, prompt, capture child and retry without caring which
  * workspace tier produced them; a fake backend keeps those tests about the engine instead of about worktrees, while the
- * RED slice's host-backend test uses `composition/backend-git.ts` for the real thing. `land`/`verify` fail closed just as
- * the host backend's Phase-3 stubs do, so a test cannot accidentally depend on a landing that does not exist yet.
+ * RED slice's host-backend test uses `composition/backend-git.ts` for the real thing. The landing and its probe are an
+ * in-memory no-op pair: they let the loop reach its terminal `proved` outcome without touching git, and the PROMOTE
+ * suite uses the host backend whenever a real merge is the thing under test.
  * Depends on node's `fs`/`os`/`path`, pi-durable's `NodeExecutionEnv`, and the state barrel's `JobBackend` port. Used by:
  * `tests/helpers/plan.ts` (the default registry backend) and the phase suites that do not need real worktrees; the PROVE
  * and PROMOTE suites use the host backend for the real ones.
@@ -38,6 +39,9 @@ export type TestBackend = JobBackend & {
 export function testBackend(): TestBackend {
 	const root = mkdtempSync(join(tmpdir(), "espec-fake-backend-"));
 	const jobs = new Map<string, JobWorkspace>();
+	// The in-memory landing: the base commit before the effect and a synthetic tip after it, so a rerun's probe can say
+	// "landed" without git. Nothing here is a real merge; the PROMOTE suite is the one that proves the git path.
+	const landings = new Map<string, { preEffectTip: string; tip: string }>();
 
 	function prepareJob(input: JobPrepareInput): Promise<JobWorkspace> {
 		const existing = jobs.get(input.planId);
@@ -66,10 +70,28 @@ export function testBackend(): TestBackend {
 			if (ref.kind === "sandbox") return undefined;
 			return new NodeExecutionEnv({ cwd: ref.path });
 		},
-		land: (_input: JobLandInput): Promise<JobLandResult> =>
-			Promise.reject(new Error("the fake backend never lands; Phase 6 owns the effect")),
-		verify: (_input: JobVerifyInput): Promise<JobVerifyResult> =>
-			Promise.reject(new Error("the fake backend never verifies; Phase 6 owns the probe")),
+		land: (input: JobLandInput): Promise<JobLandResult> => {
+			const workspace = jobs.get(input.planId);
+			const preEffectTip = workspace?.base ?? "0".repeat(40);
+			const tip = "1".repeat(40);
+			landings.set(input.planId, { preEffectTip, tip });
+			return Promise.resolve({ branch: input.branch, target: input.target, tip, preEffectTip });
+		},
+		verify: (input: JobVerifyInput): Promise<JobVerifyResult> => {
+			const base = jobs.get(input.planId)?.base ?? "0".repeat(40);
+			const landing = landings.get(input.planId);
+			const targetHead = landing?.tip ?? base;
+			const sourceTip = landing?.tip ?? base;
+			if (input.receiptTip !== undefined) {
+				return Promise.resolve({
+					kind: input.receiptTip === targetHead ? "consistent" : "target-diverged",
+					targetHead,
+					receiptTip: input.receiptTip,
+					sourceTip,
+				});
+			}
+			return Promise.resolve({ kind: "landed-unreceipted", targetHead, sourceTip });
+		},
 		close: (_ref: SandboxRef): Promise<void> => Promise.resolve(),
 		rootFor: (planId: string) => join(root, planId),
 		dispose: () => rmSync(root, { recursive: true, force: true }),

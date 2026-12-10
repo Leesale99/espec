@@ -16,6 +16,7 @@
  * guard suite, and UI watchers.
  */
 import { defineDocFamily, type ConversationId } from "@earendil-works/pi-durable";
+import type { ReconciliationKind } from "./entries.ts";
 import type { PlanContent } from "./plan.ts";
 import type { ProofVerdict } from "./proof.ts";
 import type { RetryScope } from "./signals.ts";
@@ -135,6 +136,28 @@ export type PromoteReceipt = {
   at: number;
 };
 
+/**
+ * The divergence an aborted promotion left behind, in the `ReconciliationEvent` verdict shape (Z4).
+ *
+ * Why: an abort after the merge but before the promotion receipt is a real external effect with no proof, so the job
+ * records the read-only verdict it observed in the same commit that settles it aborted. The field is optional because
+ * only a `landed` or `unknown` abort mints one; a `not-landed` abort leaves no divergence. `targetHead` may be the
+ * empty string when the probes failed (`unknown`): the record then says "the target could not be read", which is
+ * exactly the honest verdict, never a guess.
+ */
+export type JobDivergence = {
+  /** The reconciliation verdict the abort's read-only probes produced. */
+  kind: ReconciliationKind;
+  /** The target branch's head the abort observed, or `""` when the probes could not read it. */
+  targetHead: string;
+  /** The tip a completed promotion receipt named, when one exists (an aborted promote has none). */
+  receiptTip?: string;
+  /** The tip of the source branch the abort observed, when it could read it. */
+  sourceTip?: string;
+  /** When the aborted settle committed (engine clock). */
+  at: number;
+};
+
 /** One phase conversation run: the conversation/requestId registry of D1. */
 export type PhaseRun = {
   phase: "red" | "green" | "prove";
@@ -166,6 +189,8 @@ export type JobDocValue = {
   proof?: ProofReceipt;
   /** The PROMOTE receipt the supervisor joined; absent until the effect has committed its outcome. */
   promotion?: PromoteReceipt;
+  /** The divergence an aborted promotion left; written only when a `landed`/`unknown` abort settled the job. */
+  divergence?: JobDivergence;
   outcome: JobOutcome | null;
 };
 

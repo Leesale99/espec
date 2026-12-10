@@ -30,6 +30,7 @@ export {
   type ApprovedPlan,
   type GateReceipt,
   type GateReceipts,
+  type JobDivergence,
   type JobDocValue,
   type JobOutcome,
   type JobPhase,
@@ -88,6 +89,7 @@ export {
   type ToolAuditData,
 } from "./entries.ts";
 export {
+  JobLandingRefused,
   type JobBackend,
   type JobExecutionEnv,
   type JobLandInput,

@@ -148,7 +148,7 @@ export async function commitPlan(input: CommitPlanInput): Promise<{ jobTaskId: T
 		doc.jobTaskId = created;
 		doc.createdAt = at;
 		doc.amendedAt = at;
-		await tx.appendEntry(PlanEvent, input.root.id, { planId: input.planId, event: "committed", at });
+		await tx.appendEntry(PlanEvent, input.root.id, { data: { planId: input.planId, event: "committed", at } });
 		return created;
 	}, BACKGROUND_CONTEXT);
 	return { jobTaskId };
