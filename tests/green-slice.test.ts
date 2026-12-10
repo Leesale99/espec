@@ -10,8 +10,8 @@
  * job with reason `budget`, and a successful attempt advances to PROVE with GREEN's conversation and `requestId`
  * recorded in `JobDoc.runs`.
  *
- * Depends on: `tests/helpers/harness.ts`, `graph.ts`, `clock.ts`, `faux.ts`, `tool.ts`, `backend.ts`, `plan.ts`, and the
- * state/workflow/context barrels. The fake backend keeps these cases about the engine; the GREEN workspace and the
+ * Depends on: `tests/helpers/harness.ts`, `graph.ts`, `clock.ts`, `faux.ts`, `tool.ts`, `backend.ts`, `plan.ts`, the
+ * composition digest, and the state/workflow/context barrels. The fake backend keeps these cases about the engine; the GREEN workspace and the
  * frozen-plan barrier are test-local wrappers around it, not a second backend.
  */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -36,6 +36,7 @@ import {
 	type JobBackend,
 	type PlanContent,
 } from "../src/state/index.ts";
+import { planDigest } from "../src/composition/plan-digest.ts";
 import { testBackend } from "./helpers/backend.ts";
 import { createClock } from "./helpers/clock.ts";
 import { FAUX_MODEL, fauxModel } from "./helpers/faux.ts";
@@ -102,6 +103,8 @@ async function amendPlan(session: Session, plan: PlanContent): Promise<void> {
 	await session.root.commit(async (tx) => {
 		const doc = await tx.doc(PlanDoc, PLAN_ID, plan);
 		doc.plan = plan;
+		// The digest travels with the content it hashes, so a later freeze names these exact bytes.
+		doc.planDigest = planDigest(plan);
 		doc.amendedAt = session.clock.now();
 	}, BACKGROUND_CONTEXT);
 }
@@ -193,8 +196,8 @@ test("an amendment after the spec gate cannot change GREEN's frozen instructions
 		await parkedIn(session.harness, session.jobTaskId, "promote-gate");
 		const job = await jobDoc(session);
 		assert.equal(job?.approvedPlan?.plan.summary, CAPTURE_FAILS.summary, "the spec gate froze the pre-amendment plan");
-		assert.equal(job?.approvedPlan?.planDigest, DIGEST, "the frozen receipt carries the approving signal's digest");
-		assert.equal(job?.gates.spec?.approvedPlan?.planDigest, DIGEST, "the gate receipt names the same freeze");
+		assert.equal(job?.approvedPlan?.planDigest, planDigest(CAPTURE_FAILS), "the frozen receipt names the frozen bytes");
+		assert.equal(job?.gates.spec?.approvedPlan?.planDigest, planDigest(CAPTURE_FAILS), "the gate receipt names the same freeze");
 
 		const run = job?.runs.findLast((candidate) => candidate.phase === "green");
 		assert.ok(run?.conversationId !== undefined, "the supervisor recorded GREEN's conversation");

@@ -106,6 +106,15 @@ export const PlanSeedValidator = compile(PlanSeed);
 /** One plan member, keyed by planId. */
 export type PlanDocValue = {
   plan: PlanContent;
+  /**
+   * The sha-256 of `plan`, written by the same commit that wrote the content.
+   *
+   * Why it travels on the document: composition owns the one digest implementation (rule 3) and the workflow zone may
+   * not hash, but the spec gate must record a digest of the bytes it froze. Carrying the digest beside the content makes
+   * `PlanDoc.planDigest` the digest of `PlanDoc.plan` for every committed member, so a freeze that read the document
+   * names exactly the content it stored — even when an amendment landed between the approval and the freeze.
+   */
+  planDigest: string;
   /** The supervisor task admitted with this plan; the signal index for every plan gate. */
   jobTaskId: TaskId;
   createdAt: number;
@@ -148,7 +157,7 @@ export const PlanDoc = defineDocFamily<PlanDocValue, PlanContent>({
   version: 1,
   scope: "session",
   family: true,
-  initial: (plan) => ({ plan, jobTaskId: UNSTAMPED_JOB_TASK, createdAt: 0, amendedAt: 0 }),
+  initial: (plan) => ({ plan, planDigest: "", jobTaskId: UNSTAMPED_JOB_TASK, createdAt: 0, amendedAt: 0 }),
   // Plans change rarely; a full base every 64 deltas keeps replay bounded without extra writes.
   checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 64,
 });

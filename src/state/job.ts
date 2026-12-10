@@ -62,7 +62,7 @@ export type GateReceipt = {
  */
 export type ApprovedPlan = {
   plan: PlanContent;
-  /** Digest of `plan` as frozen; matches the `SpecApproval.planDigest` that approved it. */
+  /** Digest of `plan` as frozen, as the `PlanDoc` commit that wrote these bytes recorded it. */
   planDigest: string;
   /** When the freeze committed (engine clock). */
   frozenAt: number;

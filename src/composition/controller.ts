@@ -265,6 +265,8 @@ export function createController(options: ControllerOptions): Controller {
 				});
 				const doc = await tx.doc(PlanDoc, planId, plan);
 				doc.plan = plan;
+				// The digest is written with the content it hashes, so a freeze that reads this member names these bytes.
+				doc.planDigest = planDigest(plan);
 				doc.jobTaskId = created;
 				doc.createdAt = at;
 				doc.amendedAt = at;
@@ -296,6 +298,8 @@ export function createController(options: ControllerOptions): Controller {
 			await root.commit(async (tx) => {
 				const doc = await tx.doc(PlanDoc, planId, plan);
 				doc.plan = plan;
+				// Same commit, same bytes: an amendment restamps the digest beside the content the freeze will read.
+				doc.planDigest = planDigest(plan);
 				doc.amendedAt = at;
 				await tx.appendEntry(PlanEvent, root.id, { data: { planId, event: "amended", at } });
 				await journal(tx, root.id, {

@@ -191,9 +191,12 @@ const specGate: JobHandler = async (task, runtime, context) => {
 			throw new Error(`plan ${planId}: the spec gate approved a plan that was never committed`);
 		}
 		// The draft is a transaction-scoped proxy; the job document stores a plain JSON copy of the committed plan.
+		// The digest comes from the document's own `planDigest`, written by the verb in the same commit as this content:
+		// the approval signal's digest named the bytes the *approve* commit saw, and an amendment between that commit and
+		// this one would leave it naming bytes this freeze never stored. The document's digest always names these bytes.
 		const approvedPlan: ApprovedPlan = {
 			plan: JSON.parse(JSON.stringify(plan.plan)) as PlanContent,
-			planDigest: decision.planDigest,
+			planDigest: plan.planDigest,
 			frozenAt,
 		};
 		const doc = await tx.doc(JobDoc, planId, { planId });

@@ -10,8 +10,8 @@
  * `PlanEvent`. Migrating these suites onto the controller is not Phase 7's scope, so the helper stays until that
  * migration lands; `src/` never depends on it.
  * Depends on: the state barrel (`PlanDoc`, `PlanEvent`, `SandboxDoc`, the seed validator, the `JobBackend` port), the
- * workflow barrel (`createWorkflowTasks`, `JobInput`), the context barrel (the plan sections and the RED/GREEN role
- * packs), and the fake backend helper. Consumers: the phase suites. `sandboxEnv` below is the phase suites' local copy of
+ * composition digest (the same hash the spec-gate freeze records), the workflow barrel (`createWorkflowTasks`,
+ * `JobInput`), the context barrel (the plan sections and the RED/GREEN role packs), and the fake backend helper. Consumers: the phase suites. `sandboxEnv` below is the phase suites' local copy of
  * `composition/environment.ts`; `tests/composition.test.ts` asserts the production callback.
  */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -24,6 +24,7 @@ import {
 	type TaskId,
 } from "@earendil-works/pi-durable";
 import { GreenRolePack, RedRolePack, createEspecContext } from "../../src/context/index.ts";
+import { planDigest } from "../../src/composition/plan-digest.ts";
 import {
 	PlanDoc,
 	PlanEvent,
@@ -145,6 +146,8 @@ export async function commitPlan(input: CommitPlanInput): Promise<{ jobTaskId: T
 			background: true,
 		});
 		const doc = await tx.doc(PlanDoc, input.planId, plan);
+		// Same commit, same bytes: the digest the spec-gate freeze records is the document's own (R-7.6).
+		doc.planDigest = planDigest(plan);
 		doc.jobTaskId = created;
 		doc.createdAt = at;
 		doc.amendedAt = at;
