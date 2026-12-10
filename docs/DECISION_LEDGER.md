@@ -200,16 +200,21 @@ drills remain the end-to-end acceptance bar.
 - **Lockstep** (the `AGENTS.md` amendment, same change): a change to a modeled mechanism — the wake router, the
   park helpers, gate key derivation, promote recovery — changes its spec in the same change, and the TLC run is part
   of that change's verification. The spec lands with the first code, not after — the same timing rule as the guards.
-- **Mutation validation on introduction**: each spec is once deliberately broken (duplicate delivery accepted; the
-  entry counted from an uncommitted read; a re-merge without verification) and TLC must fail — the same discipline
-  the guard suite applies to its negative samples.
+- **Mutation validation on introduction**: a spec is not trusted until it has been deliberately broken and TLC has
+  failed on the break — the same discipline the guard suite applies to its negative samples. The mutations are the
+  ones each header records: `Gates.tla`'s `RouteRetryBroken` re-opens the answered gate entry instead of one outward
+  (`EntryMonotonic` and `NoSecondWake` fail on the disapproval-park trace); `Promote.tla` ships three broken bodies —
+  `RecoverLandedBroken`, `LandBroken`, and `RecoverDivergedBroken` — each failing under the shipped config. The broken
+  bodies stay commented in their module (`Next` never names them); the verification paragraph below records the
+  observed failures.
 - **Honest boundaries in each spec header**, in the Pots convention (their Outbox header names exactly which
   platforms cannot be exactly-once): `Gates.tla` does not model the agents or conversation mechanics;
   `Promote.tla` does not model git's own failures, only our windows around it.
-- **Tooling**: `scripts/tlc.ts` in the Pots shape — Java 11+, `tla2tools.jar` at `$TLA2TOOLS` or `.tla/`, one TLC
-  run per `spec/*.cfg` with `-workers auto`, wired as `pnpm tla`. TLC is **not** part of `pnpm test`: no phase exit
-  bar changes; CI runs it where a JDK exists. State spaces stay small by construction (bounded constants,
-  `CHECK_DEADLOCK FALSE`) — the Pots range is hundreds to low millions of states.
+- **Tooling**: `scripts/tlc.ts` in the Pots shape — Java 11+ (the discovery probe rejects an older runtime instead of
+  letting TLC fail on it), `tla2tools.jar` at `$TLA2TOOLS` or `.tla/`, one TLC run per `spec/*.cfg` with
+  `-workers auto`, wired as `pnpm tla`. TLC is **not** part of `pnpm test`: no phase exit bar changes; CI runs it
+  where a JDK exists. State spaces stay small by construction (bounded constants, `CHECK_DEADLOCK FALSE`) — the Pots
+  range is hundreds to low millions of states.
 - **Property-test mirror**: where a spec invariant is a pure function of committed facts (key derivation, digest
   determinism), the ordinary `node --test` suite asserts it. Adopt
   `fast-check` as an exact-pinned devDependency only when the first such property test lands, never as a standing
