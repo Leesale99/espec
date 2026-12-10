@@ -6,9 +6,9 @@
  * — the gate re-reads `PlanDoc` with `tx.doc` inside the commit that freezes — and an amendment after the freeze must
  * never change the frozen plan or the digest the decision recorded. The never-admitted case proves the controller's
  * refusal instead: `approve` and `amendPlan` on an unknown planId throw `UnknownPlanError` before any commit, so the
- * session journals nothing. It does not reach the freeze's own sentinel guard — the `isUncommittedPlan(plan)` throw in
- * `src/workflow/job.ts` — and nothing drives that throw today: `state.test.ts` unit-tests the sentinel predicate, but
- * the throw path is covered by neither these cases nor the Phase 10 drills, so review owns it.
+ * session journals nothing. The freeze's own sentinel guard — the `isUncommittedPlan(plan)` throw in
+ * `src/workflow/job.ts` — is driven by `tests/spec-gate-sentinel.test.ts`, which starts the supervisor at the spec gate
+ * against an absent `PlanDoc` and delivers the approval directly; this suite never reaches that throw by design.
  *
  * What the sequential case does and does not prove: amending while the spec gate sleeps, then approving, disproves
  * admission-time caching — the freeze reads the document at freeze time, not the plan seen at `commitPlan`/`approve`.
@@ -19,7 +19,7 @@
  *
  * Depends on: `tests/helpers/machine.ts` (the real machine and its readers), `graph.ts` (the durable waits), `plan.ts`
  * (the seed under amendment), `src/composition` (the machine and the one digest), and the state barrel. Consumers:
- * `pnpm test` (Phase 7).
+ * `pnpm test` (Phase 7). `tests/spec-gate-sentinel.test.ts` covers the sentinel throw this suite cannot reach.
  */
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { TaskId } from "@earendil-works/pi-durable";
@@ -131,7 +131,8 @@ test("the gate refuses a plan that was never admitted, with zero writes", async 
 	try {
 		const { machine } = session;
 		// Both verbs refuse in the controller, before any signal or commit: the spec gate never wakes, so this pins the
-		// refusal and its zero-write property, not the freeze's own sentinel guard (see the header).
+		// refusal and its zero-write property. The freeze's own sentinel guard needs a gate that does wake on an absent
+		// plan, which `tests/spec-gate-sentinel.test.ts` drives directly (see the header).
 		const before = (await rootEntries(machine.harness)).length;
 		await assert.rejects(machine.approve("never-admitted", { approved: true }), (error: unknown) => {
 			assert.ok(error instanceof UnknownPlanError);
