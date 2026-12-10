@@ -4,9 +4,9 @@
  * What: rules 1–11 as named `node:test` cases. Rule 2 (sole writers) and rule 10's import allowlist are an AST pass on
  * the `typescript` compiler API, so an alias (`const j = job; j.park = …`, `const t = tx; t.doc(JobDoc, …)`) is a
  * violation rather than a review note, and an in-place mutation (`job.runs.push(…)`, `Object.assign(job, …)`,
- * `delete job.park`) is a write. Every other rule is a named text proxy: rule 1 (tasks only in `workflow/`, `espec.`
- * names, version + real migration for a bump; storage/lock/`Harness.open` and signal delivery only at admission), rule 3
- * (external verification commands only under `workflow/checks/` plus the sanctioned sites; git behind the job backend;
+ * `delete job.park`) is a write. Every other rule is a named text proxy: rule 1 (storage/lock/`Harness.open` and signal
+ * delivery only at admission), rule 3 (tasks only in `workflow/`, `espec.` names, version + real migration for a bump;
+ * external verification commands only under `workflow/checks/` plus the sanctioned sites; git behind the job backend;
  * reconciliation through `backend.verify`; sha-256 only in `composition/plan-digest.ts`), rule 4
  * (tools/sections/hooks only in `context/`), rule 5 (evidence checks are conversation-owned child tasks journaled
  * before a gate reads them), rule 6 (phase context is built from committed documents, never inherited history), rule 7
@@ -502,10 +502,11 @@ const BARE_CAST_MIGRATE =
 	/^migrate: \(\s*(\w+)\s*,\s*(\w+)\s*\)\s*=>\s*\(\{\s*\1\s*:\s*\1\s+as\s+(?:unknown\s+as\s+)?[^,]+?,\s*\2\s*:\s*\2\s+as\s+[^,]+?,?\s*\}\)/;
 
 /**
- * Rule 1: `defineTask` only in `workflow/`, every name `espec.`-prefixed, every bump a real migration. This is a text
- * proxy: a definition built under another identifier or a name assembled at run time is invisible, and review owns it.
+ * Rule 3 (tasks): `defineTask` only in `workflow/`, every name `espec.`-prefixed, every bump a real migration. This is a
+ * text proxy: a definition built under another identifier or a name assembled at run time is invisible, and review owns
+ * it.
  */
-function rule1Violations(sources: readonly Source[]): string[] {
+function rule3TaskViolations(sources: readonly Source[]): string[] {
 	const violations: string[] = [];
 	for (const source of sources) {
 		const code = codeOf(source.text);
@@ -1005,7 +1006,7 @@ type Sample = {
 
 const samples: readonly Sample[] = [
 	{
-		id: 1,
+		id: 3,
 		name: "a version-2 task with a real conversion",
 		conforming: [
 			fixture(
@@ -1019,15 +1020,15 @@ const samples: readonly Sample[] = [
 				`defineTask({ name: "espec.red", version: 2, migrate: (input, checkpoint) => ({ input: input as RedInput, checkpoint: checkpoint as RedCheckpoint }) });`,
 			),
 		],
-		find: rule1Violations,
+		find: rule3TaskViolations,
 		expect: /bare-cast migrate/,
 	},
 	{
-		id: 1,
+		id: 3,
 		name: "a task defined outside workflow",
 		conforming: [fixture("workflow/red.ts", `defineTask({ name: "espec.red", version: 1, migrate: (i, c) => ({ i, c }) });`)],
 		violating: [fixture("composition/red.ts", `defineTask({ name: "espec.red", version: 1, migrate: (i, c) => ({ i, c }) });`)],
-		find: rule1Violations,
+		find: rule3TaskViolations,
 		expect: /outside workflow/,
 	},
 	{
@@ -1384,11 +1385,15 @@ ruleTest(10, "(files) no src/ file carries a second heading-level marker", () =>
 	assert.deepEqual(headingViolations(all), [], "one file = one intent; split a file that grew a second heading");
 });
 
-ruleTest(1, "tasks are defined only in src/workflow/, are `espec.`-prefixed, and declare version + migrate", () => {
+ruleTest(3, "(tasks) definitions live only in src/workflow/, are `espec.`-prefixed, and declare version + migrate", () => {
 	const all = sourcesDeep(SRC, "");
 	const definitions = all.filter((source) => /\bdefineTask\b/.test(codeOf(source.text)));
 	assert.ok(definitions.length >= 5, "the supervisor and its four phase tasks are defined");
-	assert.deepEqual(rule1Violations(all), [], "every definition is in the workflow zone and declares version + a real migrate");
+	assert.deepEqual(
+		rule3TaskViolations(all),
+		[],
+		"every definition is in the workflow zone and declares version + a real migrate",
+	);
 });
 
 ruleTest(2, "(AST) a doc family is materialized and written only by its sanctioned files", () => {
