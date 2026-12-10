@@ -111,13 +111,17 @@ async function rootIndex(
  *
  * A plan is in scope once its promotion began: it carries a completed receipt, an abort's divergence record, or is
  * currently in the `promote` phase (the crash window this pass is the backstop for). A plan parked before PROMOTE has
- * touched nothing external, so it has nothing to reconcile. The target comes from `PlanDoc.workspace` — the admission
- * declaration PROMOTE lands into — and the branch from the receipt, falling back to the deterministic job branch.
+ * touched nothing external, so it has nothing to reconcile, and neither has a job the abort handler settled `not-landed`:
+ * its committed outcome is the better observation of an effect that never ran. The target comes from `PlanDoc.workspace`
+ * — the admission declaration PROMOTE lands into — and the branch from the receipt, falling back to the deterministic
+ * job branch.
  *
  * One degenerate probe is known and accepted: a job still in the `promote` phase whose landing has not happened yet has
  * the job branch and the target sitting on the same base commit, and `verify` reads that as `landed-unreceipted` (the
  * source tip is reachable from the target head). The pass may therefore append one repair note for a promotion that is
- * merely in flight; the `{ planId, targetHead }` dedupe key keeps it to one, and the note is read-only either way.
+ * merely in flight; the `{ planId, targetHead }` dedupe key keeps it to one, and the note is read-only either way. A
+ * settled abort is excluded for exactly this reason — its branch and target share the base too, and its handler's
+ * `not-landed` verdict must not be rewritten as a repair note.
  */
 async function reconcilePlan(
 	harness: Harness,
@@ -160,9 +164,19 @@ async function reconcilePlan(
 	return event;
 }
 
-/** Whether a job has reached the one external effect: a receipt, a divergence, or the promote phase itself. */
+/**
+ * Whether a job has reached the one external effect: a receipt, a divergence, or the promote phase itself.
+ *
+ * A job that settled `aborted` with no divergence record did reach the landing but its handler verified `not-landed`:
+ * the branch and the target still sit on the shared base, so the degenerate probe would misread the clean abort as
+ * `landed-unreceipted` and journal a repair note for a landing that never happened. The handler's verdict is the better
+ * observation, so a settled abort with no divergence is out of scope; a crash between the effect and the handler leaves
+ * the job unsettled in `promote` and is still reconciled.
+ */
 function promotionBegan(job: Readonly<JobDocValue>): boolean {
-	return job.promotion !== undefined || job.divergence !== undefined || job.phase === "promote";
+	if (job.promotion !== undefined || job.divergence !== undefined) return true;
+	if (job.outcome === "aborted") return false;
+	return job.phase === "promote";
 }
 
 /** Run the backend's read-only probe; a thrown probe is `unknown`, never a guess and never a crash. */
