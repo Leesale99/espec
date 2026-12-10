@@ -13,7 +13,11 @@
  * dir (`-metadir` for its states, `-teSpecOutDir` for the trace spec an error produces), so neither a clean nor a
  * failing run writes into the repo tree; that directory is pruned on a clean run, kept (and named) when TLC reports an
  * error, so the trace spec survives. Java also starts with the parallel (throughput) GC TLA+ recommends on Java 11+,
- * which is what keeps a clean run free of TLC's collector warning.
+ * which is what keeps a clean run free of TLC's collector warning. Java itself is discovered rather than assumed: the
+ * runner takes `java` on PATH when it reports a real version, else the macOS system JDK via `/usr/libexec/java_home`,
+ * else a Homebrew `openjdk` formula (`/opt/homebrew/opt/openjdk*` before `/usr/local/opt/openjdk*`, unversioned before
+ * versioned, versions descending). Every candidate must pass the same version probe and the resolved path is spawned
+ * directly, so the stub is never selected and PATH is never mutated.
  * Depends on: `node:child_process`, `node:fs`, `node:os`, `node:path`, and a Java 11+ runtime. Consumers: a developer or
  * CI with a JDK, per `docs/PLAN_FROM_ZERO.md` ("TLC is not part of a phase's exit bar — run where a JDK exists").
  */
@@ -28,12 +32,62 @@ const SPEC = join(ROOT, "spec");
 /** TLC's own failure spellings: a violated invariant/property, a deadlock, a parse error, or a crashed JVM. */
 const FAILURE = /Error:|violated|Deadlock reached|Exception in thread/;
 
-/** A usable java executable, or undefined: the macOS stub exits 0 while reporting it cannot find a runtime. */
-function javaCommand(): string | undefined {
-	const probe = spawnSync("java", ["-version"], { encoding: "utf8" });
-	if (probe.error !== undefined) return undefined;
+/** Homebrew's opt prefixes, Apple Silicon first; the versioned `openjdk` formulas live under each. */
+const HOMEBREW_OPT = ["/opt/homebrew/opt", "/usr/local/opt"];
+
+/** The one runtime test: the macOS stub exits without a version, so only a real `java -version` qualifies. */
+function usableJava(executable: string): boolean {
+	const probe = spawnSync(executable, ["-version"], { encoding: "utf8" });
+	if (probe.error !== undefined) return false;
 	const text = `${probe.stdout ?? ""}${probe.stderr ?? ""}`;
-	return /version "\d+/.test(text) ? "java" : undefined;
+	return /version "\d+/.test(text);
+}
+
+/** Homebrew `openjdk` formulas under one opt prefix: unversioned first, then versions descending. */
+function homebrewCandidates(prefix: string): string[] {
+	let names: string[];
+	try {
+		names = readdirSync(prefix).filter((name) => name === "openjdk" || name.startsWith("openjdk@"));
+	} catch {
+		return [];
+	}
+	const rank = (name: string): number => {
+		const formula = name.slice("openjdk".length);
+		if (formula === "") return Number.POSITIVE_INFINITY;
+		return Number(formula.replace(/^@/, "").split(".")[0]);
+	};
+	names.sort((a, b) => rank(b) - rank(a) || a.localeCompare(b));
+	return names.map((name) => join(prefix, name, "bin", "java"));
+}
+
+/**
+ * The java executable to spawn, or undefined plus the locations probed: PATH, the macOS system JDK, then Homebrew.
+ * The macOS stub exits 0 while reporting it cannot find a runtime, so a candidate that fails the version probe is
+ * never trusted — the resolved path is used for every run and PATH itself is left alone.
+ */
+function javaCommand(): { java?: string; probed: string[] } {
+	const probed = ["java on PATH"];
+	if (usableJava("java")) return { java: "java", probed };
+
+	const javaHome = "/usr/libexec/java_home";
+	probed.push(javaHome);
+	if (existsSync(javaHome)) {
+		const found = spawnSync(javaHome, [], { encoding: "utf8" });
+		const home = (found.stdout ?? "").trim();
+		if (found.status === 0 && home !== "") {
+			const candidate = join(home, "bin", "java");
+			if (existsSync(candidate) && usableJava(candidate)) return { java: candidate, probed };
+		}
+	}
+
+	for (const prefix of HOMEBREW_OPT) {
+		if (!existsSync(prefix)) continue;
+		probed.push(join(prefix, "openjdk*/bin/java"));
+		for (const candidate of homebrewCandidates(prefix)) {
+			if (existsSync(candidate) && usableJava(candidate)) return { java: candidate, probed };
+		}
+	}
+	return { probed };
 }
 
 /** `tla2tools.jar`: `$TLA2TOOLS` (jar or directory), else a repo `.tla/` directory, else the repo root. */
@@ -60,13 +114,14 @@ if (configs.length === 0) {
 	process.exit(1);
 }
 
-const java = javaCommand();
+const { java, probed } = javaCommand();
 const jar = tla2tools();
 if (java === undefined || jar === undefined) {
 	console.error("TLC needs a Java 11+ runtime and tla2tools.jar.");
-	console.error(`  java: ${java === undefined ? "not runnable on PATH" : "ok"}`);
+	console.error(`  java: ${java === undefined ? `not runnable in ${probed.join(", ")}` : java}`);
 	console.error(`  tla2tools.jar: ${jar === undefined ? "not found" : jar}`);
-	console.error("Install a JDK, then put tla2tools.jar in .tla/ (or the repo root) or set TLA2TOOLS to it.");
+	console.error("Install a JDK (`brew install openjdk@21`), then put tla2tools.jar in .tla/ (or the repo root)");
+	console.error("or set TLA2TOOLS to it.");
 	process.exit(1);
 }
 

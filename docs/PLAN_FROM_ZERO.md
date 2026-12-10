@@ -125,7 +125,8 @@ not exist yet.
   duplicate delivery, re-opened-gate entry counting, the needs-human park, `CrashAndRestart`.
 - `scripts/tlc.ts` — `pnpm tla`: one TLC run per `spec/*.cfg` (Java 11+, `tla2tools.jar` at `$TLA2TOOLS` or
   `.tla/`); excluded from `pnpm test`.
-  Toolchain: JDK 11+ (`brew install openjdk@21`, `export PATH="/opt/homebrew/opt/openjdk@21/bin:$PATH"`), then
+  Toolchain: JDK 11+ (`brew install openjdk@21`, `export PATH="/opt/homebrew/opt/openjdk@21/bin:$PATH"` — needed only
+  for invoking TLC by hand, since `scripts/tlc.ts` discovers the Homebrew and macOS system JDKs itself), then
   `mkdir -p .tla && curl -fL -o .tla/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar` (v1.8.0; `.tla/` gitignored).
 
 **Requirements.**
