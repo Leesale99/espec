@@ -5,7 +5,8 @@ status. The architectural contract is `AGENTS.md`; the target design is `DESIGN_
 out-of-scope rows to this file); the build order is `PLAN_FROM_ZERO.md`. D7–D21 are not built and are not part of
 the local MVP; D22 is MVP scope and lands with Phases 2 and 6; D23's port and its host backend are MVP scope (they
 amend the workspace model of Phases 3–6), while D23's sandbox backends, D24, D25, and D26 are post-MVP, designed
-and unbuilt; D27 records two composition validation windows accepted for the MVP.
+and unbuilt; D27 records two composition validation windows accepted for the MVP; D28 records the freeze-digest
+hardening the Phase 10 R-10.9 drill forced.
 
 ## The loop decisions (D1–D6, settled and built in v2)
 
@@ -455,6 +456,40 @@ the post-MVP prose-steering work.
 Both windows are settled and accepted, not open: the MVP adds no durable retry of a typed signal and journals no
 instruction twice. A future fix would need a park check inside the signalling commit — which the rule against
 composition `tx.doc()`ing a `JobDoc` forbids — or a supervisor-side inbox the routing commit reads.
+
+## The freeze-digest hardening (D28, settled)
+
+### D28 — The spec-gate freeze records the frozen document's own digest (settled)
+
+The spec gate stores `JobDoc.approvedPlan.planDigest = PlanDoc.planDigest` — the digest carried by the very document
+read in the freezing commit — and no longer copies the `SpecApproval` signal's digest. `PlanDoc` therefore gains a
+required `planDigest` member, written by `commitPlan`/`amendPlan` in the same commit as the content it hashes (the
+controller already computes it for its `GateDecision`, so the tree still has one hasher and one set of callers,
+rule 3). The invariant the shape buys: `approvedPlan.planDigest === planDigest(approvedPlan.plan)` for every freeze,
+always.
+
+Forcing evidence: the Phase 10 R-10.9 drill (`tests/drills.test.ts`, the test-only held `spec-gate` handler). In the
+old shape the freeze read the plan with `tx.doc` inside its commit but took the digest from the signal, so an
+`amendPlan` landing between the approve commit and the freezing commit was stored as content under a digest naming the
+bytes the human approved — a receipt naming bytes the freeze never froze. The drill now asserts the frozen digest
+equals `planDigest(frozen.plan)` and `planDigest(PlanDoc.plan)`, and that the approval's `GateDecision` still names
+the pre-amendment content.
+
+Rationale:
+- A receipt's digest must name the receipt's content, or the audit chain proves nothing about what was frozen. Reading
+  the digest off the document makes the agreement a property of every committed `PlanDoc` member rather than of one
+  signal's timing.
+- The workflow zone may not hash (rule 3: sha-256 only in `composition/plan-digest.ts`), so the choice was a digest on
+  the document or a second hash implementation in `workflow/`; the member keeps the zone rule intact.
+- Z3's posture is unchanged: the approve decision still carries the digest of the bytes the *approve* commit saw, so a
+  window amendment surfaces as a decision-vs-frozen digest mismatch — evidence, not a gate. No verb refuses on a
+  mismatch, and the freeze's own in-commit `tx.doc` re-read (R-7.6, rule 2) remains the only resolution.
+
+Obligations carried with it: `DESIGN_FROM_ZERO.md` §5's `PlanDoc` row and §6's Z3 paragraph, and `PLAN_FROM_ZERO.md`
+R-7.2/R-7.6/R-10.9 with their acceptance rows, state the document-digest semantics in the same change. `AGENTS.md`
+is untouched: rule 3 still holds verbatim (the controller verbs are the only `plan-digest.ts` callers, and every
+`GateDecision` names the plan read in that commit) and rule 2 already names the freeze's in-commit `PlanDoc` read.
+The guards are untouched too: the digest is an ordinary document member, not a new family, task, tool, or effect.
 
 **Honest annotations the design must carry.**
 

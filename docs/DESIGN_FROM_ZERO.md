@@ -97,7 +97,7 @@ then park. Git-mutating tools stay unsafe.
 ## 4. The loop and the architecture
 
 ```
-commitPlan(planId, plan)   one commit — validate (pi-schema), PlanDoc[planId] + jobTaskId, plan entry,
+commitPlan(planId, plan)   one commit — validate (pi-schema), PlanDoc[planId] + planDigest + jobTaskId, plan entry,
                            JobTask created parked in plan-gate, sleeping on StartRequest.key(planId)
 start <planId>             one commit — GateDecision entry (planDigest) + tx.signal
   RED   (RedTask)          fresh owned conversation, role pack, attempt loop; capture check task
@@ -172,7 +172,7 @@ Every zone directory also has an `index.ts` barrel, the only surface another zon
 
 | Doc | Kind / scope / key | Sole writer | Contents |
 |---|---|---|---|
-| `PlanDoc` | `espec.plan`, session family, key `planId` | `commitPlan` / `amendPlan` verbs | plan content (pi-schema typed), `jobTaskId`, `createdAt`, `amendedAt` |
+| `PlanDoc` | `espec.plan`, session family, key `planId` | `commitPlan` / `amendPlan` verbs | plan content (pi-schema typed), `planDigest` (written in the same commit as the content), `jobTaskId`, `createdAt`, `amendedAt` |
 | `JobDoc` | `espec.job`, session family, key `planId` | `workflow/job.ts` and its in-zone helpers | `phase`; gate receipts (`key`, `entry`, `at`, and for the spec gate `approved` + `approvedPlan.planDigest`); the park receipt (`round`, `from`, `reason`); `runs` (conversation/requestId registry); `attempts`; proof and promotion receipts; the aborted-promotion divergence record |
 | `ProofDoc` | `espec.proof`, session family, key `planId` | `workflow/prove.ts` | per-check outcomes per attempt, verdict, `at` |
 | `SandboxDoc` | `espec.sandbox`, conversation scope, `latest`, `fork: "current"` | the task that creates the conversation (a phase task or PROVE, D23) | workspace ref per phase conversation (worktree, sandbox, or union view — the backend's ref, D23) |
@@ -226,13 +226,16 @@ post-MVP as an explicit `expireJob` verb delivering a typed signal (D26); stalen
 from the receipt timestamps (`JobDoc.park` and the gate receipt's `at`).
 
 **Z3 — the decision binds to plan content.** Every gate verb's commit writes `planDigest = sha256(canonicalJson(
-PlanDoc content read in that commit))` into its `GateDecision` entry. `SpecApproval` carries the same digest, and
-the spec-gate handler records it in `JobDoc.approvedPlan.planDigest` **inside the freezing commit**, beside the
-plan it froze. The chain — entry, signal, receipt, frozen content — is evidence, not a gate: no verb refuses on a
-mismatch, because `amendPlan`-before-`approve` is already resolved by re-reading the plan inside the freeze commit.
-What it closes is example 44's footgun at plan level ("an approval binds only to the arguments the gate saw"): an
-audit can prove which plan content a decision acted on, and the dashboard may show decision-digest vs
-current-plan-digest for free.
+PlanDoc content read in that commit))` into its `GateDecision` entry, and the verb that writes the plan content writes
+that same digest onto `PlanDoc.planDigest` in that commit — so the member always names the bytes beside it. The
+spec-gate handler therefore records **the digest of the plan content it froze** (`plan.planDigest`, the document's
+own) in `JobDoc.approvedPlan.planDigest` **inside the freezing commit**, beside the plan it froze. `SpecApproval`
+still carries the digest of the bytes the *approve* commit saw, so an `amendPlan` landing between the approval and
+the freeze surfaces as a decision-vs-frozen digest mismatch — evidence of the window, never a refusal. The chain —
+entry, signal, receipt, frozen content — is evidence, not a gate: no verb refuses on a mismatch, because
+`amendPlan`-before-`approve` is already resolved by re-reading the plan inside the freeze commit. What it closes is
+example 44's footgun at plan level ("an approval binds only to the arguments the gate saw"): an audit can prove
+which plan content a decision acted on, and the dashboard may show decision-digest vs current-plan-digest for free.
 
 **Promote + reconciliation contract (Z4).** `PromoteTask` is conversation-owned in the GREEN conversation (so
 `runtime.env()` resolves the worktree), memoizes its effect key first-write-wins before running `backend.land`, and
