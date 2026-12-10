@@ -1,20 +1,6 @@
 /**
- * The `run_tests` tool — a replay-safe progress check that runs only the plan's declared capture command.
- *
- * What: a tool with an empty parameter schema. It resolves the asking conversation's plan from its context extension,
- * reads the active plan (the frozen `approvedPlan` wins over `PlanDoc`), and runs `capture.command` through the call's
- * environment. With no plan context, no committed plan, no declared command, or no environment it returns a typed error
- * result without executing anything.
- * Why: a model-chosen command would be unforced suggestion wearing a tool's clothes (design §7). The plan declares the
- * command once, admission freezes it, and this tool is the only progress check GREEN and RED may run; `replay: "safe"`
- * is honest because the command is the plan's and a rerun merely re-executes it. The empty schema is load-bearing: a
- * `command` argument is rejected by validation before the handler runs, so no phrasing can smuggle one in.
- *
- * The exec trust boundary: the command is human-committed plan content, so it runs with the conversation's workspace as
- * cwd but is not path-restricted — that reach is inherent to running the declared command and is the plan author's
- * trust, not a T0 gap (T0 scopes tool *writes*).
- * Depends on: the state barrel (through `sections.ts`), pi-durable's tool DSL and pi-schema. Consumers: the RED role
- * pack and every phase that offers a progress check; `tests/run-tests.test.ts` and the guard suite.
+ * The `run_tests` tool — a replay-safe progress check that runs only the plan's declared capture command; the empty
+ * parameter schema is load-bearing, and the command is human-committed plan content run as the author's trust.
  */
 import { defineTool, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { obj } from "@earendil-works/pi-schema";

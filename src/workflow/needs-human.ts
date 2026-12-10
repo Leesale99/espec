@@ -1,24 +1,6 @@
 /**
  * Where a job waits for a human — the one gate sleep, the needs-human park, the derived keys, and the wake router that
- * resumes a parked job.
- *
- * What: `gateSleep` (the only way a job gate parks on typed signals), `gateAnswer` (read a woken gate's answer),
- * `parkForHuman` (the only way a job enters `needs-human`), the pure key functions
- * `gateEntryKey`/`nextEntry`/`humanKey`/`retryKey` that the Phase-7 verbs call too, and `routeParkedJob`, which turns
- * one wake into a re-opened gate, a re-run phase (carrying a human instruction as `feedback`), or one park further out.
- * Why: a gate is an address both sides derive from committed receipts, so the sleeping task and the answering verb
- * cannot disagree about it (D3/D5); and a wake is routed only by what the committed park receipt and the delivered
- * signal say, never by prose a model could soften. Two rules keep the addresses safe: a re-opened gate sleeps one entry
- * outward, and a re-park sleeps one round outward, because the engine refuses to sleep on a key a wake already consumed.
- * A park is signals-only by construction (Z2 deferred, D26): no `until` is ever committed, so the engine can wake it
- * only on a listed key, never on a deadline, and a consumed key therefore always names a real answer.
- * Depends on: the state vocabulary (`JobDoc`, the two park signals, `planSignalKey`/`attemptSignalKey`) and pi-durable's
- * task runtime. Consumers: `job.ts` and `phase-runs.ts`, this zone's only callers; the controller verbs (Phase 7) import
- * `gateEntryKey`/`nextEntry` through the workflow barrel so sleep and verb share one derivation.
- *
- * The two structural helpers at the bottom — reading the committed job document and naming the checkpoint of a phase —
- * live here because the park is their first user: the round derives from the receipt the read returns, and the park
- * sleeps at a checkpoint only `checkpointAt` can build for every phase.
+ * resumes a parked job; every park is signals-only, never a deadline.
  */
 import {
 	JobDoc,
@@ -45,10 +27,8 @@ export function nextEntry(receipt: GateReceipt): number {
 }
 
 /**
- * The key of the human-intervention half of a park.
- *
- * Round 0 is the plan key string (the same address `StartRequest` used), and every later round is one attempt key
- * outward; a re-park therefore always moves, because a consumed key cannot be slept on again.
+ * The key of a park's intervention half: round 0 is the plan key, every later round one attempt key outward, so a
+ * re-park always moves past a consumed key.
  */
 export function humanKey(planId: string, round: number): string {
 	return round === 0 ? planSignalKey(planId) : attemptSignalKey(planId, round + 1);
@@ -76,11 +56,8 @@ export type GateSleepInput = {
 };
 
 /**
- * Park a gate on its typed signal: the one sanctioned gate sleep.
- *
- * The key comes from the committed receipt, so the sleeping state and the verb that will answer it derive the same
- * address from the same committed receipt. No `until` is committed (Z2 deferred, D26): a gate wakes only when a real
- * answer lands on its key, which is what makes the consumed key mean "answered" on both sides.
+ * Park a gate on its typed signal: the one sanctioned gate sleep. The key comes from the committed receipt, and no
+ * `until` is committed (D26), so a gate wakes only on a real answer.
  */
 export async function gateSleep(input: GateSleepInput): Promise<void> {
 	const key = gateEntryKey(input.planId, input.receipt);
@@ -107,14 +84,7 @@ export type GateAnswerInput<T> = {
 	receipt?: GateReceipt;
 };
 
-/**
- * Read a woken gate's answer.
- *
- * There is no expiry branch (Z2 deferred, D26): a signal wake always names a key a real answer was delivered under, so
- * an absent or `{ kind: "expired" }` state is corruption this zone never produces. It is a proof obligation — the
- * guards assert no sleeping state in `src/` carries `until`, so nothing can mark a key expired — and the honest
- * response to a broken obligation is to fail closed with a named error, not to invent a park.
- */
+/** Read a woken gate's answer; there is no expiry branch (D26), so an absent or expired state fails closed. */
 export async function gateAnswer<T>(input: GateAnswerInput<T>): Promise<GateAnswer<T>> {
 	const key = gateEntryKey(input.planId, input.receipt);
 	const entry = input.receipt === undefined ? 1 : nextEntry(input.receipt);
@@ -135,11 +105,7 @@ export type ParkInput = {
 	/** The phase a human wake resumes. */
 	from: JobPhase;
 	reason: ParkReason;
-	/**
-	 * In-commit bookkeeping the parking commit must also carry — a phase run's `endedAt`, the spec gate's own receipt —
-	 * so the park and the record land in one commit instead of two (a crash between them would leave a record with no
-	 * park, and the rerun would have to re-derive which it did).
-	 */
+	/** In-commit bookkeeping the parking commit also carries, so the park and the record land in one commit. */
 	record?: (job: JobDocValue, at: number) => void;
 };
 
@@ -149,13 +115,8 @@ function nextRound(park: JobDocValue["park"]): number {
 }
 
 /**
- * Park the job in `needs-human`: the one sanctioned park.
- *
- * The round is derived from the committed receipt *inside* the parking commit (never passed in), and the receipt is
- * written whole-field. The sleep holds both keys a human decision can arrive on — the intervention key and the retry
- * key — which are the same key string, delivered as distinct signal tokens, so a retry and an intervention never consume
- * each other's address. No `until` is committed (Z2 deferred, D26), so the engine can wake the park only on one of
- * those two keys.
+ * Park the job in `needs-human`: the one sanctioned park. The round derives from the committed receipt inside the
+ * parking commit, and the sleep holds the intervention and retry keys (no `until`, D26).
  */
 export async function parkForHuman(input: ParkInput): Promise<void> {
 	await input.runtime.commit(async (tx) => {
@@ -175,12 +136,7 @@ export async function parkForHuman(input: ParkInput): Promise<void> {
 	}, input.context);
 }
 
-/**
- * The phase a `RetryRequest` scope — or a park's `from` — routes to; the two vocabularies name the same checkpoints.
- *
- * Fails closed on an unknown phase: a park receipt this zone wrote always names one, so anything else is corruption,
- * and routing a job to a phase that does not exist would be worse than a fault a human reads.
- */
+/** The phase a `RetryRequest` scope or a park's `from` routes to; an unknown phase fails closed. */
 export function routedCheckpoint(scope: string, planId: string): JobPhase {
 	switch (scope) {
 		case "plan-gate":
@@ -205,19 +161,9 @@ export type ParkedJobInput = {
 };
 
 /**
- * The wake router (R-2.6): resume a parked job from the signal that woke it.
- *
- * The router reads the wake's *signal*, not both keys. The engine consumes the first listed key a wake finds — the
- * park lists the human key first — so reading the retry key first would silently drop a human instruction whenever
- * both arrived before one wake (the B2 review finding). Routing by `task.state.wake.signal` makes the wake's own choice
- * the decision: `HumanIntervention` resumes the park's `from`, `RetryRequest` re-runs its scope, and anything else at
- * a park is corruption. With no `until` committed (Z2 deferred, D26) the engine cannot produce a time/expired wake
- * here, so a non-signal wake is likewise corruption and fails closed.
- *
- * Known honest limit: a crash between the park's wake and this routing commit can consume an intervention whose
- * instruction text is not journaled; the route is re-derivable only from `park.from` (the gate re-opens, the text is
- * lost). That window comes from the engine's consume-on-wake semantics, predates this removal, and is carried in D26 for
- * the post-MVP `expireJob`/prose-steering work rather than repaired here.
+ * The wake router (R-2.6): resume a parked job from the signal that woke it — `HumanIntervention` resumes `park.from`,
+ * `RetryRequest` re-runs its scope, anything else fails closed. It reads the wake's signal, not both keys, because the
+ * engine consumes the first listed key (the human one) and reading the retry key first would drop a human instruction.
  */
 export async function routeParkedJob(input: ParkedJobInput): Promise<void> {
 	const planId = input.task.input.planId;
@@ -238,8 +184,7 @@ export async function routeParkedJob(input: ParkedJobInput): Promise<void> {
 				`plan ${planId}: park wake named ${HumanIntervention.name} on ${humanKey(planId, round)} but no value is readable`,
 			);
 		}
-		// The instruction travels on the resumed checkpoint for exactly one spawn: the routing commit cannot pass an
-		// argument into the next handler invocation, and the spawn's own commit drops it again.
+		// The instruction travels on the checkpoint for exactly one spawn; the spawn's own commit drops it again.
 		await resumeAt(input, routedCheckpoint(from, planId), human.value.instruction);
 		return;
 	}
@@ -258,14 +203,8 @@ export async function routeParkedJob(input: ParkedJobInput): Promise<void> {
 	);
 }
 
-/** Leave the park: one commit hands the job back to `phase` at a fresh checkpoint, with an intervention's instruction
- * when the wake carried one (the phase task folds it into its next prompt).
- *
- * The park receipt deliberately stays: the round is the park's entry counter, and a consumed key can never be slept on
- * again, so the *next* park must derive its round from the last one or it would re-sleep on a spent key. The job's
- * phase — not the presence of a receipt — is what says whether it is parked right now, which is also what the UI
- * boundary reads.
- */
+/** Leave the park: one commit hands the job back to `phase`, keeping the park receipt so the next park moves one round
+ * outward instead of re-sleeping on a spent key. */
 async function resumeAt(input: ParkedJobInput, phase: JobPhase, feedback?: string): Promise<void> {
 	const planId = input.task.input.planId;
 	await input.runtime.commit(async (tx) => {
@@ -284,12 +223,7 @@ export async function readJob(
 	return runtime.snapshot(JobDoc, planId, context);
 }
 
-/**
- * The checkpoint of a job at `phase`.
- *
- * The checkpoint type is a per-phase union so a phase handler narrows to the `child` only a spawn/join phase carries;
- * the members differ only in that literal, so one documented cast builds all of them.
- */
+/** The checkpoint of a job at `phase`; the members differ only in that literal, so one cast builds all of them. */
 export function checkpointAt(phase: JobPhase, child?: TaskId, feedback?: string): JobCheckpoint {
 	const checkpoint: { phase: JobPhase; child?: TaskId; feedback?: string } = { phase };
 	if (child !== undefined) checkpoint.child = child;

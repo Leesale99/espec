@@ -1,34 +1,6 @@
 /**
  * JobTask — the supervisor: the RED/GREEN/PROVE loop as durable engine code, holding the gates, the spawn/join
- * decisions, the failed-run and disapproval parks, and the terminal outcome.
- *
- * What: `espec.job` version 1 with exactly the eight checkpoint phases of `JOB_PHASES` (a terminal state is an outcome,
- * not a checkpoint): `plan-gate` sleeps on `StartRequest`, `red`/`green`/`prove` spawn one phase child and join it
- * `allSettled`, `spec-gate` sleeps on `SpecApproval`, `promote-gate` sleeps on `PromoteRequest`, `promote` spawns the
- * landing child and settles the job, and `needs-human` routes the parked job on whatever woke it. Its abort handler
- * commits the terminal `aborted` outcome and records it on the job.
- * Why: the loop must not be a prompt a model can soften. Every transition here is one commit on the job document, every
- * gate is a typed signal under a key both sides derive from committed receipts, and every park is a receipt a human can
- * audit — so a reviewer reads the flowchart from this file, `phase-runs.ts`, and `needs-human.ts` alone. `JobDoc` is
- * written by this file and its in-zone helpers and nowhere else (rule 2); no gate sleep or park carries `signals` except through
- * `gateSleep`/`parkForHuman` (rule 9), and none carries `until` (Z2 deferred, D26).
- * Depends on: the state vocabulary (JobDoc, PlanDoc, the five signals, the plan and attempt key functions), `needs-human.ts`,
- * `phase-runs.ts`, and the four phase task definitions. Consumers: `commitPlan` (Phase 7) creates it; the phase sections
- * and UI watchers read `JobDoc`; the guard suite asserts who may write what.
- *
- * The spec gate freezes the approved plan in the same commit that records its receipt (Z3/R-7.6): it reads `PlanDoc` with
- * `tx.doc` inside that commit — the one sanctioned cross-family read — so the plan it freezes is the plan the commit saw,
- * never a stale out-of-commit read an `amendPlan` could have replaced. Every approving wake re-freezes, which is what
- * lets a re-opened gate pick up an amendment made during the park.
- *
- * The promote phase spawns its landing child conversation-owned in GREEN's committed conversation (R-4.4's `runs`
- * registry names it, so no inference is needed) and joins either a completed landing — minting `JobDoc.promotion` and
- * settling `proved` — or a refused one, which parks `promote-unsatisfied`. The abort handler reads the child's settled
- * `aborted` outcome and records `JobDoc.divergence` in the same terminal commit when the effect was `landed`/`unknown`
- * (R-6.9). The engine runs the child's abort handler first (its result is durable before this one starts).
- *
- * The definition is a factory because RED, GREEN, PROVE and PROMOTE are parameterized by the job backend (D23):
- * `createJobTask(redTask, greenTask, proveTask, promoteTask)` closes over the backend-bound phase tokens.
+ * decisions, the parks, and the terminal outcome; every gate is a typed signal and every park a receipt.
  */
 import { defineTask, type PhaseHandler, type Task, type TaskId } from "@earendil-works/pi-durable";
 import {
@@ -55,12 +27,7 @@ import type { GreenTaskToken } from "./green.ts";
 import type { ProveTaskToken } from "./prove.ts";
 import type { PromoteAbortResult, PromoteResult, PromoteTaskToken } from "./promote.ts";
 
-/**
- * The job's frozen input: what `commitPlan` writes into the task at admission and the phases read forever after.
- *
- * The plan's capture command, prove suite and workspace travel here so the phases never re-read a plan a human may
- * amend mid-run.
- */
+/** The job's frozen input: what `commitPlan` writes at admission, so the phases never re-read a plan a human may amend. */
 export type JobInput = {
 	planId: string;
 	/** The plan's test command; RED's capture evidence runs it (Phase 3). */
@@ -72,13 +39,8 @@ export type JobInput = {
 };
 
 /**
- * The job's durable checkpoint: one member per phase, plus the child a spawn/join phase is waiting on.
- *
- * The union (not one object with a `phase` field) is what lets a phase handler narrow to its own phase; `child` is
- * declared on every member so the join decision reads one property whichever phase holds it. A checkpoint carrying a
- * `child` means "this phase already spawned its run" — that is the crash-safe half of R-2.3. `feedback` is a human
- * intervention routed back into a phase: it lives on the checkpoint for exactly one spawn, because the routing commit
- * cannot pass an argument into the next handler invocation, and the spawn commit drops it again.
+ * The job's durable checkpoint: one member per phase; a `child` means this phase already spawned its run (the crash-safe
+ * half of R-2.3), and `feedback` is a human instruction that lives for exactly one spawn.
  */
 type JobCheckpointFields = { child?: TaskId; feedback?: string };
 
@@ -110,10 +72,8 @@ function startReceipt(key: string, entry: number, at: number): GateReceipt {
 }
 
 /**
- * The plan gate: sleep on `StartRequest`, then hand the job to RED.
- *
- * A first entry sleeps on the plan key; a gate re-opened from a park sleeps one entry outward (R-2.2), and the entry
- * number it records is the one its key names, so the receipt and the address cannot disagree.
+ * The plan gate: sleep on `StartRequest`, then hand the job to RED; a re-opened gate sleeps one entry outward (R-2.2),
+ * so the recorded entry number and the key always agree.
  */
 const planGate: JobHandler = async (task, runtime, context) => {
 	const { planId } = task.input;
@@ -166,8 +126,7 @@ const specGate: JobHandler = async (task, runtime, context) => {
 		...(approvedPlan === undefined ? {} : { approvedPlan }),
 	});
 	if (!decision.approved) {
-		// The receipt is written in the parking commit: the disagreement is the decision, and the re-opened gate needs
-		// its entry number to sleep one key outward.
+		// The receipt is written in the parking commit, so a re-opened gate has its entry number.
 		await parkForHuman({
 			runtime,
 			context,
@@ -175,8 +134,7 @@ const specGate: JobHandler = async (task, runtime, context) => {
 			reason: "disapproved",
 			from: "spec-gate",
 			record: (doc, at) => {
-				// The receipt records the decision; `park.from` records the phase a wake resumes, so the document's phase stays
-				// `needs-human` while the job waits.
+				// The receipt records the decision; `park.from` records where a wake resumes, so the phase stays `needs-human`.
 				doc.gates.spec = specReceipt(at);
 			},
 		});
@@ -184,16 +142,14 @@ const specGate: JobHandler = async (task, runtime, context) => {
 	}
 	const frozenAt = runtime.now();
 	await runtime.commit(async (tx) => {
-		// The one sanctioned cross-family read: the plan is read in the commit that freezes it, so an amendment that
-		// landed before this commit is what the job approves, and one that lands after cannot change it.
+		// The one sanctioned cross-family read: the plan is read in the commit that freezes it, so an amendment cannot slip
+		// between the two.
 		const plan = await tx.doc(PlanDoc, planId, ABSENT_PLAN_SEED);
 		if (isUncommittedPlan(plan)) {
 			throw new Error(`plan ${planId}: the spec gate approved a plan that was never committed`);
 		}
-		// The draft is a transaction-scoped proxy; the job document stores a plain JSON copy of the committed plan.
-		// The digest comes from the document's own `planDigest`, written by the verb in the same commit as this content:
-		// the approval signal's digest named the bytes the *approve* commit saw, and an amendment between that commit and
-		// this one would leave it naming bytes this freeze never stored. The document's digest always names these bytes.
+		// The draft is a transaction-scoped proxy; the job document stores a plain JSON copy, with the document's own
+		// `planDigest`, written by the verb in the same commit, which always names these bytes.
 		const approvedPlan: ApprovedPlan = {
 			plan: JSON.parse(JSON.stringify(plan.plan)) as PlanContent,
 			planDigest: plan.planDigest,
@@ -232,9 +188,7 @@ const promoteGate: JobHandler = async (task, runtime, context) => {
 	}, context);
 };
 
-/** PROMOTE: spawn the landing child in GREEN's conversation and join it; only a completed landing ends the job
- * `proved` and mints `JobDoc.promotion` (R-6.3). A refused landing parks `promote-unsatisfied`; any other fault parks
- * `failed`, the join helper's default. */
+/** PROMOTE: spawn the landing child in GREEN's conversation and join it; only a completed landing ends the job `proved`. */
 function promotePhase(promoteTask: PromoteTaskToken): JobHandler {
 	return async (task, runtime, context) => {
 		const { planId } = task.input;
@@ -286,13 +240,8 @@ const needsHuman: JobHandler = async (task, runtime, context) => {
 };
 
 /**
- * The abort handler: one commit that records the outcome on the job and settles the task `aborted`.
- *
- * An abort handler runs in a fresh invocation after the abort mark, once the job's owned work has drained, and it may
- * not sleep or wait — so this is the only shape it can take. The engine runs the promote child's own abort handler
- * first (its settled `aborted` result is durable), so a `landed` or `unknown` effect is journaled as
- * `JobDoc.divergence` in this same terminal commit (R-6.9); `not-landed` leaves none. A missing or still-live child
- * simply means the job never reached the landing, which is a plain aborted settle.
+ * The abort handler: one commit that records the outcome on the job and settles the task `aborted`; a `landed` or
+ * `unknown` effect is journaled as `JobDoc.divergence` in that same commit (R-6.9).
  */
 const abortJob: JobHandler = async (task, runtime, context) => {
 	const { planId } = task.input;
@@ -306,10 +255,8 @@ const abortJob: JobHandler = async (task, runtime, context) => {
 };
 
 /**
- * The divergence an aborted promotion left, when the checkpoint's child is a terminal promote with `landed`/`unknown`.
- *
- * Every read is guarded: the child may be absent, still live, or fail to read, and none of those is a divergence to
- * record — the abort still settles plainly.
+ * The divergence an aborted promotion left, when the checkpoint's child is a terminal promote with `landed`/`unknown`;
+ * every read is guarded, so an absent or unreadable child simply records nothing.
  */
 async function observeAbortedPromotion(
 	task: JobTaskRecord,

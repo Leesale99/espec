@@ -1,32 +1,7 @@
 /**
- * The dashboard source: composition turns the open machine's watches into the UI zone's plain boundary.
- *
- * What: `createDashboardSource(machine, { planId, context })` produces a `DashboardSource` — one read of committed state
- * (`snapshot()`) and one frame tick (`subscribe()`) — for the one plan the projection displays. A frame reads `PlanDoc`,
- * `JobDoc`, and `ProofDoc` through `observeDoc`, inspects the task graph exactly once through `observeTaskGraph`, takes
- * the plan's newest reconciliation verdict — the committed `JobDoc.divergence` record when the abort path journaled one,
- * otherwise the newest `ReconciliationEvent` for the plan on the root conversation — and maps all of it to `JobSnapshot`
- * values.
- * Why: only composition may touch the Harness and storage, while the dashboard must receive plain values and verb *names*
- * (AGENTS.md rule 7, D5). This file is the whole crossing: it returns no Harness, storage or watch handle, and no
- * controller method — the verb list is `GATE_VERBS`, checked against `keyof Controller` at compile time below. The
- * machine it is opened over carries the controller too, so the projection's input seam names the capability a regression
- * would reach for; the suite replaces every verb with a thrower and proves the projection never calls one (R-8.5).
- *
- * Two rules make the frame honest rather than inferred. Phase conversations come from `JobDoc.runs` alone (D1/R-8.6):
- * `observeCommits` is a tick source only, so no `CommitPublication` or its changes are ever read to discover a
- * conversation. And the divergence is the verdict the machine actually recorded — the abort's job record or a
- * `ReconciliationEvent` on the root conversation — never a `consistent` value invented for a target nobody probed.
- *
- * A session exposes no cross-family document-key scan, so the source is opened for one planId rather than enumerating
- * plans; the host that knows which plan it is looking at decides. The entry scan is not windowed: a fixed page count
- * would turn a durable verdict into a silent `null` once enough unrelated gate decisions accumulated behind it, so the
- * descending scan follows the entries API's cursor to the oldest entry (local MVP scale; see `latestDivergence`).
- *
- * Depends on: pi-durable's observation surface (`observeDoc`, `observeCommits`, `observeTaskGraph`) and entry cursor, the
- * state barrel's doc families and entry token, the ui barrel's boundary types, `controller.ts` for the verb type, and
- * `main.ts` for the session context type. Consumers: `composition/index.ts` and, through the barrel, the host that
- * renders a dashboard.
+ * The dashboard source: composition turns the open machine's watches into the ui zone's plain boundary. It returns no
+ * Harness or watch handle and no controller method — verb names only (rule 7) — and phase conversations come from
+ * `JobDoc.runs` alone, never from commit publications (D1/R-8.6).
  */
 import {
 	ROOT_CONVERSATION_ID,
@@ -67,12 +42,8 @@ import type { EspecContext } from "./main.ts";
 
 /**
  * The machine a dashboard source is opened over: the Harness that answers its reads, and the controller whose verbs it
- * must never call.
- *
- * Why hold the controller at all: the seam is where a regression would reach for a capability. Naming it here means a
- * projection that gained a verb dependency would do so through `machine.controller`, which `tests/ui.test.ts` replaces
- * with a recorder that throws — so the failure names the verb instead of passing through dead code (R-8.5). No
- * controller method ever leaves this file: the source still returns plain values and verb names only (rule 7).
+ * must never call. Holding the controller names the capability a regression would reach for; the ui suite replaces
+ * every verb with a thrower (R-8.5).
  */
 export type DashboardMachine = {
 	readonly harness: Harness;
@@ -146,8 +117,8 @@ function runSummary(run: JobDocValue["runs"][number]): RunSummary {
 }
 
 /**
- * The proof verdict: the supervisor's joined receipt when it exists, else the ProofDoc's verdict with the count of its
- * own outcomes for that attempt. Both are committed evidence; the receipt wins because it is what the gate read (D6).
+ * The proof verdict: the supervisor's joined receipt when it exists, else the ProofDoc's own verdict. Both are
+ * committed evidence; the receipt wins because it is what the gate read (D6).
  */
 function proofSummary(job: JobDocValue | undefined, proof: ProofDocValue | undefined): ProofSummary | null {
 	const receipt = job?.proof;
@@ -218,11 +189,8 @@ function jobSnapshot(input: {
 }
 
 /**
- * Build the projection source a dashboard may hold: plain snapshots, frame ticks, and verb names only.
- *
- * Every watch is attached and released inside one read or one subscription: `snapshot()` takes an observation per
- * document address and inspects the graph once, then detaches all of them; `subscribe()` holds one commit observation
- * until its detach. Nothing else stays attached, so a closed projection leaves no watcher behind.
+ * Build the projection source a dashboard may hold: plain snapshots, frame ticks, and verb names only. Every watch is
+ * attached and released inside one read or one subscription, so a closed projection leaves no watcher behind.
  */
 export function createDashboardSource(machine: DashboardMachine, options: DashboardSourceOptions): DashboardSource {
 	const { harness } = machine;
@@ -252,13 +220,9 @@ export function createDashboardSource(machine: DashboardMachine, options: Dashbo
 	}
 
 	/**
-	 * The newest reconciliation verdict `composition/reconcile.ts` appended for this plan: the crash backstop's record.
-	 *
-	 * A read, never a write: the projection never reconciles and never repairs. The scan is newest-first and unbounded in
-	 * entries — it follows the entries API's cursor to the root's oldest entry instead of stopping at a fixed page —
-	 * because a verdict is journaled once per plan and observed head and unrelated gate decisions keep arriving after it.
-	 * A fixed 200-entry window read a real divergence as `null` after enough traffic, so only exhaustion or a match ends
-	 * the scan. Local MVP scale: a root's entry count is small enough that the worst case is one cheap ordered scan.
+	 * The newest reconciliation verdict `composition/reconcile.ts` appended for this plan: a read, never a write. The scan
+	 * follows the entries cursor to the oldest entry because a fixed window would read a real divergence as `null` once
+	 * enough unrelated gate decisions accumulated behind it.
 	 */
 	async function latestDivergence(): Promise<DivergenceSummary | null> {
 		const root: Conversation | undefined = await harness.conversation(ROOT_CONVERSATION_ID, context);
@@ -303,8 +267,8 @@ export function createDashboardSource(machine: DashboardMachine, options: Dashbo
 
 	/**
 	 * Frame ticks: one stored commit is one frame. The publication's changes are deliberately never inspected — the tick
-	 * only says "something committed", and `snapshot()` re-reads the documents it renders (R-8.6). The microtask keeps the
-	 * listener off the engine's own dispatch, and the detach is idempotent.
+	 * only says "something committed" and `snapshot()` re-reads (R-8.6); the microtask keeps the listener off the engine's
+	 * own dispatch.
 	 */
 	function subscribe(listener: () => void): () => void {
 		let active = true;

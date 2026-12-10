@@ -1,9 +1,8 @@
 # espec — product overview
 
-A high-level, non-authoritative tour of the product: what it is, the architecture at a glance, the user flow, and
-what it does and does not claim. [`DESIGN_FROM_ZERO.md`](DESIGN_FROM_ZERO.md) is authoritative where this file is
-imprecise; [`../AGENTS.md`](../AGENTS.md) is authoritative on ownership and file shape. This document exists so a
-newcomer (or a fresh agent session) can orient in five minutes before reading the design.
+A high-level, non-authoritative tour: what it is, the architecture at a glance, the user flow, and what it does and
+does not claim. [`DESIGN_FROM_ZERO.md`](DESIGN_FROM_ZERO.md) is authoritative where this file is imprecise;
+[`../AGENTS.md`](../AGENTS.md) is authoritative on ownership and file shape. Five-minute orientation, nothing more.
 
 ## What it is
 
@@ -11,8 +10,8 @@ A **local, single-machine executable-specification harness**. You hand it a plan
 RED → GREEN → PROVE loop where agents propose but only *mechanical evidence* plus *human gates* advance the work.
 
 The core bet: **the workflow itself is engine code, not a prompt.** The loop is a tree of durable tasks on
-`@earendil-works/pi-durable@1.8.0`. If the process dies mid-run, the job resumes exactly where it was — parked on
-the same typed signal, with receipts intact.
+`@earendil-works/pi-durable@1.8.0`. If the process dies mid-run, the job resumes parked on the same typed signal,
+receipts intact.
 
 ## The three actors
 
@@ -53,12 +52,10 @@ the same typed signal, with receipts intact.
         Import direction is DOWNWARD ONLY. Each zone is a barrel.
 ```
 
-**Each phase conversation is 100% reconstructible from committed state**: sections render `PlanDoc`/`JobDoc` by
-`planId` → same doc ⇒ same prompt. No transcript ever reaches the next phase.
+**Each phase conversation is reconstructible from committed state**: sections render `PlanDoc`/`JobDoc` by
+`planId`, so same doc ⇒ same prompt. No transcript ever reaches the next phase.
 
 ## The user flow
-
-What a session feels like:
 
 ```
  you: commitPlan(planId, plan)      ← the plan is validated & committed with its job task
@@ -85,9 +82,8 @@ What a session feels like:
    terminal
 ```
 
-**Nobody can skip a gate.** Each verb first checks (outside any commit) that the job is actually parked in the
-phase it addresses — an early `approve` is a typed refusal with zero writes, not a latched signal authorising a
-gate nobody saw.
+**Nobody can skip a gate.** Each verb first checks (outside any commit) that the job is parked in the phase it
+addresses — an early `approve` is a typed refusal with zero writes, not a latched signal for a gate nobody saw.
 
 ## The five durable notions
 
@@ -107,15 +103,17 @@ gate nobody saw.
 - ✅ **Conflict-free landing by construction**: RED works in a `/spec`-scoped worktree, GREEN in a `/src`-scoped one;
   the union view is what PROVE inspects.
 - ⚠️ **Not claimed**: that a dedicated RED agent outperforms one conversation (open architectural bet); that passing
-  tests mean intent (human gates are the default and load-bearing; a human may explicitly delegate gates to an LLM
-  judge per job, journaled with digest, always keeping race rights — delegation is recorded, never silent); that text
-  guards are proofs (they are tripwires).
+  tests mean intent (human gates are load-bearing; a human may delegate them to an LLM judge per job, journaled with
+  digest, keeping race rights — recorded, never silent); that text guards are proofs (they are tripwires).
 
 ## Where the build stands
 
-- `src/` **does not exist yet** — the v2 tree was removed (`tag v2-final`). Only docs and pinned dependencies are present.
-- Build order: **P0** scaffold → **P1** state vocabulary → **P2** supervisor skeleton (gates/parks, no
-  model) → **P3** RED → **P4** GREEN → **P5** PROVE → **P6** PROMOTE + reconcile → **P7** composition root
-  (lock/SQLite/verbs) → **P8** UI → **P9** guards → **P10** fault drills. Guards land *with* each phase that crosses
-  a boundary, not at P9.
-- Deferred by design: sandbox tiers, remote tier, TUI/CLI client, spec kits (CTRF/F2P), steering, compaction tuning.
+The MVP is built. All five zones (`composition`, `state`, `workflow`, `context`, `ui`) exist and the loop runs end to
+end: 45 source files, 20 test files, and the TLA+ mechanism specs in `spec/`.
+
+- **Landed in MVP scope**: the loop, gates and parks, guards, fault drills, plus D22 (the TLA+ specs) and D23 (the
+  `JobBackend` port with its host backend).
+- **Designed but unbuilt (post-MVP)**: D24, D25, D26's expiry verb, and D23's sandbox backends.
+- **Settled and implemented**: D27 (composition validation windows) and D28 (freeze-digest hardening).
+
+[`history/PLAN_FROM_ZERO.md`](history/PLAN_FROM_ZERO.md) is the archived P0–P10 build record — history, not status.

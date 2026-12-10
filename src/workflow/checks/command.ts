@@ -1,23 +1,6 @@
-/**
- * `espec.check.command` — the evidence check PROVE runs: one plan-declared command in the union workspace, journaled
- * as a typed outcome.
- *
- * What: a conversation-owned check task that runs its `command` through `runtime.env()` (PROVE's conversation, whose
- * `SandboxDoc` is the backend's union view) on the shared intent → effect → outcome skeleton, passing exactly when the
- * command exits zero, and recording the exit code and the streamed output reference in its terminal result.
- * Why: PROVE is the only phase with no agent, so every verdict must rest on a child check task journaled before the
- * supervisor reads it (D6) — and a nonzero exit is evidence, not a fault: the task still settles `completed` with
- * `passed: false` (example 32), which is what lets a failed proof park *with* the evidence rather than instead of it.
- * The command is the plan's frozen text, never a model argument, so the check and the plan cannot disagree about what
- * "proved" means. The environment is resolved inside the effect, so a missing environment or a spawn failure becomes a
- * non-passing outcome instead of an untyped fault before the intent commit.
- *
- * The exec trust boundary: `prove[].command` is human-committed plan content, so it runs with the union checkout as its
- * cwd but is not path-restricted. That reach is inherent to running a declared command and is the plan author's trust,
- * not a T0 gap (T0 scopes tool *writes*, D13).
- * Depends on: the checks skeleton, the state barrel's plan/check vocabulary, and pi-durable's task DSL. Consumers:
- * `workflow/prove.ts` (spawns it), the PROVE suite, and the guard suite's rule-3 assertion.
- */
+/** `espec.check.command` — the evidence check PROVE runs: one plan-declared command in the union workspace, journaled as
+ * a typed outcome that passes exactly on exit zero, a nonzero exit being evidence rather than a fault. Its command is
+ * human-committed plan content, so it runs unrestricted as the author's trust. */
 import { defineTask } from "@earendil-works/pi-durable";
 import type { CheckInput, CheckResult, CheckState } from "./skeleton.ts";
 import { checkKey, commandCheck } from "./skeleton.ts";

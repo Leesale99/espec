@@ -1,17 +1,6 @@
 /**
- * The host job backend — git worktrees and a path-scoped environment — the only file in the tree that invokes git.
- *
- * What: `createHostBackend({ repository, worktrees?, base? })` implements the `JobBackend` port for `host`. `prepareJob`
- * creates the feature branch and three detached worktrees at one base (`spec`, `src`, `union`) idempotently, and
- * recomputes the union view as `base ∘ /spec ∘ /src` so PROVE verifies exactly what the landing will produce; `envFor`
- * scopes a `NodeExecutionEnv` to the reference's directory (T0, D13), resolving symlinks; `land` applies the two diffs
- * in that same order then merges into the target, refusing a moved target; `verify` classifies read-only; `close`
- * removes a worktree.
- * Why: D23 gives one backend per job every external effect except checks, so the workflow never sees git and the
- * sandbox tiers stay drop-ins. Keeping every `git` invocation here is what the guard asserts. Worktrees are detached
- * because git refuses two on one branch, and the overlay is recomputed so reattach stays honest.
- * Depends on: node `child_process`/`fs`/`path`, pi-durable's env types, the state barrel, and `jobBranch`.
- * Consumers: composition (Phase 7) and the RED/PROVE/PROMOTE suites.
+ * The host job backend — git worktrees and a path-scoped environment — the only file in the tree that invokes git, so
+ * the workflow never sees it and the sandbox tiers stay drop-ins (D23).
  */
 import { execFile as execFileCallback } from "node:child_process";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
@@ -47,11 +36,8 @@ export type HostBackendOptions = {
 };
 
 /**
- * The one shape a planId may have here: a kebab-case path and ref segment.
- *
- * Phase 7's `commitPlan` is the admission validator (the seed's shape); this check is defense in depth, because a planId
- * becomes `<worktrees>/<planId>` and `refs/heads/<branch>` in this file, and `../` or a ref-hostile character would
- * escape the worktrees root before git could refuse the branch.
+ * The one shape a planId may have here: a kebab-case path and ref segment. `commitPlan` validates the seed, so this is
+ * defense in depth — the planId becomes a directory name and a branch ref in this file.
  */
 const SAFE_PLAN_ID = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -73,12 +59,8 @@ function checkedPlanId(planId: string): string {
 }
 
 /**
- * The environment every git invocation runs with: the host's, minus any `GIT_*` variable.
- *
- * `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` and their siblings override the repository a
- * command operates on, so an inherited one would silently point the backend at another checkout. A developer's shell
- * config (or a git hook's environment) must never decide where a job's worktrees live, so nothing ambient may reach
- * git. Exported for the test fixture, which runs git with the same rule.
+ * The environment every git invocation runs with: the host's, minus any `GIT_*` variable, because an inherited one would
+ * silently point the backend at another checkout. Exported for the test fixture, which runs git with the same rule.
  */
 export function gitEnvironment(): NodeJS.ProcessEnv {
 	const environment: NodeJS.ProcessEnv = {};
@@ -104,10 +86,8 @@ async function git(cwd: string, args: readonly string[]): Promise<string> {
 }
 
 /**
- * The base commit of a job: explicitly chosen, or the repository's HEAD at preparation.
- *
- * A rerun reattaches against this value and fails closed if HEAD moved. Base resolution stays here, in `prepareJob`:
- * `commitPlan` freezes the plan's workspace, never a resolved SHA, so the host's base (or HEAD at preparation) is used.
+ * The base commit of a job: explicitly chosen, or the repository's HEAD at preparation. A rerun reattaches against this
+ * value and fails closed if HEAD moved.
  */
 async function resolveBase(repository: string, base: string | undefined): Promise<string> {
 	return base ?? (await git(repository, ["rev-parse", "HEAD"]));
@@ -122,12 +102,9 @@ function worktreePaths(root: string): { spec: string; src: string; union: string
 type WorktreeChange = { status: string; from?: string; to: string };
 
 /**
- * Every way a phase worktree differs from the job's base commit: tracked modifications/deletions (including renames)
- * from `git diff --name-status`, plus untracked files from `git ls-files --others`.
- *
- * `-z` is load-bearing: it keeps paths NUL-separated, so whitespace and newlines in a filename cannot be confused with
- * the record separator. Ignored files are excluded (`--exclude-standard`), because a build artifact is not a change the
- * phase declared — copying `node_modules` into the union view would defeat the point.
+ * Every way a phase worktree differs from the job's base commit: tracked changes from `git diff --name-status` plus
+ * untracked files from `git ls-files --others`. `-z` keeps paths NUL-separated, and ignored files are excluded because a
+ * build artifact is not a change the phase declared.
  */
 async function worktreeChanges(worktree: string, base: string): Promise<WorktreeChange[]> {
 	const changes: WorktreeChange[] = [];
@@ -274,8 +251,8 @@ function denied(path: string, root: string): Promise<ReturnType<typeof err<never
 
 /**
  * Confine an environment's path mutations to `root` (T0, D13): reads stay free, every create/change/remove is checked
- * (after symlink resolution) and fails `permission_denied` outside the scope. A real sandbox replaces this wrapper.
- * `exec` is scoped by cwd, not path: the capture command is human-committed plan content (the plan author's trust).
+ * after symlink resolution and fails `permission_denied` outside the scope. `exec` is scoped by cwd, not path: the
+ * capture command is human-committed plan content.
  */
 function scopedEnv(base: ExecutionEnv, root: string): ExecutionEnv {
 	const overrides: Partial<ExecutionEnv> = {
@@ -381,10 +358,8 @@ class HostBackend implements JobBackend {
 	}
 
 	/**
-	 * The reference's environment, with the scope root resolved through symlinks.
-	 *
-	 * Realpathing the root keeps the lexical containment test honest on hosts whose temp or checkout paths are themselves
-	 * links (`/var` → `/private/var` on macOS), and it is what makes `writableWithin()` compare resolved paths.
+	 * The reference's environment, with the scope root resolved through symlinks so the lexical containment test stays
+	 * honest on hosts whose checkout paths are themselves links (`/var` → `/private/var` on macOS).
 	 */
 	envFor(ref: SandboxRef): JobExecutionEnv | undefined {
 		if (ref.kind === "sandbox") return undefined;
@@ -394,11 +369,9 @@ class HostBackend implements JobBackend {
 	}
 
 	/**
-	 * Apply RED's `/spec` diff then GREEN's `/src` diff to the feature branch, then merge it into the target (R-6.11):
-	 * the union view's order, so the merged tree is exactly what PROVE verified. The branch advances through a
-	 * short-lived worktree (it is checked out nowhere else); an empty overlay commits nothing, so a resume after a crash
-	 * between the branch commit and the merge is idempotent, and `--no-ff` records exactly one merge commit.
-	 * R-6.2: a moved target or a checkout not on the declared target is refused before any write, never force-merged.
+	 * Apply RED's `/spec` diff then GREEN's `/src` diff, then merge into the target (R-6.11) in the union view's order,
+	 * so the merged tree is exactly what PROVE verified. A moved target or a checkout not on the target is refused
+	 * before any write (R-6.2), and an empty overlay commits nothing, so a resume after a crash is idempotent.
 	 */
 	async land(input: JobLandInput): Promise<JobLandResult> {
 		const planId = checkedPlanId(input.planId);
@@ -451,8 +424,8 @@ class HostBackend implements JobBackend {
 
 	/**
 	 * Read-only verification (R-6.5): with a receipt tip, `consistent` when the target is or descends from it and
-	 * `target-diverged` otherwise; without one, `landed-unreceipted` when the source tip is reachable from the target
-	 * and `unknown` when it is not. A probe failure is `unknown`, never a guess; nothing here writes.
+	 * `target-diverged` otherwise; without one, `landed-unreceipted` when the source tip is reachable from the target and
+	 * `unknown` when it is not. A probe failure is `unknown`, never a guess, and nothing here writes.
 	 */
 	async verify(input: JobVerifyInput): Promise<JobVerifyResult> {
 		const repository = this.#repository;

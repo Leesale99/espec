@@ -1,18 +1,4 @@
-/**
- * The Workflow zone's public surface, and the only way into `src/workflow/`.
- *
- * What: the durable task tree — the job supervisor, the phase tasks (red, green, prove), promote, and the evidence
- * checks under `checks/` — expressed in pi-durable's task DSL, plus the gate and park key helpers the controller verbs
- * derive their signal addresses with, and `createWorkflowTasks(backend)`, the one place a host assembles the tree around
- * its job backend (D23: RED's, GREEN's and PROVE's definitions are backend-parameterized).
- * Why: the RED/GREEN/PROVE loop is engine code, not a prompt, so its spawn/join decisions, gates, and parks live here
- * and nowhere else. This barrel is how composition sees them: the task tokens a registry installs, the `JobInput`
- * admission freezes, and exactly the key derivation the Phase-7 verbs need (R-7.5) — `gateEntryKey`/`nextEntry` for
- * `approve`/`promote`, `humanKey`/`retryKey` for `intervene`/`retry` — so a sleeping gate or park and the verb that
- * answers it compute one address from one committed receipt. The spawn/join/park helpers stay private: nothing outside
- * this zone may make a job wait.
- * Consumers: composition (the registry and the verbs) and the guard suite that asserts the zone's boundaries.
- */
+/** The Workflow zone's public surface: the durable task tree, the backend-bound tokens, and the gate and park key helpers. */
 import type { JobBackend } from "../state/index.ts";
 import { createJobTask, type JobTaskToken } from "./job.ts";
 import { createRedTask, type RedTaskToken } from "./red.ts";

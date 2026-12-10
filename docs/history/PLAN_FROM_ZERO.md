@@ -1,5 +1,8 @@
 # espec — build plan from zero (local MVP)
 
+> **Archived build record.** The build this plan describes is complete — P0–P10 all landed. It is kept for history
+> and is no longer a status document; see `docs/OVERVIEW.md` for where the build stands.
+
 This plan operationalizes `docs/DESIGN_FROM_ZERO.md` into eleven phases a builder can execute and a reviewer can
 tick off. It builds the **local MVP only**: the RED/GREEN/PROVE loop as durable engine code on
 `@earendil-works/pi-durable@1.8.0`, the session doc families and signal vocabulary, the controller verbs, the

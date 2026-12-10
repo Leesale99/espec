@@ -1,24 +1,13 @@
 /**
- * Signal tokens — every human decision the workflow accepts, as typed durable signals, and their derived keys.
- *
- * What: the five `espec.*` signals with pi-schema payloads, the `SignalPayload` union a `GateDecision` records, and
- * the two pure key functions every gate and every verb use.
- * Why: gates are not prompt strings a model may soften; they are `defineSignal` tokens delivered under a
- * deterministic key that both sides derive from committed receipts, so a verb and a sleeping task cannot disagree
- * about the address (D3/D5). One planId is one job lifecycle, so keys derive from the planId alone plus the gate's
- * entry counter: entry 1 is the plan key, and a re-opened gate sleeps on `attemptSignalKey(planId, entry)` with the
- * entry read from the receipt. These two functions are the only place in `src/` that builds a gate key.
- * Depends on: pi-durable's signal DSL and pi-schema. Consumers: the controller verbs (deliver), the JobTask and the
- * phase tasks (park and read), and `entries.ts` (the `GateDecision` payload type and its validator).
+ * Signal tokens — every human decision the workflow accepts, plus the two pure key functions that are the only place
+ * in `src/` a gate key is built.
  */
 import { bool, num, obj, oneOf, opt, str, type Static } from "@earendil-works/pi-schema";
 import { defineSignal } from "@earendil-works/pi-durable";
 
 /**
- * The plan-gate payload: who asked for the job to start, and when they asked.
- *
- * The payload schemas are exported inside the zone (not through the barrel) so `entries.ts` can validate a
- * `GateDecision` payload against exactly the shape the signal delivers, instead of a second copy that could drift.
+ * The plan-gate payload. These schemas are exported inside the zone only, so `entries.ts` validates a payload against
+ * exactly the shape the signal delivers rather than a copy that could drift.
  */
 export const StartRequestSchema = obj({
   by: str({ description: "Who asked for the job to start." }),
@@ -35,11 +24,8 @@ export const StartRequest = defineSignal({
 });
 
 /**
- * The spec gate's decision on the RED evidence, carrying the digest of the plan the human approved.
- *
- * Why the digest is required rather than optional: the approval freezes a plan, and a receipt that cannot name the
- * bytes it froze lets an amendment slip between the approval and the freeze (Z3). A disapproval carries the digest
- * of what it rejected.
+ * The spec gate's decision on the RED evidence, carrying the digest of the plan the human approved: a receipt that
+ * cannot name the bytes it froze lets an amendment slip between approval and freeze (Z3).
  */
 export const SpecApprovalSchema = obj({
   approved: bool(),
@@ -111,22 +97,15 @@ export type SignalPayload =
   | HumanInterventionValue;
 
 /**
- * The key of one entry of a plan's gate: the planId and the gate's committed entry number.
- *
- * Why the entry is in the key: a re-opened gate must be addressable separately from the entry it replaces, and the
- * number comes from the receipt both the sleeping task and the delivering verb read, so no coordination is needed.
- * Distinct planIds and distinct entries therefore differ, and delivery is idempotent per entry.
+ * The key of one entry of a plan's gate: the planId and the gate's committed entry number, which both the sleeping
+ * task and the delivering verb read from the receipt, so delivery is idempotent per entry.
  */
 export function attemptSignalKey(planId: string, entry: number): string {
   return `${planId}#${entry}`;
 }
 
-/**
- * The key of a plan's first gate entry: the plan signal key of D5.
- *
- * By construction it is `attemptSignalKey(planId, 1)` — §5's "plan key" is the entry-1 key that `StartRequest`
- * uses and that `SpecApproval` uses on a gate's first entry, so there is one key vocabulary, not two.
- */
+/** The key of a plan's first gate entry: by construction `attemptSignalKey(planId, 1)`, so there is one key
+ * vocabulary, not two. */
 export function planSignalKey(planId: string): string {
   return attemptSignalKey(planId, 1);
 }

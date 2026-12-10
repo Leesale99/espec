@@ -1,15 +1,6 @@
 /**
- * The typed refusals the machine answers with: one error class per failed precondition, zero writes each.
- *
- * What: `SessionLockedError` (the session directory already has a driver), `PlanValidationError` (the seed failed
- * validation or names a backend the MVP does not implement, carrying the failing JSON Pointer), `PlanAlreadyCommittedError`
- * (one planId, one job lifecycle), `UnknownPlanError` (no committed `PlanDoc`), and `WrongGateError` (the job is not
- * parked in the phase the verb addresses, carrying expected and actual).
- * Why: a client must be able to tell a refused decision from an engine fault, and the refusal must be checkable —
- * "wrong gate" and "unknown plan" are different answers to different callers, and an admission failure must name the
- * field a human has to fix. Every verb raises these *before* its commit, so a refusal is observably zero writes.
- * Depends on: pi-schema's `ValidationError` type and the state barrel's `JobPhase` vocabulary. Consumers: the nine
- * verbs (`composition/controller.ts`), the session open (`composition/session.ts`), and the barrel's clients.
+ * The typed refusals the machine answers with: one error class per failed precondition, each raised before its commit
+ * so a refusal is observably zero writes.
  */
 import type { ValidationError } from "@earendil-works/pi-schema";
 import type { JobPhase } from "../state/index.ts";
@@ -27,10 +18,8 @@ export class SessionLockedError extends Error {
 }
 
 /**
- * A plan seed the admission validator refused, or a plan whose workspace backend the MVP does not implement.
- *
- * `path` is the first failing JSON Pointer ("" for the value itself, `/workspace/backend` for the unsupported backend),
- * so a caller can say which field to fix instead of quoting a validator dump.
+ * A plan seed the admission validator refused, or a backend the MVP does not implement; `path` is the first failing
+ * JSON Pointer, so a caller can say which field to fix.
  */
 export class PlanValidationError extends Error {
 	readonly planId: string;
@@ -78,8 +67,8 @@ export class WrongGateError extends Error {
 	/** The phase the verb addresses. */
 	readonly expected: JobPhase;
 	/**
-	 * The phase the job is actually in, or `pending` when it exists but has not yet committed its first park — the
-	 * crash-recovery edge between admission and the plan-gate sleep, not the normal path (commitPlan awaits that park).
+	 * The phase the job is actually in, or `pending` between admission and the plan-gate sleep — the crash-recovery
+	 * edge, not the normal path.
 	 */
 	readonly actual: string;
 

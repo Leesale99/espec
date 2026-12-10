@@ -1,24 +1,12 @@
 /**
- * SandboxDoc — where one phase conversation's tools are allowed to run.
- *
- * What: the conversation-scoped `espec.sandbox` document whose single latest value is a workspace reference, or null
- * while nothing resolved one.
- * Why: a job's files live in a worktree, a sandbox, or a union view of both, resolved from the conversation the tool
- * call belongs to and never from ambient process state; `fork: "current"` is what makes an intra-phase retry land in
- * the same workspace as the attempt it branched from (D1). The reference is the backend's (D23): this file names the
- * three shapes a host backend can hand back, and `composition/backend-git.ts` gives them their concrete semantics —
- * the host's union view is a third checkout with both diffs applied, not a merge. A null reference means "not
- * resolved yet", and the env callback fails closed on it.
- * Depends on: pi-durable's document DSL only. Consumers: the composition root's `env` callback, and the phase task
- * that creates the conversation and writes this document.
+ * SandboxDoc — where one phase conversation's tools may run: a workspace reference, or null while nothing resolved
+ * one. `fork: "current"` keeps an intra-phase retry in the same workspace (D1), and a null reference fails closed.
  */
 import { defineDoc } from "@earendil-works/pi-durable";
 
 /**
- * The workspace a phase conversation works in, as its backend describes it.
- *
- * `worktrees` is a plain tuple rather than a `readonly` one because pi-durable document values are plain JSON and
- * `readonly` arrays do not satisfy its `JsonObject` constraint; the value is never mutated after the write.
+ * The workspace a phase conversation works in, as its backend describes it. `worktrees` is a plain tuple because
+ * pi-durable document values are plain JSON; it is never mutated after the write.
  */
 export type SandboxRef =
   | {

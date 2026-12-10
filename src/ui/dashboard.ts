@@ -1,14 +1,6 @@
 /**
- * The dashboard projection: deterministic text from one committed snapshot, with no writes, no clock, and no gate logic.
- *
- * What: `renderDashboard(snapshot, verbs)` renders the whole loop for every plan in the snapshot — the plan summary, the
- * bracket-marked phase path, gate receipts, the park reason, phase runs, attempts, the proof verdict, the supervisor's
- * task fact, the reconciliation divergence when present, and the verb a human would run next.
- * Why: a client displays gate state and tells a human which command to run; it never runs one (AGENTS.md rule 7, D5).
- * Rendering is a pure function of committed state, so the same snapshot always yields the same text byte for byte (R-8.2)
- * — a projection of durable facts, not a chat transcript a model may soften. "Pure" is literal: no clock read, no
- * randomness, no I/O; timestamps are formatted from the values the documents already carry.
- * Depends on: `boundary.ts` types only. Consumers: `main.ts`, `index.ts`, and the ui suite.
+ * The dashboard projection: deterministic text from one committed snapshot, with no writes, no clock, and no gate logic
+ * — the same snapshot always yields the same bytes.
  */
 import type {
 	DashboardSnapshot,
@@ -147,10 +139,7 @@ function planBlock(job: JobSnapshot, verbs: readonly DashboardVerb[]): string[] 
 	return lines;
 }
 
-/**
- * Render one dashboard. The same snapshot and verb list produce identical text, byte for byte: plans are ordered by
- * planId and every value comes from committed documents or a live task fact the source read for this frame.
- */
+/** Render one dashboard: plans ordered by planId, every value from committed documents or this frame's task facts. */
 export function renderDashboard(snapshot: DashboardSnapshot, verbs: readonly DashboardVerb[]): string {
 	const plans = [...snapshot.plans].sort((left, right) =>
 		left.plan.planId < right.plan.planId ? -1 : left.plan.planId > right.plan.planId ? 1 : 0,

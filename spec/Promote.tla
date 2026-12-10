@@ -105,7 +105,7 @@
  * `RecoverDiverged`'s guard classifies the state as diverged. The correct spec explores 26 generated / 20 distinct
  * states at depth 7 clean. Any change to the promote recovery mechanism re-runs `pnpm tla` plus these broken-variant
  * checks; TLC is not part of `pnpm test`. Checked under TLC 2.0 (tla2tools.jar, TLA+ Tools 2.0 2026-12-06, rev
- * ee917f6) on OpenJDK 21.0.13.1, the toolchain `scripts/tlc.ts` and `docs/PLAN_FROM_ZERO.md` pin.
+ * ee917f6) on OpenJDK 21.0.13.1, the toolchain `scripts/tlc.ts` and `docs/history/PLAN_FROM_ZERO.md` pin.
  *)
 EXTENDS Naturals, TLC
 

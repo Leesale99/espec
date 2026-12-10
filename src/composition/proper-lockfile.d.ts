@@ -1,10 +1,6 @@
 /**
- * Ambient types for `proper-lockfile` 4.1.2, which ships none.
- *
- * What: the two members this zone uses — `lock` resolving to a release function, and its options.
- * Why: the dependency is pinned and untyped, and a session lock must be readable as code rather than as a dynamic
- * import; a local declaration keeps the one call site typed without a `createRequire` (guard-forbidden) or a cast.
- * Depends on: nothing. Consumers: `src/composition/session.ts` only.
+ * Ambient types for `proper-lockfile` 4.1.2, which ships none: the two members the session lock uses, kept typed
+ * without a `createRequire` (guard-forbidden) or a cast.
  */
 declare module "proper-lockfile" {
 	export type LockOptions = {

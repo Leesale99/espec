@@ -1,13 +1,6 @@
 /**
- * ProofDoc — the mechanical verdict on one plan's work, with the evidence behind it.
- *
- * What: one `CheckOutcome` per journaled evidence check per attempt, and the single verdict receipt PROVE settles.
- * Why: PROVE is the only phase with no agent. Its authority is the journaled outcome of child check tasks (D6),
- * so the verdict must be a committed document that no model writes and every gate reads as a receipt rather than
- * recomputes. Checks accumulate across attempts (each outcome carries its own `attempt`), so a retry adds evidence
- * instead of erasing the failed run that justified it.
- * Depends on: pi-durable's document DSL only. Consumers: `workflow/prove.ts` (sole writer), the promote gate, the
- * phase sections, the guard suite, and UI watchers.
+ * ProofDoc — the mechanical verdict on one plan's work, with the journaled evidence behind it: PROVE is the only
+ * phase with no agent, so its authority is check-task outcomes and never a model's prose (D6).
  */
 import { defineDocFamily } from "@earendil-works/pi-durable";
 

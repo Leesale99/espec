@@ -1,14 +1,5 @@
-/**
- * The Vocabulary zone's public surface, and the only way into `src/state/`.
- *
- * What: the four doc families with their value types, the plan seed and its compiled validator, the planId-only
- * sentinel pair, `jobBranch`, the five signal tokens with `planSignalKey`/`attemptSignalKey`, the five entry tokens
- * with their validators, and the `JobBackend` port with its workspace/effect types — the typed truth of the machine.
- * Why: every other zone imports these shapes by name, so one barrel makes the contract explicit and lets each file
- * inside stay one intent. This zone may import pi-durable's DSL and pi-schema and nothing else of ours; it owns no
- * task, no writer, and no clock, so a shape can be read without opening a session. Consumers: composition,
- * workflow, context, and the ui boundary types.
- */
+/** The Vocabulary zone's public surface: the doc families and their value types, the plan seed, the signals and keys,
+ * the entries, and the `JobBackend` port. */
 export {
   ABSENT_PLAN_SEED,
   PlanDoc,
@@ -22,7 +13,6 @@ export {
   type PlanProveCheck,
   type PlanStep,
   type PlanWorkspace,
-  type WorkspaceBackend,
 } from "./plan.ts";
 export {
   JOB_PHASES,
@@ -72,14 +62,11 @@ export {
   GateDecision,
   GateDecisionValidator,
   PlanEvent,
-  PlanEventValidator,
   ProofEvent,
-  ProofEventValidator,
   RECONCILIATION_KINDS,
   ReconciliationEvent,
   ReconciliationEventValidator,
   ToolAudit,
-  ToolAuditValidator,
   type GateDecisionData,
   type GateVerb,
   type PlanEventData,

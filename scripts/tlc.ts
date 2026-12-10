@@ -19,7 +19,7 @@
  * `/usr/local/opt/openjdk*`, unversioned before versioned, versions descending). Every candidate must pass the same
  * version probe and the resolved path is spawned directly, so the stub is never selected and PATH is never mutated.
  * Depends on: `node:child_process`, `node:fs`, `node:os`, `node:path`, and a Java 11+ runtime. Consumers: a developer or
- * CI with a JDK, per `docs/PLAN_FROM_ZERO.md` ("TLC is not part of a phase's exit bar — run where a JDK exists").
+ * CI with a JDK, per `docs/history/PLAN_FROM_ZERO.md` ("TLC is not part of a phase's exit bar — run where a JDK exists").
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";

@@ -1,19 +1,7 @@
 /**
- * The `JobBackend` port — the vocabulary of one job's workspace lifecycle, with no implementation.
- *
- * What: the types a host backend implements for one admitted plan: `prepareJob` (the feature branch, the RED and GREEN
- * worktrees and the union view), `envFor` (a scoped execution environment per workspace reference), `land` and
- * `verify` (the one external effect and its read-only probe), and `close`.
- * Why: the workflow must reach a workspace without knowing whether it is a host worktree, a microVM or a remote runner
- * (D23). Keeping the port here makes it state vocabulary every zone can name; git, sandbox APIs and process spawning
- * live only in `composition/backend-git.ts` (and, post-MVP, the sandbox backends), so `workflow/promote.ts` can call
- * `land`/`verify` without importing an executor and `composition/reconcile.ts` can probe read-only through the same
- * seam. `JobLandingRefused` is the port's one typed refusal, so the workflow can distinguish a fail-closed landing from
- * an infrastructure fault without importing the implementation.
- * Depends on: the plan workspace vocabulary, the sandbox reference vocabulary, and pi-durable's root types (the
- * environment type is derived from `HarnessOptions["env"]`, so this file needs no `/env` import). Consumers:
- * `composition/backend-git.ts` (the host implementation), `workflow/red.ts` (through its factory), the env callback,
- * `workflow/promote.ts` and the guard suite.
+ * The `JobBackend` port — one job's workspace lifecycle as types, with no implementation. Keeping it in the
+ * vocabulary is what lets `workflow/promote.ts` land through a seam while git lives only in `composition/backend-git.ts`
+ * (D23).
  */
 import type { HarnessOptions } from "@earendil-works/pi-durable";
 import type { PlanWorkspace } from "./plan.ts";
@@ -29,12 +17,8 @@ export type JobPrepareInput = {
 };
 
 /**
- * The three workspace references `prepareJob` returns, all detached at the job's base commit.
- *
- * `spec` is RED's whole world, `src` is GREEN's, and `union` is the view PROVE reads (a third checkout on the host
- * backend, with the two worktree diffs overlaid on every `prepareJob`). The refs are `SandboxRef` values, so a phase
- * writes one into its
- * conversation's `SandboxDoc` and the env callback resolves exactly what the backend provisioned.
+ * The three workspace references `prepareJob` returns, all detached at the job's base commit: `spec` is RED's world,
+ * `src` is GREEN's, and `union` is the view PROVE reads.
  */
 export type JobWorkspace = {
 	planId: string;
@@ -68,12 +52,9 @@ export type JobLandResult = {
 };
 
 /**
- * The one typed landing failure: the declared target moved, so the landing fails closed (R-6.2).
- *
- * Why it lives in the vocabulary rather than in the host backend: `workflow/promote.ts` must tell a refused landing
- * (a `promote-unsatisfied` park) from an infrastructure fault (a `failed` park), and the workflow zone may not import
- * composition. The class is the port's contract, so every backend refuses in the same type; the host backend is the
- * only implementation today. No force-merge and no reset ever repairs this — the human does.
+ * The one typed landing failure: the declared target moved, so the landing fails closed (R-6.2). It lives here so the
+ * workflow can tell a refused landing from an infrastructure fault without importing composition; no force-merge or
+ * reset ever repairs it — the human does.
  */
 export class JobLandingRefused extends Error {
   /** The plan whose landing was refused. */
@@ -113,11 +94,8 @@ export type JobVerifyResult = {
 };
 
 /**
- * One job's workspace backend.
- *
- * `prepareJob` is idempotent by the job workspace key (the deterministic branch): a rerun reattaches by name and
- * content and fails closed on a mismatch. `land` is the one sanctioned external effect; `verify` reads only; `close`
- * tears down what the backend provisioned.
+ * One job's workspace backend. `prepareJob` is idempotent by the deterministic branch, `land` is the one sanctioned
+ * external effect, `verify` reads only, and `close` tears down what was provisioned.
  */
 export type JobBackend = {
 	/** The workspace backend this port speaks for, matching `PlanWorkspace["backend"]`. */

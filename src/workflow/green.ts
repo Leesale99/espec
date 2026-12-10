@@ -1,22 +1,6 @@
 /**
- * GreenTask — GREEN: the attempt that implements the frozen approved plan in `/src`, then hands its worktree to PROVE.
- *
- * What: `espec.green` version 1 with four checkpoint phases that mirror RED's body: `brief` creates the attempt
- * conversation (or forks this task's latest one), configures the plan sections and the GREEN role pack, and writes
- * `SandboxDoc` only for a fresh conversation; `prepare` calls the job backend's `prepareJob` between commits and, when
- * the conversation is fresh, records the `/src` workspace reference; `prompt` admits the deterministic question with a
- * `requestId` and a `SubmissionSettled` notify key, then sleeps; `answer` authenticates the settled wake against the
- * attempt's own conversation and `requestId`, reads the assistant entry it names, and settles `implemented`, forks one
- * attempt outward, or settles a spent `budget`.
- * Why: GREEN works from the plan the spec gate froze, never a later amendment — the `espec-plan` section resolves
- * through `activePlan()`, so the committed `JobDoc.approvedPlan` wins. It spawns no evidence check child: its progress
- * checks are `run_tests` capability calls inside its own conversation (rule 5), which is why its checkpoint has no
- * `child` member. An unanswered attempt is a retry, not a failure: the model can be cut off mid-turn (#12414), so
- * attempt N+1 forks attempt N at its latest entry and keeps the same workspace through `SandboxDoc.fork: "current"`
- * until the two-attempt budget parks the job with reason `budget`.
- * Depends on: the context barrel (sections, GREEN role pack), the state barrel (`SandboxDoc`, `attemptSignalKey`,
- * plan/workspace types), the job backend port, and pi-durable's task/conversation DSL.
- * Consumers: `workflow/index.ts`'s `createWorkflowTasks(backend)` (the supervisor spawns this token) and the GREEN suite.
+ * GreenTask — GREEN: the attempt that implements the frozen approved plan in `/src`, then hands its worktree to PROVE;
+ * an unanswered attempt is a retry in a fork that keeps the workspace, not a failure.
  */
 import {
 	AssistantEntry,
@@ -100,9 +84,8 @@ function greenInstructions(planId: string, attempt: number): string {
 }
 
 /**
- * The question GREEN answers: deterministic structured text from the planId, the attempt, the start attempt, any
- * feedback, and the phase role — never a transcript. The frozen approved plan itself reaches the model through the
- * `espec-plan` section, so an amendment committed after the spec gate cannot change this attempt's instructions.
+ * The question GREEN answers: deterministic structured text from the planId and attempt, never a transcript; the frozen
+ * approved plan reaches the model through the `espec-plan` section.
  */
 export function greenPrompt(input: {
 	planId: string;
@@ -136,11 +119,8 @@ async function settle(runtime: GreenRuntime, context: GreenContext, result: Gree
 }
 
 /**
- * Retry one unanswered attempt in a fork that keeps the workspace, or settle `budget` when the budget is spent.
- *
- * The fork names the attempt it branches, so `brief` copies the `SandboxDoc` (`fork: "current"`) instead of writing a
- * second one: the same `/src` worktree carries from attempt N to attempt N+1. A spent budget is a supervisor park, not
- * a task failure — the attempt was answered by nothing, which is a human decision to retry or abandon.
+ * Retry one unanswered attempt in a fork that keeps the workspace (`fork: "current"`, one `SandboxDoc`), or settle
+ * `budget` when it is spent — a supervisor park, not a task failure.
  */
 async function retryOrBudget(
 	runtime: GreenRuntime,
@@ -173,10 +153,7 @@ async function retryOrBudget(
 	);
 }
 
-/**
- * Build GREEN for one job backend (D23). The task definition is a factory, not a constant, because `prepareJob`/`envFor`
- * are host-injected; the supervisor receives the token through `createWorkflowTasks(backend)`.
- */
+/** Build GREEN for one job backend: the definition is a factory because `prepareJob`/`envFor` are host-injected. */
 export function createGreenTask(backend: JobBackend): GreenTaskToken {
 	return defineTask<GreenInput, GreenCheckpoint, GreenResult>({
 		name: "espec.green",
@@ -354,8 +331,7 @@ export function createGreenTask(backend: JobBackend): GreenTaskToken {
 					});
 					return;
 				}
-				// The answer lives in GREEN's owned conversation, not the task's carrier conversation, so read it through
-				// that conversation's committed context rather than `runtime.entry()` (which is carrier-scoped).
+				// Read the answer through GREEN's own conversation, not `runtime.entry()` (which is carrier-scoped).
 				const view = await runtime.context(checkpoint.conversationId, context);
 				const answer: EntryId = settled.answer;
 				const entry = view.entries.find((candidate) => candidate.id === answer);

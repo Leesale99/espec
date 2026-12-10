@@ -1,24 +1,7 @@
 /**
  * Reconciliation observer (Z4) — the read-only backstop that compares each plan's promote target with its promotion
- * receipts and surfaces divergence exactly once.
- *
- * What: `reconcile(harness, backend, options)` reads the root conversation's admission events for the session's
- * admitted plans, snapshots each `PlanDoc`, reads each job's committed promotion receipt and divergence record, asks the
- * job backend's read-only `verify` probe, and appends at most one `ReconciliationEvent` on the root conversation per
- * `{ planId, targetHead }`. It runs after the host opens and after each abort verb settles (Phase 7's open order), so
- * the crash window between a landed merge and its outcome commit is observed even when the promote abort handler never
- * ran. The verdict vocabulary is the backend probe's own: `consistent`, `landed-unreceipted`, `target-diverged`,
- * `unknown`.
- * Why: the one external effect must never be repaired by a guess. A read-only probe can say "the target contains the
- * landing" or "it moved somewhere else", and saying it once — as an entry plus an `onReport` call — is all reconciliation
- * is allowed to do. It never mutates `JobDoc` or `ProofDoc`, never runs a shell command, never fixes a checkout, and never
- * blocks the workflow: the job is already terminal or parked, and the observation is a repair note, not a second truth.
- * The abort handler journals its own divergence on the job at abort time; this pass is the backstop that reports the
- * same `{ planId, targetHead }` once, reading the root's existing entries and the job's record before writing.
- * Depends on: the state barrel (`PlanDoc`, `JobDoc`, `ReconciliationEvent`, the `JobBackend` port, `jobBranch`), and
- * pi-durable's committed root-entry scan and document snapshots. Consumers: `composition/index.ts` (the client surface)
- * and Phase 7's `openEspec`, which calls it after `harness.root()` and after each abort verb settles;
- * `tests/reconcile.test.ts` drives it standalone over a hand-made Harness and real git.
+ * receipts and surfaces divergence once. It is the sole non-workflow external probe, and its verdicts are the backend
+ * probe's own, never invented repairs (design §8/§10).
  */
 import type { Conversation, Cursor, Harness } from "@earendil-works/pi-durable";
 import {
@@ -37,11 +20,8 @@ import {
 const PAGE_LIMIT = 200;
 
 /**
- * The target head an entry records when no probe could read one.
- *
- * `JobDivergence.targetHead` is honestly `""` for an `unknown` abort whose probes failed, but `ReconciliationEvent`
- * requires a non-empty string. The sentinel keeps the entry valid and the dedupe key stable: `""` and a missing head
- * both normalize here, so a repeated pass over one unreadable target still appends nothing.
+ * The target head an entry records when no probe could read one: `ReconciliationEvent` requires a non-empty string, and
+ * the sentinel keeps the dedupe key stable for a repeated pass over one unreadable target.
  */
 const UNREADABLE_TARGET = "(unreadable)";
 
@@ -59,10 +39,8 @@ export type ReconcileOptions = {
 };
 
 /**
- * One reconciliation pass: probe every plan whose promotion began, and record each new divergence once.
- *
- * Returns the entries this pass appended (empty on a repeat pass), so a caller can await the pass and a test can assert
- * idempotency without scanning. Consistent observations and already-recorded keys write nothing.
+ * One reconciliation pass: probe every plan whose promotion began and record each new divergence once. Returns the
+ * entries this pass appended, so a caller can await it and a test can assert idempotency.
  */
 export async function reconcile(
 	harness: Harness,
@@ -84,9 +62,8 @@ export async function reconcile(
 }
 
 /**
- * The root conversation's reconciliation index: the planIds its admission events name, and the divergences already
- * reported there. The event stream is the session's own index — the Harness exposes no cross-family document scan — and
- * each planId is still read back through `PlanDoc` before it is reconciled.
+ * The root conversation's reconciliation index: the planIds its admission events name and the divergences already
+ * reported there — the session's own index, since the Harness exposes no cross-family document scan.
  */
 async function rootIndex(
 	root: Conversation,
@@ -107,21 +84,9 @@ async function rootIndex(
 }
 
 /**
- * Probe and, when the verdict is a divergence not already reported, append its one entry.
- *
- * A plan is in scope once its promotion began: it carries a completed receipt, an abort's divergence record, or is
- * currently in the `promote` phase (the crash window this pass is the backstop for). A plan parked before PROMOTE has
- * touched nothing external, so it has nothing to reconcile, and neither has a job the abort handler settled `not-landed`:
- * its committed outcome is the better observation of an effect that never ran. The target comes from `PlanDoc.workspace`
- * — the admission declaration PROMOTE lands into — and the branch from the receipt, falling back to the deterministic
- * job branch.
- *
- * One degenerate probe is known and accepted: a job still in the `promote` phase whose landing has not happened yet has
- * the job branch and the target sitting on the same base commit, and `verify` reads that as `landed-unreceipted` (the
- * source tip is reachable from the target head). The pass may therefore append one repair note for a promotion that is
- * merely in flight; the `{ planId, targetHead }` dedupe key keeps it to one, and the note is read-only either way. A
- * settled abort is excluded for exactly this reason — its branch and target share the base too, and its handler's
- * `not-landed` verdict must not be rewritten as a repair note.
+ * Probe and, when the verdict is a divergence not already reported, append its one entry. A plan is in scope once its
+ * promotion began; a settled `not-landed` abort is excluded because its handler's verdict is the better observation,
+ * and a promotion merely in flight may get one read-only repair note (the `{ planId, targetHead }` key dedupes it).
  */
 async function reconcilePlan(
 	harness: Harness,
@@ -165,13 +130,8 @@ async function reconcilePlan(
 }
 
 /**
- * Whether a job has reached the one external effect: a receipt, a divergence, or the promote phase itself.
- *
- * A job that settled `aborted` with no divergence record did reach the landing but its handler verified `not-landed`:
- * the branch and the target still sit on the shared base, so the degenerate probe would misread the clean abort as
- * `landed-unreceipted` and journal a repair note for a landing that never happened. The handler's verdict is the better
- * observation, so a settled abort with no divergence is out of scope; a crash between the effect and the handler leaves
- * the job unsettled in `promote` and is still reconciled.
+ * Whether a job has reached the one external effect: a receipt, a divergence, or the promote phase itself. A settled
+ * `not-landed` abort is out of scope, because widening it would journal a repair note for a landing that never happened.
  */
 function promotionBegan(job: Readonly<JobDocValue>): boolean {
 	if (job.promotion !== undefined || job.divergence !== undefined) return true;

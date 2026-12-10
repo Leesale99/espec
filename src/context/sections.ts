@@ -1,18 +1,6 @@
 /**
- * The phase prompt sections — `espec-plan` and `espec-job` — rendered from committed documents by planId.
- *
- * What: `createEspecContext(planId)` returns the per-plan extension that carries the two sections; each render reads the
- * committed `PlanDoc` (or the frozen `JobDoc.approvedPlan`, which wins once the spec gate freezes one) and the committed
- * `JobDoc`, and renders deterministic text. `activePlan()` is the one reader the role packs and tools share, and
- * `planIdOfAgent()` recovers the planId from the selected context extension's deterministic name.
- * Why: an agent gets what the documents say, never a transcript (rule 6). Rendering only committed values means the same
- * documents produce the same section bytes, so a prompt is reproducible after a crash; the section is also where a
- * later `amendPlan` cannot change a job that already froze its plan. The extension name is the planId carrier because
- * `PromptInput` exposes only the conversation, its agent and a `DocumentReader` — the agent's selected extension is the
- * one durable fact that names the plan without inventing a second document family.
- * Depends on: the state barrel (`PlanDoc`, `JobDoc`, `isUncommittedPlan`, the plan content types) and pi-durable's
- * section/extension DSL. Consumers: the phase task factories (they configure conversations with it), `run-tests.ts`
- * (planId and the active plan), and the guard suite.
+ * The phase prompt sections — `espec-plan` and `espec-job` — rendered from committed documents by planId, so an agent
+ * gets what the documents say and never a transcript.
  */
 import {
 	defineExtension,

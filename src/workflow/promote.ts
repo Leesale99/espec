@@ -1,28 +1,6 @@
 /**
- * PromoteTask — PROMOTE: the one external effect, memoized before it runs and verified by reads on every rerun.
- *
- * What: `espec.promote` version 1 with one `run` phase and the effect sandwich as its whole body: a receipt memo
- * (`promote.receipt`) present means the landing already completed, so the task settles from the memo with no effect; an
- * effect memo (`promote.effect`) written first-write-wins before the landing means a rerun must verify through the job
- * backend's read-only probes and re-apply the landing only when it did not land; the receipt memo is written only after
- * `backend.land` returned, and one terminal commit carries it to the supervisor. The `abort` handler runs the same
- * read-only verification and commits one terminal `aborted` outcome carrying `effectStatus` and the verdict the
- * supervisor copies into `JobDoc.divergence`.
- * Why: a landing is the only thing espec does outside its own store, so the process's crash window around it is the
- * whole design (D23, R-6.1/R-6.8). A memoized intent is durable before the effect starts; a rerun never merges twice; a
- * receipt is minted only by a completed run (R-6.3); and an abort cannot leave an unjournaled effect behind because the
- * handler records what it observed. The git itself lives in `composition/backend-git.ts`; this file keeps only the
- * sandwich and the fail-closed decisions.
- * Depends on: the state barrel (`JobBackend`, `JobLandingRefused`, `PromoteReceipt`, `SandboxRef`,
- * `ReconciliationKind`) and pi-durable's task DSL. Consumers: `workflow/index.ts`'s `createWorkflowTasks(backend)`,
- * which binds the host backend through `createPromoteTask`, and the supervisor, which spawns it conversation-owned in
- * GREEN's conversation and joins its outcome.
- *
- * The `preEffectTip` crash-window choice: the effect memo must carry the target's pre-effect tip, but `land` returns it
- * only after the effect. So a fresh run captures it with a read-only `backend.verify` probe *before* writing the effect
- * memo, and the memo stores that observed head. A rerun after the effect landed therefore reconstructs the receipt with
- * the same `preEffectTip` the first run saw, never with a guess; if the probe cannot read the target, the run fails
- * closed (`promote-unsatisfied`) rather than writing an effect memo it could not later verify.
+ * PromoteTask — PROMOTE: the one external effect, memoized first-write-wins before it runs and verified read-only on
+ * every rerun; the receipt is minted only after `backend.land` returned.
  */
 import { defineTask, type PhaseHandler, type Task } from "@earendil-works/pi-durable";
 import {
@@ -33,10 +11,10 @@ import {
 	type SandboxRef,
 } from "../state/index.ts";
 
-/** The memo holding the intended effect; first-write-wins, so a rerun keeps the window the first run opened. */
+/** The intended-effect memo; first-write-wins, so a rerun keeps the window the first run opened. */
 const EFFECT = "promote.effect";
 
-/** The memo holding the completed promotion receipt; present means the landing already happened and must not repeat. */
+/** The completed-receipt memo; present means the landing already happened and must not repeat. */
 const RECEIPT = "promote.receipt";
 
 /** What PROMOTE is given: the plan whose job branch lands, and the target frozen from the job input at admission. */
@@ -100,8 +78,7 @@ export type PromoteVerification = {
 export type PromoteTaskToken = Task<PromoteInput, PromoteState, PromoteTaskResult, object>;
 
 /**
- * The effect intent: the branch, both phase worktree references, the target and the base the landing composes over.
- * Stored as plain JSON in the memo, so a rerun re-lands without calling `prepareJob` again (the branch has moved by
+ * The effect intent, stored as plain JSON so a rerun re-lands without calling `prepareJob` again (the branch has moved by
  * then, and `prepareJob`'s reattach check would refuse it).
  */
 type PromoteEffect = {
@@ -140,10 +117,7 @@ function landed(receipt: PromoteReceipt): PromoteLanded {
 	};
 }
 
-/**
- * Land and publish the receipt: the effect happens between commits, the receipt memo lands first, then one terminal
- * commit. A refused landing is a completed `unsatisfied` result, never a fault; anything else propagates.
- */
+/** Land and publish the receipt: the effect happens between commits, then the receipt memo, then one terminal commit. */
 async function land(
 	backend: JobBackend,
 	runtime: PromoteRuntime,
@@ -180,11 +154,8 @@ async function land(
 }
 
 /**
- * Build PROMOTE for one job backend (D23): the definition is a factory because `land` and `verify` are host-injected.
- *
- * The run phase is one ordered decision: receipt memo → settle; otherwise effect memo → verify and (only when the effect
- * did not land) land; otherwise provision, capture the pre-effect tip read-only, write the effect memo first-write-wins,
- * then land. The abort handler is the same verification with no effect and one terminal `aborted` commit.
+ * Build PROMOTE for one job backend: a receipt settles, an effect memo is verified and re-applied only when it did not
+ * land, otherwise provision, capture the pre-effect tip read-only, write the intent, then land.
  */
 export function createPromoteTask(backend: JobBackend): PromoteTaskToken {
 	const run: PromoteHandler = async (task, runtime, context) => {
@@ -303,11 +274,7 @@ export function createPromoteTask(backend: JobBackend): PromoteTaskToken {
 	});
 }
 
-/**
- * Classify what an abort's verification means for the effect (R-6.8): landed when the source tip is reachable from the
- * target head, not-landed while the target still sits at the recorded pre-effect tip, unknown for everything else —
- * probes that failed, or a target that moved without a readable landing. Never a guess.
- */
+/** Classify an abort's verification: landed, not-landed at the recorded pre-effect tip, or unknown — never a guess. */
 function effectStatusOf(effect: PromoteEffect, verification: PromoteVerification): PromoteEffectStatus {
 	if (verification.targetHead === undefined) return "unknown";
 	if (verification.targetHead === effect.preEffectTip) return "not-landed";

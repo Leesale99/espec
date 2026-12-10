@@ -1,17 +1,6 @@
 /**
- * The audit boundary — one `ToolAudit` entry per phase tool call, journaled in the phase conversation that made it.
- *
- * What: `auditTool(phase, tool)` wraps a tool so a completed or failed execution appends a `ToolAudit` entry through
- * the call's own commit; `boundaryHook(phase, allowed)` is the `beforeTool` gate that refuses a tool the role pack does
- * not include. `auditWraps(phase, tools)` builds the `wrapTool` declarations an extension installs.
- * Why: a phase's tools are the only place a model changes the workspace, so what it called, with which arguments, and
- * what came back is evidence a human can inspect without trusting prose (D12 keeps the arguments verbatim in the MVP).
- * The boundary hook is example 44's gate shape without a human in the MVP path: the pack itself is the allowlist, so an
- * unaudited mutating tool cannot exist in a phase conversation. Auditing through `api.commit` writes only inside a
- * commit, and the entry lands in `api.conversationId` — the phase conversation — so the evidence rides the transcript
- * it describes.
- * Depends on: the state barrel's `ToolAudit` entry, pi-durable's tool/extension/hook DSL. Consumers: the role packs
- * (`role-pack-red.ts` and `role-pack-green.ts`) and the guard suite.
+ * The audit boundary — one `ToolAudit` entry per phase tool call, journaled in the phase conversation that made it, plus
+ * the `beforeTool` gate that refuses a tool the role pack does not include.
  */
 import {
 	ToolTask,

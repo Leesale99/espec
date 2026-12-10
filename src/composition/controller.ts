@@ -1,27 +1,6 @@
 /**
- * The nine controller verbs — admission and every human decision, each one atomic commit except the recorded abort pair.
- *
- * What: `createController(options)` returns `commitPlan`, `amendPlan`, `start`, `approve`, `promote`, `retry`,
- * `intervene`, `abortJob`, and `cancelPlan`. Every verb validates its precondition *before* it writes, then commits
- * exactly one transaction: `commitPlan` materializes `PlanDoc`, creates the parked `espec.job` with `PlanEvent` and a
- * `GateDecision`, and returns once the job sleeps in `plan-gate`; `amendPlan` rewrites the content with its own event
- * and decision; the five signal verbs deliver `tx.signal` before the first table write and then journal
- * `GateDecision { planId, verb, key, payload, planDigest }` with the digest of the `PlanDoc` content read in that same
- * commit; the abort pair commits the intent decision, then calls `harness.abortTask`, waits for the terminal receipt
- * (returning its outcome), then runs the reconciliation pass.
- * Why: a human steers the workflow only through typed signals under keys both sides derive from committed receipts
- * (D3/D5), so the verbs are the whole client interface and each one is a single commit a client can retry. Validation
- * outside the commit is what makes "wrong gate" a zero-write refusal instead of a latched signal for a gate nobody
- * saw (Rule 7.3): the engine stores a signal delivered before a sleep, so an early `approve` would otherwise authorise a
- * gate that never opened. The plan digest binds the decision to the bytes it decided about (Z3/R-7.4), and the abort
- * pair is the one documented exception to one-commit-per-verb (design record §4, D3): its commit records intent, then
- * the engine's cascade is the outcome. Commands serialize through one promise queue so two clients cannot interleave a
- * verb's validation with another's commit; an abort jumps the queue, waiting only for the command already in flight.
- * Depends on: the state vocabulary (`PlanDoc`, `JobDoc`, the five signals, the two entry tokens, the plan seed
- * validator), the workflow barrel (the gate/park key derivations and the `JobInput` contract), pi-durable's Harness, and
- * the zone's own `command-queue`, `first-park`, `plan-digest`, `registry`, `errors`, and reconciliation modules.
- * Consumers: `composition/main.ts`
- * (the machine a host drives), the composition and spec-gate suites, and every future client adapter.
+ * The nine controller verbs — admission and every human decision, each one atomic commit except the recorded abort
+ * pair. Validation happens before the write, so a wrong gate is a zero-write refusal rather than a latched signal.
  */
 import type {
 	Conversation,
@@ -80,10 +59,8 @@ export type ApproveInput = {
 };
 
 /**
- * What an abort settles to: the job task's terminal outcome exactly as the engine committed it.
- *
- * An abort call on an already-terminal job reports that job's existing outcome (`completed` for a proved job, for
- * example), never a fabricated `aborted`: the receipt is the truth the caller's next read would see anyway.
+ * What an abort settles to: the job task's terminal outcome exactly as the engine committed it, so an abort of a proved
+ * job reports `completed` rather than a fabricated `aborted`.
  */
 export type AbortOutcome = TaskOutcome<unknown>;
 
@@ -137,11 +114,8 @@ function contentOf(doc: PlanDocValue): PlanContent {
 
 /**
  * The plan content admission writes: validated, then normalized so documents, digests and the job input are canonical.
- *
- * Validation never inserts values, so the two MVP defaults are applied here and nowhere else: a declared workspace
- * without a backend is the `host` backend (the only tier implemented), and an evidence check without a join mode is
- * `allSettled` (the mode PROVE implements by default). A backend the MVP does not implement is refused as a validation
- * failure naming `/workspace/backend`, so no job is ever admitted onto a tier that would fail under it.
+ * The two MVP defaults — `host` for a workspace without a backend, `allSettled` for a check without a mode — are
+ * applied here and nowhere else, because validation never inserts values.
  */
 function admittedContent(planId: string, seed: unknown): PlanContent {
 	const validated = PlanSeedValidator.validate(seed);
@@ -218,12 +192,9 @@ export function createController(options: ControllerOptions): Controller {
 	}
 
 	/**
-	 * One signal verb's commit: read the plan in the commit (digest source), deliver the signal, journal the decision.
-	 *
-	 * The `tx.signal` call precedes the first table write because the engine refuses a table read after one (a signal
-	 * delivery reads the task); the plan is read with `tx.doc` because a `snapshot` inside a commit would queue on the
-	 * line the commit holds. The digest is therefore over the content this commit saw — an amendment that landed before
-	 * it is included, one that lands after it cannot be.
+	 * One signal verb's commit: read the plan in the commit (the digest source), deliver the signal, journal the decision.
+	 * `tx.signal` must precede the first table write (the engine refuses a table read after one), so the digest is over
+	 * the content this commit saw and cannot miss an earlier amendment.
 	 */
 	async function signalGate<T extends SignalPayload>(input: {
 		planId: string;
@@ -403,13 +374,8 @@ export function createController(options: ControllerOptions): Controller {
 	}
 
 	/**
-	 * The abort pair: intent commit, engine cascade, terminal receipt, reconciliation.
-	 *
-	 * The commit records what the abort decided and against which plan bytes; the cascade is the engine's
-	 * `abortTask`, whose abort handlers settle the job tree (the supervisor's own commits `JobDoc.outcome`). The
-	 * terminal receipt is awaited even when the task was already terminal, so a caller's next read observes the settle —
-	 * and that receipt is returned: an abort of a proved job reports `completed`, not an abort that did not happen.
-	 * Then reconciliation probes the target read-only and journals any divergence the crash window left.
+	 * The abort pair: intent commit, engine cascade, terminal receipt, reconciliation. The commit records what the abort
+	 * decided, the cascade settles the job tree, and the awaited receipt is returned so a caller's next read sees it.
 	 */
 	async function abortPlan(planId: string, verb: "abortJob" | "cancelPlan"): Promise<AbortOutcome> {
 		return queue.jump(async () => {

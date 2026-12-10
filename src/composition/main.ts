@@ -1,23 +1,6 @@
 /**
- * `openEspec` — the host entry point: lock, storage, registry, Harness, root, reconciliation, controller, in that order.
- *
- * What: `openEspec(options)` opens the one session (lock + SQLite), assembles the registry around the host-injected job
- * backend, opens the `Harness` with the live settings getter, the sandbox env callback, one clock, and optional
- * telemetry, creates the root conversation, reinstalls every admitted plan's context extension from the root's
- * `PlanEvent` entries, runs one reconciliation pass, and returns a `Machine`: the nine controller verbs, the live
- * `settings` holder, the open `Harness` as the host handle, and `close()`.
- * Why: the open order is load-bearing (design §8). The registry is process state and plans are durable, so a reopened
- * process must resolve a parked job's definitions and contexts *before* scheduling resumes; the root's committed
- * `PlanEvent` entries are the durable index of admitted plans (the engine exposes no cross-family key scan), so the
- * reinstall runs after `harness.root()` and before anything schedules. Nothing on the open path runs workflow code or
- * calls `resume()`, because scheduling is enabled by the first verb that needs it — a host may open a session only to
- * inspect or reconcile it. One injected clock is shared by the controller and the engine, so a
- * decision's payload and the receipt it produces carry the same time. `settings` is the same holder whose `current`
- * getter went to `Harness.open`, so a host tunes `restartLimit` (or retry, compaction, progress) mid-session without a
- * reopen.
- * Depends on: pi-durable's `Harness`/`HarnessOptions`, the state barrel's vocabulary, and the zone's own `session`,
- * `registry`, `settings`, `environment`, `reconcile`, and `controller` modules. Consumers: the barrel's clients (a future
- * CLI or adapter), Phase 8's dashboard source, and the composition suites.
+ * `openEspec` — the host entry point: lock, storage, registry, Harness, root, reconciliation, controller, in that
+ * order. The order is load-bearing: a parked job's definitions and contexts must exist before scheduling resumes.
  */
 import { Harness, type AgentChange, type HarnessOptions, type Report } from "@earendil-works/pi-durable";
 import type { ReconciliationEventData } from "../state/index.ts";
@@ -41,15 +24,11 @@ export type OpenEspecOptions = {
 	/** The context the session opens and every verb commits under; the host owns its cancellation and telemetry. */
 	context: EspecContext;
 	/**
-	 * The root conversation's agent selections — most importantly `model` — every task-owned phase conversation inherits
-	 * when it is created. A host that leaves the model unset gets phase runs that fail `no_model`; the engine has no
-	 * catalog-wide default.
+	 * The root conversation's agent selections — most importantly `model` — that every task-owned phase conversation
+	 * inherits when it is created; with no model, phase runs fail `no_model`.
 	 */
 	agent?: AgentChange;
-	/**
-	 * The job backend, host-injected: the host builds it (for the MVP with `createHostBackend`) and keeps owning it.
-	 * Composition never default-constructs one, because only the host knows the repository, worktrees root, and base.
-	 */
+	/** The host-injected job backend: only the host knows the repository, worktrees root, and base. */
 	backend: JobBackend;
 	/** The live settings holder; absent, the machine creates an empty one and exposes it as `machine.settings`. */
 	settings?: LiveSettings;
@@ -76,9 +55,8 @@ export type Machine = Controller & {
 };
 
 /**
- * Open the machine. Nothing here resumes scheduling: the first verb that needs the engine enables it.
- *
- * A failure anywhere after the lock releases it again, so a half-open session never blocks the next process.
+ * Open the machine. Nothing here resumes scheduling — the first verb that needs the engine enables it — and a failure
+ * after the lock releases it again, so a half-open session never blocks the next process.
  */
 export async function openEspec(options: OpenEspecOptions): Promise<Machine> {
 	const now = options.now ?? Date.now;

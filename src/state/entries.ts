@@ -1,20 +1,9 @@
 /**
- * Entry tokens — the typed, data-only evidence the workflow leaves behind.
- *
- * What: the five entry kinds (gate decision, plan event, proof event, tool audit, reconciliation event), their data
- * types, and one compiled pi-schema validator per kind.
- * Why: every workflow verb is exactly one commit, and that commit carries a typed, data-only entry so a human can
- * audit "what was decided, under which signal key, with which payload, against which plan text" without reading
- * task internals or trusting a model's prose. Phase conversations get the same treatment for the one effect a model
- * performs there: `ToolAudit` records each audited tool call where it ran. `defineEntry` carries no runtime schema,
- * so each kind's schema is compiled here and exported — that is what makes "missing `planDigest`" or "missing
- * `kind`" a mechanical rejection at the writer and in the tests, instead of a review finding.
- * Depends on: the signal payload schemas and the proof verdict type, plus pi-durable's entry DSL and pi-schema.
- * Consumers: the controller verbs and PROVE (append on the root conversation), the audit wrap (append in the phase
- * conversation), `composition/reconcile.ts` (sole reconciliation writer), and UI projections (read).
+ * Entry tokens — the typed, data-only evidence the workflow leaves behind, so a human can audit what was decided
+ * under which key, against which plan bytes, without reading task internals.
  */
 import { defineEntry, type JsonObject } from "@earendil-works/pi-durable";
-import { bool, compile, map, nullable, num, obj, oneOf, opt, str, union, unknown } from "@earendil-works/pi-schema";
+import { compile, nullable, num, obj, oneOf, opt, str, union } from "@earendil-works/pi-schema";
 import type { ProofVerdict } from "./proof.ts";
 import {
   HumanInterventionSchema,
@@ -25,10 +14,7 @@ import {
   type SignalPayload,
 } from "./signals.ts";
 
-/**
- * The nine controller verbs, verbatim. A gate decision names the verb that wrote it, so an audit trail reads
- * "`approve` delivered this payload under this key" instead of "some signal arrived".
- */
+/** The nine controller verbs, verbatim: a gate decision names the verb that wrote it. */
 export const GATE_VERBS = [
   "commitPlan",
   "amendPlan",
@@ -44,11 +30,8 @@ export const GATE_VERBS = [
 export type GateVerb = (typeof GATE_VERBS)[number];
 
 /**
- * One verb invocation: the plan it acted on, the verb, the signal key it used, the payload it delivered verbatim,
- * and the digest of the plan text the decision was made against.
- *
- * Why `planDigest` is required even for the abort pair: the entry is the only record of what an abort decided, and a
- * receipt that cannot name the plan bytes it aborted is exactly as unverifiable as an approval that cannot (Z3).
+ * One verb invocation: the plan, the verb, the key, the payload delivered verbatim, and the digest of the plan text
+ * decided about — required even for the abort pair, which is otherwise unverifiable (Z3).
  */
 export type GateDecisionData = {
   planId: string;
@@ -76,12 +59,8 @@ export type ProofEventData = {
 };
 
 /**
- * One tool call a phase's audit wrap journaled, in the phase conversation it ran in.
- *
- * Why: GREEN's coding tools are the only place a model changes the worktree, so what it called (with which
- * arguments) and what came back is evidence a human can inspect without trusting the transcript. The arguments are
- * stored verbatim: for a write that includes the content, which is the point of the audit (collapsing them to a
- * path/sha/size triple is D12, deferred).
+ * One tool call a phase's audit wrap journaled, with its arguments verbatim: enough evidence to inspect what a model
+ * did to the worktree without trusting the transcript (collapsing to a path/sha/size triple is D12, deferred).
  */
 export type ToolAuditData = {
   /** The role pack whose wrap journaled the call, e.g. `green`. */
@@ -108,10 +87,8 @@ export const RECONCILIATION_KINDS = [
 export type ReconciliationKind = (typeof RECONCILIATION_KINDS)[number];
 
 /**
- * One reconciliation pass, appended on the root conversation when a job ends without a trustworthy promotion receipt.
- *
- * Why an entry and not a document: reconciliation is a repair observation, not job state — the job is already
- * terminal — and a document family for it would be a second durable truth to keep consistent with git (Z4).
+ * One reconciliation pass: an entry rather than a document because reconciliation is a repair observation, not job
+ * state, and a family for it would be a second durable truth to keep consistent with git (Z4).
  */
 export type ReconciliationEventData = {
   planId: string;
@@ -125,7 +102,7 @@ export type ReconciliationEventData = {
   at: number;
 };
 
-/** The schemas behind the compiled validators: closed objects, so an unknown field is a rejection. */
+/** The two schemas behind the compiled validators: closed objects, so an unknown field is a rejection. */
 const GateDecisionSchema = obj({
   planId: str({ minLength: 1 }),
   verb: oneOf(GATE_VERBS),
@@ -136,28 +113,6 @@ const GateDecisionSchema = obj({
     union([StartRequestSchema, SpecApprovalSchema, PromoteRequestSchema, RetryRequestSchema, HumanInterventionSchema]),
   ),
   planDigest: str({ minLength: 1 }),
-});
-
-const PlanEventSchema = obj({
-  planId: str({ minLength: 1 }),
-  event: oneOf(["committed", "amended"]),
-  at: num(),
-});
-
-const ProofEventSchema = obj({
-  planId: str({ minLength: 1 }),
-  verdict: oneOf(["passed", "failed", "inconclusive"]),
-  attempt: num(),
-  at: num(),
-});
-
-const ToolAuditSchema = obj({
-  phase: str({ minLength: 1 }),
-  tool: str({ minLength: 1 }),
-  callId: str({ minLength: 1 }),
-  arguments: map(unknown()),
-  outcome: obj({ isError: bool(), summary: str() }),
-  at: num(),
 });
 
 const ReconciliationEventSchema = obj({
@@ -176,11 +131,8 @@ export const ToolAudit = defineEntry<ToolAuditData>("espec.tool-audit");
 export const ReconciliationEvent = defineEntry<ReconciliationEventData>("espec.reconciliation-event");
 
 /**
- * The compiled validators, one per entry kind. They are the mechanical half of R-1.6: a writer (or a test) can
- * reject a value before it is appended, and the failing `path` names the missing field.
+ * The compiled validators for the kinds checked in code: a writer (or a test) rejects a value before it is appended,
+ * and the failing `path` names the missing field (R-1.6).
  */
 export const GateDecisionValidator = compile(GateDecisionSchema);
-export const PlanEventValidator = compile(PlanEventSchema);
-export const ProofEventValidator = compile(ProofEventSchema);
-export const ToolAuditValidator = compile(ToolAuditSchema);
 export const ReconciliationEventValidator = compile(ReconciliationEventSchema);

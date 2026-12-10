@@ -12,8 +12,8 @@
  * before a gate reads them), rule 6 (phase context is built from committed documents, never inherited history), rule 7
  * (UIs are projections: no engine object, no write), rule 8 (no `??=` partial document writes — the proxy for writes
  * only inside commits), rule 9 (only the park helpers and the sanctioned phase answer sleep carry `signals`; no
- * `until`), rule 10's import/file-shape proxies (downward imports through barrels, 500-line ceiling, ≥2-line intent
- * comment naming dependents, one heading per file), and rule 11 (`background: true` only on the controller's admission
+ * `until`), rule 10's import/file-shape proxies (downward imports through barrels, 500-line ceiling, an intent comment
+ * on every non-barrel file, one heading per file), and rule 11 (`background: true` only on the controller's admission
  * anchor, bound to the `JobTask` creation).
  * Why: the contract's import direction and sole-writer rules decay silently under ordinary edits, so a boundary needs an
  * assertion that fails on violation instead of a convention a reviewer must remember. Each rule below is one
@@ -950,25 +950,12 @@ function topCommentProse(text: string): string[] | undefined {
 		.filter((line) => line !== "");
 }
 
-/** Rule 10's file-shape proxy: every file opens with a ≥2-line intent comment naming its dependents. A terse comment
- * can still pass; review owns whether the prose is faithful. */
+/** Rule 10's file-shape proxy: every non-barrel file opens with a top-level comment. Barrels are exempt, a one-line
+ * comment is fine, and review owns whether the prose is faithful and brief. */
 function intentCommentViolations(sources: readonly Source[]): string[] {
-	const violations: string[] = [];
-	for (const source of sources) {
-		const prose = topCommentProse(source.text);
-		if (prose === undefined) {
-			violations.push(`${source.rel} does not open with a top-level comment`);
-			continue;
-		}
-		if (prose.length < 2) {
-			violations.push(`${source.rel} has a one-line top comment`);
-			continue;
-		}
-		if (!/\b(?:Depends on|Consumers?|depends on|consumers?)\b/.test(prose.join(" "))) {
-			violations.push(`${source.rel} does not name its dependents in the top comment`);
-		}
-	}
-	return violations;
+	return sources
+		.filter((source) => !source.rel.endsWith("index.ts") && topCommentProse(source.text) === undefined)
+		.map((source) => `${source.rel} does not open with a top-level comment`);
 }
 
 /**
@@ -1236,16 +1223,14 @@ const samples: readonly Sample[] = [
 	},
 	{
 		id: 10,
-		name: "a top comment stating intent and dependents",
+		name: "an intent comment on every non-barrel file",
 		conforming: [
-			fixture(
-				"workflow/job.ts",
-				`/**\n * A fixture with one intent.\n * Why: the guard needs a multi-line comment.\n * Depends on: nothing. Consumers: its test.\n */\nexport const x = 1;\n`,
-			),
+			fixture("workflow/job.ts", `// A fixture with one intent.\nexport const x = 1;\n`),
+			fixture("workflow/index.ts", `export const x = 1;\n`),
 		],
-		violating: [fixture("workflow/job.ts", `// one line\nexport const x = 1;\n`)],
+		violating: [fixture("workflow/job.ts", `export const x = 1;\n`)],
 		find: intentCommentViolations,
-		expect: /one-line top comment/,
+		expect: /does not open with a top-level comment/,
 	},
 	{
 		id: 10,
@@ -1375,9 +1360,9 @@ ruleTest(10, "(files) no src/ file exceeds 500 lines", () => {
 	assert.deepEqual(lineCeilingViolations(all), [], "the 500-line ceiling is a hard split signal, not a target");
 });
 
-ruleTest(10, "(files) every src/ file opens with a ≥2-line intent comment naming its dependents", () => {
+ruleTest(10, "(files) every non-barrel src/ file opens with an intent comment", () => {
 	const all = sourcesDeep(SRC, "");
-	assert.deepEqual(intentCommentViolations(all), [], "each file states what it does, why it exists, and who depends on it");
+	assert.deepEqual(intentCommentViolations(all), [], "each non-barrel file states what it does; barrels may stay bare");
 });
 
 ruleTest(10, "(files) no src/ file carries a second heading-level marker", () => {

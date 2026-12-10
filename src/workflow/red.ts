@@ -1,21 +1,6 @@
 /**
- * RedTask — RED: a fresh task-owned conversation, a deterministic prompt, the capture check, and a forked retry.
- *
- * What: `espec.red` version 1 with four checkpoint phases: `brief` creates the attempt conversation (or forks this
- * task's latest one), configures the plan sections and the RED role pack, and writes `SandboxDoc` only for a fresh
- * conversation; `prepare` calls the job backend's `prepareJob` between commits and records the `/spec` workspace
- * reference; `prompt` admits the deterministic question with a `requestId` and a `SubmissionSettled` notify key, then
- * sleeps; `answer` authenticates the settled wake against the attempt's own conversation and `requestId`, reads the
- * assistant entry it names, spawns the conversation-owned capture check in the same commit as its checkpoint, joins
- * `allSettled`, and either advances, forks one attempt outward, or settles a typed failure.
- * Why: RED's product is the failing suite the spec gate approves, so its evidence must be a child check task journaled
- * before any gate reads it (D6), and its conversation must be fresh — never the root transcript — so the agent sees
- * committed documents, not inherited chat (rule 6). A retry forks the previous attempt at its latest entry and keeps the
- * same workspace through `SandboxDoc.fork: "current"`; a settled answer with no assistant text is a failed attempt, not
- * silence to retry; and a spent two-attempt budget settles a result the supervisor parks with reason `budget`.
- * Depends on: the context barrel (sections, RED role pack), the checks barrel (`CaptureTask`), the state barrel
- * (`SandboxDoc`, `attemptSignalKey`, plan/workspace types), the job backend port, and pi-durable's task/conversation DSL.
- * Consumers: `workflow/index.ts`'s `createWorkflowTasks(backend)` (the supervisor spawns this token) and the RED suite.
+ * RedTask — RED: a fresh task-owned conversation, a deterministic prompt, the conversation-owned capture check, and a
+ * retry that forks the previous attempt; a settled answer with no assistant text is a failure, not silence.
  */
 import {
 	AssistantEntry,
@@ -110,9 +95,8 @@ function redInstructions(planId: string, attempt: number): string {
 }
 
 /**
- * The question RED answers: deterministic structured text from the planId, the attempt, the start attempt, any feedback,
- * and the phase role — never a transcript. The committed plan itself reaches the model through the `espec-plan`
- * section, so the prompt and the sections together are reproducible for the same committed documents.
+ * The question RED answers: deterministic structured text from the planId and attempt, never a transcript; the committed
+ * plan reaches the model through the `espec-plan` section.
  */
 export function redPrompt(input: {
 	planId: string;
@@ -148,13 +132,8 @@ type AdmittedAnswer = SettledSubmissionRecord & {
 };
 
 /**
- * Whether a delivered `SubmissionSettled` is the answer this attempt admitted, and not a foreign value under its key.
- *
- * Gate keys share the answer-wait namespace: `planSignalKey(planId)` is `attemptSignalKey(planId, 1)`, and a re-opened
- * spec gate sleeps on `attemptSignalKey(planId, 2)`, the same address a second RED attempt waits on. A wake under that
- * key is therefore only an answer if it proves it is one: the phase conversation, the `requestId` this attempt
- * admitted, a done input submission, and a concrete answer entry. Everything else — an absent or expired value, a
- * write settlement, another conversation's submission, a different request — fails closed to a settled failure.
+ * Whether a delivered `SubmissionSettled` is this attempt's answer: gate keys share the answer-wait namespace, so a
+ * wake must prove its conversation, `requestId`, done input submission and answer entry, or fail closed.
  */
 function isAdmittedAnswer(
 	settled: SettledSubmissionRecord | undefined,
@@ -175,10 +154,7 @@ async function settle(runtime: RedRuntime, context: RedContext, result: RedResul
 	await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result } }), context);
 }
 
-/**
- * Build RED for one job backend (D23). The task definition is a factory, not a constant, because `prepareJob`/`envFor`
- * are host-injected; the supervisor receives the token through `createWorkflowTasks(backend)`.
- */
+/** Build RED for one job backend: the definition is a factory because `prepareJob`/`envFor` are host-injected. */
 export function createRedTask(backend: JobBackend): RedTaskToken {
 	return defineTask<RedInput, RedCheckpoint, RedResult>({
 		name: "espec.red",
@@ -350,8 +326,7 @@ export function createRedTask(backend: JobBackend): RedTaskToken {
 						});
 						return;
 					}
-					// The answer lives in RED's owned conversation, not the task's carrier conversation, so read it through
-					// that conversation's committed context rather than `runtime.entry()` (which is carrier-scoped).
+					// Read the answer through RED's own conversation, not `runtime.entry()` (which is carrier-scoped).
 					const view = await runtime.context(checkpoint.conversationId, context);
 					const answer = view.entries.find((entry) => entry.id === settled.answer);
 					if (!AssistantEntry.is(answer)) {
@@ -399,8 +374,7 @@ export function createRedTask(backend: JobBackend): RedTaskToken {
 					}
 					await runtime.commit(
 						async (tx) => {
-							// The check is conversation-owned in RED's conversation, and its id lands in the same commit as the
-							// checkpoint: a rerun joins the check it already created instead of creating a second one.
+							// Conversation-owned in RED's conversation; the child id lands in the same commit, so a rerun joins it.
 							const created = await tx.createTask(
 								CaptureTask,
 								{ planId: task.input.planId, check: "capture", attempt: checkpoint.attempt, command },

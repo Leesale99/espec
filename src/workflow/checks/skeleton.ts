@@ -1,18 +1,6 @@
 /**
- * The check sandwich — intent commit, effect, outcome commit — as the one shape every evidence check shares.
- *
- * What: `commandCheck({ key, input, probe, verdict? })` journals the intended effect key first-write-wins, runs the
- * injected probe only after that commit returned, and commits the typed outcome `{ passed, exit, outputRef? }` (plus
- * the output line count the streamed-output counter keeps); `checkKey(planId, checkName, attempt)` derives the effect
- * key as a pure function of those three values. `verdict` lets a check whose success is not `exit === 0` — RED's
- * capture expects the suite to fail — judge the same report without a second executor.
- * Why: a check is the only place the workflow learns an external fact, so a crash between "we ran it" and "it passed"
- * must be recoverable without a second run (design record D6, the effect sandwich): the intent is durable before the
- * effect starts, and an outcome already journaled short-circuits the effect on a rerun. This phase injects the probe so
- * no command is executed here at all — the external executors are `checks/capture.ts` and `checks/command.ts`, on this
- * skeleton.
- * Depends on: pi-durable's task runtime only (the key is pure; the outcome is a memo and a terminal result).
- * Consumers: the evidence check tasks.
+ * The check sandwich — intent commit, effect, outcome commit — as the one shape every evidence check shares; the intent
+ * is durable before the effect starts and a journaled outcome short-circuits a rerun.
  */
 import type { JsonObject, PhaseHandler } from "@earendil-works/pi-durable";
 
@@ -80,11 +68,8 @@ export type CommandCheckInput = {
 };
 
 /**
- * Run one check as intent → effect → outcome, and settle the task with the outcome.
- *
- * The ordering is the whole point: the memoized intent is durable before `probe` is called, and a rerun that finds a
- * journaled outcome reports it instead of running the effect again. Every write happens inside a commit or a memo; the
- * effect happens between them, never inside one.
+ * Run one check as intent → effect → outcome: the intent is durable before `probe` is called, and a rerun reports a
+ * journaled outcome instead of running the effect again.
  */
 export async function commandCheck(args: CommandCheckInput): Promise<void> {
 	const journaled = await args.runtime.memo<CheckResult>(OUTCOME, args.context);

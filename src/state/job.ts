@@ -1,32 +1,15 @@
 /**
- * JobDoc — the supervisor's committed account of one plan's lifecycle.
- *
- * What: the eight checkpoint phases, the gate receipts (which decision answered which entry under which key), the
- * park receipt, the frozen `approvedPlan`, the phase-run registry, the per-phase attempt counters, the proof and
- * promotion receipts, and the outcome.
- * Why: the JobTask is the only writer, so every gate that opened, the plan it approved, and every phase
- * conversation it spawned is durable evidence rather than reconstructed state. A receipt freezes what a human
- * decided (notably `approvedPlan`, verbatim plus its digest at spec approval), which makes a running job immune to
- * `amendPlan` (D4) and lets a human verify later that the approved text is the executed one (Z3). The `entry`
- * counter is what a re-opened gate and the verb that answers it both derive their key from, and the `runs`
- * registry is how UIs discover phase conversations without ancestry (D1). `runs`, `attempts`, and `proof` live
- * here rather than in a second family because they are the supervisor's own join bookkeeping.
- * Depends on: the PlanDoc content type, the ProofDoc verdict type, the retry scope, pi-durable's document DSL.
- * Consumers: the JobTask and its in-zone helpers (sole writers), the phase sections, the controller verbs, the
- * guard suite, and UI watchers.
+ * JobDoc — the supervisor's committed account of one plan's lifecycle: phases, gate receipts, the frozen
+ * `approvedPlan`, runs, attempts, proof and promotion receipts, and the outcome.
  */
 import { defineDocFamily, type ConversationId } from "@earendil-works/pi-durable";
 import type { ReconciliationKind } from "./entries.ts";
 import type { PlanContent } from "./plan.ts";
 import type { ProofVerdict } from "./proof.ts";
-import type { RetryScope } from "./signals.ts";
 
 /**
- * The job state machine, in loop order: gates, spawn/join phases, and the human park.
- *
- * `terminal` is deliberately absent: ending is an `outcome` recorded while the job sits in its final phase, not a
- * checkpoint a watcher or a wake router would look for. `needs-human` is a phase because a parked job is parked
- * somewhere specific that an intervention resumes.
+ * The job state machine, in loop order. `terminal` is deliberately absent: ending is an `outcome` recorded while
+ * the job sits in its final phase, and `needs-human` is a phase because a park resumes a specific checkpoint.
  */
 export const JOB_PHASES = [
   "plan-gate",
@@ -55,10 +38,8 @@ export type GateReceipt = {
 };
 
 /**
- * The plan frozen verbatim at spec approval, with the digest of the frozen text.
- *
- * Why: a running job reads this, never `PlanDoc` again, so a later `amendPlan` cannot change what is being built;
- * `planDigest` is what lets a human confirm the approval and the execution saw the same bytes (Z3).
+ * The plan frozen verbatim at spec approval, with the digest of the frozen text: a running job reads this, never
+ * `PlanDoc` again, so a later `amendPlan` cannot change what is being built (D4/Z3).
  */
 export type ApprovedPlan = {
   plan: PlanContent;
@@ -76,16 +57,12 @@ export type SpecApprovalReceipt = GateReceipt & {
   approvedPlan?: ApprovedPlan;
 };
 
-/** Why a job parked: a failed phase, a spent budget, a disapproval, or unsatisfied promote evidence. The `expired`
- * reason left with the Z2 deadline (deferred, D26); expiry returns post-MVP as an explicit `expireJob` verb whose
- * typed signal is answered by the same park machinery. */
+/** Why a job parked: a failed phase, a spent budget, a disapproval, or unsatisfied promote evidence. */
 export type ParkReason = "failed" | "budget" | "disapproved" | "promote-unsatisfied";
 
 /**
- * The park receipt: which round of `needs-human` the job is in and which phase to resume.
- *
- * Why: the round is the park's entry counter — a re-park moves one key outward — and `from` is the phase the wake
- * routes back to, so an intervention resumes a specific checkpoint instead of re-deriving one from prose.
+ * The park receipt: the park's entry counter (`round`, which moves one key outward per re-park) and the phase the
+ * wake routes back to.
  */
 export type ParkReceipt = {
   round: number;
@@ -116,12 +93,9 @@ export type ProofReceipt = {
 };
 
 /**
- * The PROMOTE receipt the supervisor joined: what the one external effect actually did.
- *
- * Why: the effect is memo-keyed and crash-safe by first-write-wins (AGENTS.md rule 3), so a rerun must be able to
- * tell "the tip moved to `tip`" from "the target was already there" — `preEffectTip` is the target's commit when
- * the effect started, and `tip` the one it produced. That pair is what the abort handler and reconciliation use to
- * distinguish an applied effect from an unsent one.
+ * The PROMOTE receipt the supervisor joined: what the one external effect actually did. The effect is memo-keyed and
+ * crash-safe by first-write-wins, so `preEffectTip`/`tip` are what let a rerun tell an applied effect from an unsent
+ * one.
  */
 export type PromoteReceipt = {
   /** The worktree branch that was promoted (the job branch, drained of its work). */
@@ -137,13 +111,9 @@ export type PromoteReceipt = {
 };
 
 /**
- * The divergence an aborted promotion left behind, in the `ReconciliationEvent` verdict shape (Z4).
- *
- * Why: an abort after the merge but before the promotion receipt is a real external effect with no proof, so the job
- * records the read-only verdict it observed in the same commit that settles it aborted. The field is optional because
- * only a `landed` or `unknown` abort mints one; a `not-landed` abort leaves no divergence. `targetHead` may be the
- * empty string when the probes failed (`unknown`): the record then says "the target could not be read", which is
- * exactly the honest verdict, never a guess.
+ * The divergence an aborted promotion left behind, in the `ReconciliationEvent` verdict shape (Z4): the read-only
+ * verdict the abort observed, recorded in the commit that settles it aborted. `targetHead` may be `""` when the
+ * probes failed, which is the honest `unknown` verdict, never a guess.
  */
 export type JobDivergence = {
   /** The reconciliation verdict the abort's read-only probes produced. */

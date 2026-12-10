@@ -1,14 +1,6 @@
 /**
- * The live harness-settings holder — one mutable value a host tunes mid-session, read at every engine use.
- *
- * What: `createLiveSettings(initial?)` returns `{ current, update(next) }`. `current` is a getter returning the
- * current `HarnessSettings`; `update(next)` shallow-merges a partial into it.
- * Why: `Harness.open` accepts settings as a value or as a getter and reads them at each use, so handing it
- * `() => holder.current` is what lets retry, compaction, progress, and `restartLimit` change without a reopen — the
- * operational need being a flaky long run whose restart limit must be tuned while it is running. The holder is part of
- * the returned machine (`machine.settings.update(...)`), the same object whose getter went to the engine.
- * Depends on: pi-durable's `HarnessSettings` type only. Consumers: `composition/main.ts` (creates or accepts one and
- * passes its getter to `Harness.open`), and hosts that tune a running machine.
+ * The live harness-settings holder — one mutable value a host tunes mid-session, handed to `Harness.open` as a getter
+ * so retry budgets and limits change without a reopen.
  */
 import type { HarnessSettings } from "@earendil-works/pi-durable";
 

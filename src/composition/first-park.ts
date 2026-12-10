@@ -1,14 +1,6 @@
 /**
- * The first-park wait: `commitPlan` returns only once the admitted job is sleeping at its first gate.
- *
- * What: `awaitFirstPark(harness, jobTaskId, phase, context)` observes the task graph and resolves when the job's node
- * is `sleeping` at `phase`, failing after a bounded diagnostic wait. `commitPlan` uses it after admission so the next
- * human verb observes the park the acceptance describes (`JobDoc.phase = "plan-gate"`) instead of racing it.
- * Why: admission commits the task and the job sleeps only when the scheduler first runs its handler; without this wait
- * a fast caller's `start` can read the crash-recovery edge (`WrongGateError` actual `pending`) on the normal path. The
- * wait is observation, not polling: the graph observer delivers each committed revision, and the timeout exists only
- * to turn a job that never parks into a named failure rather than a hung verb.
- * Depends on: pi-durable's `Harness.observeTaskGraph` and the job `TaskId`. Consumers: `composition/controller.ts`.
+ * The first-park wait: `commitPlan` returns only once the admitted job is sleeping at its first gate, so the next
+ * human verb observes that park instead of racing it.
  */
 import type { Harness, TaskGraph, TaskId } from "@earendil-works/pi-durable";
 import type { ReconcileContext } from "./reconcile.ts";
@@ -23,10 +15,8 @@ function parked(graph: TaskGraph, taskId: TaskId, phase: string): boolean {
 }
 
 /**
- * Resolve when `taskId` is sleeping at `phase`.
- *
- * The observation attaches first and checks its baseline value, so a park that landed between the admission commit and
- * the attach is not missed. On timeout the error names the awaited state and the last graph the observer saw.
+ * Resolve when `taskId` is sleeping at `phase`. The observation attaches first and checks its baseline value, so a park
+ * that landed before the attach is not missed; on timeout the error names the state awaited and the graph last seen.
  */
 export async function awaitFirstPark(
 	harness: Harness,

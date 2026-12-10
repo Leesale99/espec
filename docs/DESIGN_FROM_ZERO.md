@@ -432,8 +432,9 @@ a named assertion; the guards land in the same change as the first code that can
 9. **New:** every `workflow/` sleeping state carrying `signals` comes from one of the two park helpers
    (`gate-sleep`, `parkForHuman`), and no workflow sleeping state carries `until`, so a gate or park cannot gain a
    deadline the router does not model (Z2 deferred, D26).
-10. Per-zone import allowlists; within-zone imports only through barrels; every file opens with a ≥2-line intent
-    comment; 500-line ceiling; one heading per file; UI files import only their own files plus two barrels.
+10. Per-zone import allowlists; within-zone imports only through barrels; every non-barrel file opens with a
+    1–2 sentence intent comment (barrels may have none or one line, and brevity is review-owned); 500-line
+    ceiling; one heading per file; UI files import only their own files plus two barrels.
 11. **New:** `background: true` appears exactly once in the system — the controller's `commitPlan` `createTask` of
     `espec.job`, the one sanctioned anchor detaching the job tree from the root conversation's lifecycle (engine:
     background is legal only for conversation-owned tasks and excluded from ordinary abort traversal;

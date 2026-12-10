@@ -1,28 +1,6 @@
 /**
- * The supervisor's spawn/join bookkeeping: one atomic create-and-wait commit per spawned child, and one advancing
- * commit per joined child.
- *
- * What: `spawnPhase` (create a phase child, register its `PhaseRun`, spend its attempt, and commit
- * `{ status: "waiting", on: [child], policy: "allSettled" }` in ONE commit), `joinPhase` (read `runtime.outcomes`,
- * record the run's end and the phase's own evidence in the advancing commit, or park the job when the child failed),
- * `spawnPromote`/`joinPromote` (the landing child, which mints no `PhaseRun` and spends no attempt), `runPhase`
- * (the supervisor's one spawn-or-join branch per phase), and `endRun`.
- * Why: a crash between "create the child" and "wait for it" would orphan work, so creation, registration and the wait
- * are one commit — and the child id lives in that same commit's checkpoint, which is what makes a rerun join the child
- * it already created instead of creating a second one. The join is `allSettled` everywhere: `failFast` needs owned
- * children and the supervisor deliberately never uses it (design constraint (a)).
- * Depends on: `needs-human.ts` (a failed run parks, and the checkpoint builder is shared), the state vocabulary, and
- * pi-durable's task DSL. Consumers: `job.ts` uses the spawn/join helpers; the phase tasks (`red.ts`, `green.ts`,
- * `prove.ts`) use the `PhaseAttemptInput` type; nothing outside the zone sees these helpers.
- *
- * The fork point stays inside the phase task: `tx.createTask` names no conversation, so the phase decides whether its
- * attempt is fresh or a fork of its own previous conversation. `spawnPhase` is generic over the child's checkpoint, so a
- * phase persists its own attempt union (RED, GREEN and PROVE do) and PROMOTE keeps its single `run` checkpoint;
- * `childInput` lets a phase carry the plan's frozen capture/workspace values into its child without re-reading a plan,
- * and receives the committing job document so a supervisor-level re-entry can hand the phase its previous conversation
- * (`forkOf`) and a human instruction (`feedback`) without a second read.
- * `spawnPromote` alone creates a conversation-owned child, in GREEN's committed conversation, because that is where
- * the landing must sit for the job's abort cascade to reach its own abort handler.
+ * The supervisor's spawn/join bookkeeping: one atomic create-and-wait commit per spawned child and one advancing commit
+ * per joined child, so a rerun joins the child it already created instead of spawning a second.
  */
 import { JobDoc, ProofDoc, type JobDocValue, type JobPhase, type ParkReason, type PhaseRun } from "../state/index.ts";
 import type { ConversationId, Task, TaskId } from "@earendil-works/pi-durable";
@@ -49,12 +27,8 @@ export type PhaseJoin<CR> = {
 };
 
 /**
- * The create-and-wait commit both spawn helpers use.
- *
- * `spend` runs inside the commit and returns the attempt number the child's input and its run share; `record` lands
- * the rest of the bookkeeping in that same commit, so a rerun sees one child, one attempt, and one run. `conversationId`
- * selects conversation ownership (the landing child lives in GREEN's conversation, so the abort cascade reaches it
- * through that conversation); without it the child is task-owned, as the phase attempts are.
+ * The create-and-wait commit both spawn helpers use: `spend` returns the attempt the child and its run share, and
+ * `conversationId` selects conversation ownership instead of task ownership.
  */
 async function startChild<CI, CS extends { phase: string }, CR>(input: {
 	runtime: JobRuntime;
@@ -117,9 +91,8 @@ export async function spawnPhase<CI, CS extends { phase: string }, CR>(input: {
 	});
 }
 
-/** Spawn the landing child and wait for it: no `PhaseRun` and no attempt, because the effect has its own receipt.
- * The child is conversation-owned in GREEN's conversation, so its abort handler is reached through the job's cascade
- * and `runtime.env()` would resolve that phase workspace; never `background`, so no abort can skip it (rule 11). */
+/** Spawn the landing child and wait for it: no `PhaseRun` and no attempt; conversation-owned in GREEN's conversation so
+ * the job's abort cascade reaches it, never `background` (rule 11). */
 export async function spawnPromote<CI, CS extends { phase: string }, CR>(input: {
 	runtime: JobRuntime;
 	context: JobContext;
@@ -141,12 +114,8 @@ export async function spawnPromote<CI, CS extends { phase: string }, CR>(input: 
 	});
 }
 
-/** Join one phase run: `allSettled` on the child the checkpoint named, then one commit that records the run's end and
- * advances — or a park with reason `failed` when the run did not complete.
- *
- * The checkpoint carries the child as an untyped `TaskId` (a checkpoint is plain JSON), so the completed result is cast
- * to the caller's `CR`: the caller is the phase that spawned the child, and it is the only one that knows the task kind.
- */
+/** Join one phase run: `allSettled` on the checkpoint's child, then one commit that records the end and advances (or
+ * parks `failed`); the result is cast to `CR` because the checkpoint stores the child as a plain `TaskId`. */
 export async function joinPhase<CR>(input: {
 	runtime: JobRuntime;
 	context: JobContext;
@@ -238,9 +207,8 @@ export async function joinPromote<CR>(input: {
 }
 
 /**
- * The supervisor-level re-entry fields a phase's next run receives (DECISION_LEDGER): the conversation the previous run
- * of this phase registered, so the new run forks its own work, and the instruction a human handed the park, so the new
- * run's prompt folds it in. The first run of a phase has neither — a fresh conversation is created instead.
+ * The re-entry fields a phase's next run receives: the previous conversation to fork (so it branches its own work) and
+ * the instruction a human handed the park; the first run has neither.
  */
 function reentry(
 	task: JobTaskRecord,
@@ -363,8 +331,7 @@ export async function runPhase(
 			});
 			return;
 		case "prove":
-			// A completed PROVE run with a failed verdict parks: the evidence is committed on the job first, so the human
-			// sees the proof that justified the park rather than a sentence claiming one.
+			// A failed verdict parks, but the evidence is committed on the job first so the human sees it.
 			await joinPhase<ProveResult>({
 				runtime,
 				context,

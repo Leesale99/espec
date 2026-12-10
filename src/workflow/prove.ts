@@ -1,26 +1,6 @@
 /**
  * ProveTask — PROVE: mechanical verification on its own conversation over the union view, one `allSettled` wait at a
- * time, and the `ProofDoc` verdict the promote gate reads.
- *
- * What: `espec.prove` version 1 with three checkpoint phases. `brief` creates PROVE's own task-owned conversation (there
- * is no agent, but the conversation is what an evidence check must attach to); `prepare` calls the job backend's
- * `prepareJob` between commits and writes the returned union view into that conversation's `SandboxDoc`; `checks`
- * derives the plan's suite (or the capture fallback, or a typed failure), creates `espec.check.command` children
- * conversation-owned in PROVE's conversation, sequences `failFast` one single-check `allSettled` wait at a time while an
- * `allSettled` group runs as one wait, and settles the attempt by appending every outcome and the verdict receipt to
- * `ProofDoc` in one commit.
- * Why: PROVE is the one phase with no agent, so its authority is the journaled outcome of child check tasks (D6) and the
- * union view is the evidence — a check must verify exactly what the landing will produce, which a single worktree cannot.
- * A failed check is a *completed* task carrying `passed: false` (example 32), never a faulted one, so failure-as-evidence
- * is what the supervisor parks with rather than instead of. `policy: "failFast"` is never used: the engine's failFast is
- * fault-scoped while espec's is evidence-scoped (design §12a), so the short-circuit is manual — spawn one failFast check,
- * wait for it, and on a failure record the rest of its contiguous group as `skipped` evidence without creating them. A
- * retry is the supervisor's (`RetryRequest { scope: "prove" }` re-spawns PROVE as a new phase attempt), so this file
- * appends to `ProofDoc` and never rewrites an earlier attempt.
- * Depends on: the context barrel (the plan sections), the checks barrel (`CommandCheckTask`, `CheckResult`), the state
- * barrel (`ProofDoc`, `ProofEvent`, `SandboxDoc`, the proof verdict vocabulary, the plan/workspace types), the job backend
- * port, and pi-durable's task/conversation DSL. Consumers: `workflow/index.ts`'s `createWorkflowTasks(backend)` (the
- * supervisor spawns this token) and the PROVE suite.
+ * time, ending in the journaled `ProofDoc` verdict the promote gate reads.
  */
 import {
 	configure,
@@ -180,11 +160,8 @@ type SettleInput = {
 };
 
 /**
- * Settle the attempt in one commit: append its outcomes and the verdict receipt to `ProofDoc`, append the root
- * `ProofEvent`, and commit the completed result the supervisor joins.
- *
- * The whole attempt lands here rather than incrementally, so a crash before this commit reruns the same joins with the
- * same accumulated outcomes (the checkpoint carries them) and a retry's new attempt appends rather than overwrites.
+ * Settle the attempt in one commit: append its outcomes and verdict to `ProofDoc`, append the root `ProofEvent`, and
+ * commit the result; a crash before this commit reruns the same joins and a retry appends rather than overwrites.
  */
 async function settleAttempt(input: SettleInput): Promise<void> {
 	const at = input.runtime.now();
@@ -219,10 +196,7 @@ async function settleAttempt(input: SettleInput): Promise<void> {
 	}, input.context);
 }
 
-/**
- * Build PROVE for one job backend (D23). The definition is a factory, not a constant, because `prepareJob`/`envFor` are
- * host-injected; the supervisor receives the token through `createWorkflowTasks(backend)`.
- */
+/** Build PROVE for one job backend: the definition is a factory because `prepareJob`/`envFor` are host-injected. */
 export function createProveTask(backend: JobBackend): ProveTaskToken {
 	return defineTask<ProveInput, ProveCheckpoint, ProveResult>({
 		name: "espec.prove",
@@ -268,8 +242,7 @@ export function createProveTask(backend: JobBackend): ProveTaskToken {
 			},
 			prepare: async (task, runtime, context) => {
 				const checkpoint = task.state.checkpoint as Extract<ProveCheckpoint, { phase: "prepare" }>;
-				// Provisioning is an effect between commits: the backend is idempotent by the job branch, and this call is
-				// also what re-applies both worktrees' diffs to the union view after each phase settled.
+				// Provisioning is an effect between commits; it also re-applies both worktrees' diffs to the union view.
 				const workspace = await backend.prepareJob({ planId: task.input.planId, workspace: task.input.workspace });
 				await runtime.commit(
 					async (tx) => {
@@ -323,8 +296,8 @@ export function createProveTask(backend: JobBackend): ProveTaskToken {
 						}
 					}
 					cursor = from + ids.length;
-					// R-5.2: a failed failFast check skips the rest of its contiguous group as evidence, without creating
-					// those tasks. `policy: "failFast"` is never used — this manual short-circuit is the evidence-scoped one.
+					// R-5.2: a failed failFast check records the rest of its group as skipped; the engine's `failFast` is
+					// fault-scoped, not evidence-scoped, so the short-circuit is manual.
 					if (specs[from]?.mode === "failFast" && failed) {
 						while (cursor < specs.length && specs[cursor]?.mode === "failFast") {
 							const spec = specs[cursor];
@@ -360,8 +333,7 @@ export function createProveTask(backend: JobBackend): ProveTaskToken {
 					async (tx) => {
 						const ids: TaskId[] = [];
 						for (const each of group) {
-							// Conversation-owned in PROVE's own conversation: `runtime.env()` in the check resolves the union
-							// `SandboxDoc` written by `prepare`, and the job → PROVE → conversation → checks cascade holds.
+							// Conversation-owned in PROVE's conversation, so the check's `runtime.env()` resolves the union `SandboxDoc`.
 							const created = await tx.createTask(
 								CommandCheckTask,
 								{
