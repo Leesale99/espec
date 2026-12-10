@@ -37,7 +37,7 @@ Every workflow verb is one atomic commit — except the recorded abort pair (`ab
 | Agent shape | `src/context/` | extensions, sections, role packs, audit wraps | state, pi-durable DSL |
 | Projection | `src/ui/` | watches only: view source, dashboard | state types + composition boundary types (plain values only); never the engine, never a controller method |
 
-Import direction is downward only: `composition` → {state, workflow, context, ui-boundary}; `workflow` → {state, context}; `context` → {state}. Nothing outside `composition` imports `pi-durable/storage/*` or calls `Harness.open`. Nothing but plain values crosses into `ui`: no Harness object, no storage or watch handle, and no controller method (rule 7) — controller methods cross to clients, never to projections.
+Import direction is downward only: `composition` → {state, workflow, context, ui-boundary}; `workflow` → {state, context}; `context` → {state}. Nothing outside `composition` imports `pi-durable/storage/*` or calls `Harness.open`. Nothing but plain values crosses into `ui`: no Harness object, no storage or watch handle, and no controller method (rule 7) — controller methods cross to clients, never to projections. `composition/plan-digest.ts` is the tree's one sha-256 implementation: the controller verbs are its only callers, and every `GateDecision` they write carries the digest of the plan read in that commit.
 
 ## Ownership rules the guards enforce
 

@@ -9,8 +9,8 @@
  * commits the terminal `aborted` outcome and records it on the job.
  * Why: the loop must not be a prompt a model can soften. Every transition here is one commit on the job document, every
  * gate is a typed signal under a key both sides derive from committed receipts, and every park is a receipt a human can
- * audit — so a reviewer reads the flowchart from this file and `needs-human.ts` alone. `JobDoc` is written by this file
- * and its in-zone helpers and nowhere else (rule 2); no gate sleep or park carries `signals` except through
+ * audit — so a reviewer reads the flowchart from this file, `phase-runs.ts`, and `needs-human.ts` alone. `JobDoc` is
+ * written by this file and its in-zone helpers and nowhere else (rule 2); no gate sleep or park carries `signals` except through
  * `gateSleep`/`parkForHuman` (rule 9), and none carries `until` (Z2 deferred, D26).
  * Depends on: the state vocabulary (JobDoc, PlanDoc, the five signals, the plan and attempt key functions), `needs-human.ts`,
  * `phase-runs.ts`, and the four phase task definitions. Consumers: `commitPlan` (Phase 7) creates it; the phase sections
@@ -30,12 +30,11 @@
  * The definition is a factory because RED, GREEN, PROVE and PROMOTE are parameterized by the job backend (D23):
  * `createJobTask(redTask, greenTask, proveTask, promoteTask)` closes over the backend-bound phase tokens.
  */
-import { defineTask, type ConversationId, type PhaseHandler, type Task, type TaskId } from "@earendil-works/pi-durable";
+import { defineTask, type PhaseHandler, type Task, type TaskId } from "@earendil-works/pi-durable";
 import {
 	ABSENT_PLAN_SEED,
 	JobDoc,
 	PlanDoc,
-	ProofDoc,
 	PromoteRequest,
 	SpecApproval,
 	StartRequest,
@@ -43,7 +42,6 @@ import {
 	type ApprovedPlan,
 	type GateReceipt,
 	type JobDivergence,
-	type JobDocValue,
 	type JobOutcome,
 	type PlanContent,
 	type PlanProveCheck,
@@ -51,10 +49,10 @@ import {
 	type SpecApprovalReceipt,
 } from "../state/index.ts";
 import { gateAnswer, gateSleep, parkForHuman, readJob, routeParkedJob } from "./needs-human.ts";
-import { joinPhase, joinPromote, spawnPhase, spawnPromote } from "./phase-runs.ts";
-import type { RedResult, RedTaskToken } from "./red.ts";
-import type { GreenResult, GreenTaskToken } from "./green.ts";
-import type { ProveResult, ProveTaskToken } from "./prove.ts";
+import { joinPromote, runPhase, spawnPromote } from "./phase-runs.ts";
+import type { RedTaskToken } from "./red.ts";
+import type { GreenTaskToken } from "./green.ts";
+import type { ProveTaskToken } from "./prove.ts";
 import type { PromoteAbortResult, PromoteResult, PromoteTaskToken } from "./promote.ts";
 
 /**
@@ -205,160 +203,6 @@ const specGate: JobHandler = async (task, runtime, context) => {
 		return { status: "running", checkpoint: { phase: "green" } };
 	}, context);
 };
-
-/**
- * The supervisor-level re-entry fields a phase's next run receives (DECISION_LEDGER): the conversation the previous run
- * of this phase registered, so the new run forks its own work, and the instruction a human handed the park, so the new
- * run's prompt folds it in. The first run of a phase has neither — a fresh conversation is created instead.
- */
-function reentry(
-	task: JobTaskRecord,
-	job: JobDocValue,
-	phase: "red" | "green",
-): { forkOf?: ConversationId; feedback?: string } {
-	const previous = job.runs.findLast((run) => run.phase === phase && run.conversationId !== undefined);
-	const feedback = task.state.checkpoint.feedback;
-	return {
-		...(previous?.conversationId === undefined ? {} : { forkOf: previous.conversationId }),
-		...(feedback === undefined ? {} : { feedback }),
-	};
-}
-
-/** One spawn/join phase: spawn on first entry, join once the checkpoint carries the child. */
-async function runPhase(
-	task: JobTaskRecord,
-	runtime: JobRuntime,
-	context: JobContext,
-	phase: "red" | "green" | "prove",
-	redTask?: RedTaskToken,
-	greenTask?: GreenTaskToken,
-	proveTask?: ProveTaskToken,
-): Promise<void> {
-	const { planId } = task.input;
-	const child = task.state.checkpoint.child;
-	if (child === undefined) {
-		if (phase === "red") {
-			if (redTask === undefined) throw new Error(`plan ${planId}: RED was spawned without its backend-bound task`);
-			await spawnPhase({
-				runtime,
-				context,
-				planId,
-				phase,
-				child: redTask,
-				childInput: (attempt, job) => ({
-					planId,
-					attempt,
-					...(task.input.capture === undefined ? {} : { capture: task.input.capture }),
-					...(task.input.workspace === undefined ? {} : { workspace: task.input.workspace }),
-					...reentry(task, job, "red"),
-				}),
-			});
-		} else if (phase === "green") {
-			if (greenTask === undefined) throw new Error(`plan ${planId}: GREEN was spawned without its backend-bound task`);
-			await spawnPhase({
-				runtime,
-				context,
-				planId,
-				phase,
-				child: greenTask,
-				childInput: (attempt, job) => ({
-					planId,
-					attempt,
-					...(task.input.workspace === undefined ? {} : { workspace: task.input.workspace }),
-					...reentry(task, job, "green"),
-				}),
-			});
-		} else {
-			if (proveTask === undefined) throw new Error(`plan ${planId}: PROVE was spawned without its backend-bound task`);
-			await spawnPhase({
-				runtime,
-				context,
-				planId,
-				phase,
-				child: proveTask,
-				// The plan's evidence values travel frozen from admission: PROVE never re-reads a plan a human can amend.
-				childInput: (attempt) => ({
-					planId,
-					attempt,
-					...(task.input.capture === undefined ? {} : { capture: task.input.capture }),
-					...(task.input.prove === undefined ? {} : { prove: task.input.prove }),
-					...(task.input.workspace === undefined ? {} : { workspace: task.input.workspace }),
-				}),
-			});
-		}
-		return;
-	}
-	switch (phase) {
-		case "red":
-			await joinPhase<RedResult>({
-				runtime,
-				context,
-				planId,
-				phase,
-				child,
-				join: {
-					next: "spec-gate",
-					// A spent budget is a distinct human decision; an unanswered/capture-less run is a failed run.
-					parkOn: (result) =>
-						result.outcome === "budget" ? "budget" : result.outcome === "failed" ? "failed" : undefined,
-					record: (job, result) => {
-						const run = job.runs.findLast((candidate) => candidate.phase === "red");
-						if (run === undefined) return;
-						if (result.conversationId !== undefined) run.conversationId = result.conversationId;
-						if (result.requestId !== undefined) run.requestId = result.requestId;
-					},
-				},
-			});
-			return;
-		case "green":
-			await joinPhase<GreenResult>({
-				runtime,
-				context,
-				planId,
-				phase,
-				child,
-				join: {
-					next: "prove",
-					// A spent budget is a distinct human decision; a foreign wake is a failed run.
-					parkOn: (result) =>
-						result.outcome === "budget" ? "budget" : result.outcome === "failed" ? "failed" : undefined,
-					record: (job, result) => {
-						const run = job.runs.findLast((candidate) => candidate.phase === "green");
-						if (run === undefined) return;
-						if (result.conversationId !== undefined) run.conversationId = result.conversationId;
-						if (result.requestId !== undefined) run.requestId = result.requestId;
-					},
-				},
-			});
-			return;
-		case "prove":
-			// A completed PROVE run with a failed verdict parks: the evidence is committed on the job first, so the human
-			// sees the proof that justified the park rather than a sentence claiming one.
-			await joinPhase<ProveResult>({
-				runtime,
-				context,
-				planId,
-				phase,
-				child,
-				join: {
-					next: "promote-gate",
-					parkOn: (result) => (result.verdict === "passed" ? undefined : "failed"),
-					record: (doc, result, at) => {
-						const run = doc.runs.findLast((candidate) => candidate.phase === "prove");
-						if (run !== undefined) run.conversationId = result.conversationId;
-						doc.proof = {
-							verdict: result.verdict,
-							attempt: result.attempt,
-							checks: result.checks,
-							doc: ProofDoc.definition.kind,
-							at,
-						};
-					},
-				},
-			});
-			return;
-	}
-}
 
 /** The promote gate: sleep on `PromoteRequest`, then hand the job to the landing child. */
 const promoteGate: JobHandler = async (task, runtime, context) => {
