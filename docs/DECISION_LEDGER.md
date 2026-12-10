@@ -3,10 +3,10 @@
 The forward-looking half of the v2 design record: every decision this project has settled, with its rationale and
 status. The architectural contract is `AGENTS.md`; the target design is `DESIGN_FROM_ZERO.md` (which defers the
 out-of-scope rows to this file); the build order is `PLAN_FROM_ZERO.md`. D7–D21 are not built and are not part of
-the local MVP; D22 is MVP scope and lands with Phases 2 and 6; D23's port and its host backend are MVP scope (they
-amend the workspace model of Phases 3–6), while D23's sandbox backends, D24, D25, and D26 are post-MVP, designed
-and unbuilt; D27 records two composition validation windows accepted for the MVP; D28 records the freeze-digest
-hardening the Phase 10 R-10.9 drill forced.
+the local MVP; D22's TLA+ mechanism specs are MVP scope, built with Phases 2 and 6 and TLC-verified; D23's port and
+its host backend are MVP scope (they amend the workspace model of Phases 3–6), while D23's sandbox backends, D24, D25,
+and D26 are post-MVP, designed and unbuilt; D27 records two composition validation windows accepted for the MVP; D28
+records the freeze-digest hardening the Phase 10 R-10.9 drill forced.
 
 ## The loop decisions (D1–D6, settled and built in v2)
 
@@ -176,23 +176,24 @@ The phase-boundary pipeline: RED settles → the composition reaper exports `/sp
 
 A composition-owned observer over committed phase receipts: when a phase settles (including a needs-human park), it exports evidence and closes the workspace — between commits, idempotent by workspace key, keyed by phase so intra-phase retries keep the workspace. It replays committed docs on host open/recovery, reaping anything whose phase settled while the host was down; the cloud TTL (`15s–24h`, `on-timeout: delete`) is the unconditional backstop. It is an observer rather than a workflow task because a teardown task would be a third sanctioned external-effect exception; the intent (phase settled) is already committed by the workflow, and the effect is machine-level, like env provisioning.
 
-## The verification decisions (D22, settled — designed, unbuilt, MVP scope)
+## The verification decisions (D22, settled — MVP scope, built and TLC-verified)
 
-### D22 — TLA+ mechanism specs for the gate machine and promote; lockstep and mutation discipline (settled — designed, unbuilt)
+### D22 — TLA+ mechanism specs for the gate machine and promote; lockstep and mutation discipline (settled — MVP scope, built and TLC-verified)
 
 Two crash-critical mechanisms carry plain-TLA+ specs, exhaustively model-checked with TLC. Adopted from the
 pi-durable-bot ("Pots") precedent, where a spec of exactly this shape found a real bug before shipping: a crash
 between taking a wake and journaling its decision produced a different wake ID on restart, and the engine admitted a
 second submission — an interleaving the drill suite sampled but did not prove. espec's equivalent hazards — gate
-receipts under verb/crash interleavings, and the promote effect sandwich — are today drill-tested (design doc
-§10.2) and sampled, not proven.
+receipts under verb/crash interleavings, and the promote effect sandwich — are drill-tested (design doc §10.2) and,
+until these two specs landed, only sampled; the specs now prove the machine's interleavings exhaustively, while the
+drills remain the end-to-end acceptance bar.
 
-- **`spec/Gates.tla`** (lands with Phase 2, when the mechanism exists): the gate machine — gate sleep on derived
+- **`spec/Gates.tla`** (landed with Phase 2, alongside the mechanism): the gate machine — gate sleep on derived
   keys, duplicate delivery, the re-opened gate's entry counting, the needs-human park, and `CrashAndRestart`.
   Invariants in the Pots shape: one receipt per key, the entry counter never regresses, a consumed signal cannot
   wake a second sleep; liveness: an admitted decision eventually routes. (D26 removed the deadline dimension; the
   broken-variant mutation now bites on the disapproval park instead.)
-- **`spec/Promote.tla`** (lands with Phase 6): the promote effect sandwich in the Pots `Outbox.tla` shape — the
+- **`spec/Promote.tla`** (landed with Phase 6): the promote effect sandwich in the Pots `Outbox.tla` shape — the
   memo → effect → receipt program counter, `CrashAndRestart` in every window, and read-only verification
   (`merge-base --is-ancestor`) as the `findSent` analog. Invariants: no second merge after a landed effect, a
   receipt only after a completed effect, divergence fails closed.
@@ -220,6 +221,14 @@ receipts under verb/crash interleavings, and the promote effect sandwich — are
   one doc family cannot express a spec-gated loop); the long-lived root conversation (D1 rules).
 - **Relation to D17**: D17's "formal methods (TLA+/Kani) are opt-in for protocol invariants" governs what the kit
   recommends to *user projects*; D22 is about espec's own mechanisms and changes nothing in D17.
+
+**Verification (both specs landed and model-checked).** `pnpm tla` runs both configs clean on tla2tools.jar v1.8.0 /
+TLC2 Version 2026.12.06.053005 under OpenJDK 21.0.13.1: `Gates.cfg` explores 6465 generated / 1536 distinct states at
+depth 16, `Promote.cfg` 26 / 20 at depth 7, and the runner reports `all 2 specification(s) ok`. Mutation validation on
+introduction, as each header records it: `Gates.tla`'s broken `RouteRetry` — re-opening the answered gate entry
+instead of one outward — violates `EntryMonotonic` and `NoSecondWake` on the disapproval-park trace, and
+`Promote.tla`'s three variants each fail under the shipped config, with the broken bodies left commented in the
+module.
 
 **Promote record (Phase 6, landed).** `spec/Promote.tla` + `spec/Promote.cfg` model the effect sandwich as a durable
 journal (effect memo, receipt memo, target/branch heads, merge count, terminal outcome) plus an ephemeral program
