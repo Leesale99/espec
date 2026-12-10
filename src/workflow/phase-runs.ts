@@ -12,7 +12,8 @@
  * it already created instead of creating a second one. The join is `allSettled` everywhere: `failFast` needs owned
  * children and the supervisor deliberately never uses it (design constraint (a)).
  * Depends on: `needs-human.ts` (a failed run parks, and the checkpoint builder is shared), the state vocabulary, and
- * pi-durable's task DSL. Consumers: `job.ts` only; nothing outside the zone sees these helpers.
+ * pi-durable's task DSL. Consumers: `job.ts` uses the spawn/join helpers; the phase tasks (`red.ts`, `green.ts`,
+ * `prove.ts`) use the `PhaseAttemptInput` type; nothing outside the zone sees these helpers.
  *
  * The fork point stays inside the phase task: `tx.createTask` names no conversation, so the phase decides whether its
  * attempt is fresh or a fork of its own previous conversation. `spawnPhase` is generic over the child's checkpoint, so a

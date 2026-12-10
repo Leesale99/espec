@@ -3,30 +3,33 @@
  *
  * What: rules 1–11 as named `node:test` cases. Rule 2 (sole writers) and rule 10's import allowlist are an AST pass on
  * the `typescript` compiler API, so an alias (`const j = job; j.park = …`, `const t = tx; t.doc(JobDoc, …)`) is a
- * violation rather than a review note. Every other rule is a named text proxy: rule 1 (tasks only in `workflow/`,
- * `espec.` names, version + real migration for a bump), rule 3 (storage/lock/`Harness.open` only in `composition/`),
- * rule 4 (tools/sections/hooks only in `context/`; signals only from the controller), rule 5 (external verification
- * commands only under `workflow/checks/` plus the two sanctioned sites), rule 6 (git behind the job backend;
- * reconciliation reads through `backend.verify` and is the sole `ReconciliationEvent` writer), rule 7 (sha-256 only in
- * `composition/plan-digest.ts`), rule 8 (no `??=` partial document writes), rule 9 (only the park helpers and the
- * sanctioned phase answer sleep carry `signals`; no `until`), rule 10's file-shape proxies (500-line ceiling, ≥2-line
- * intent comment naming dependents, one heading per file), and rule 11 (`background: true` only on the controller's
- * admission anchor).
+ * violation rather than a review note, and an in-place mutation (`job.runs.push(…)`, `Object.assign(job, …)`,
+ * `delete job.park`) is a write. Every other rule is a named text proxy: rule 1 (tasks only in `workflow/`, `espec.`
+ * names, version + real migration for a bump; storage/lock/`Harness.open` and signal delivery only at admission), rule 3
+ * (external verification commands only under `workflow/checks/` plus the sanctioned sites; git behind the job backend;
+ * reconciliation through `backend.verify`; sha-256 only in `composition/plan-digest.ts`), rule 4
+ * (tools/sections/hooks only in `context/`), rule 5 (evidence checks are conversation-owned child tasks journaled
+ * before a gate reads them), rule 6 (phase context is built from committed documents, never inherited history), rule 7
+ * (UIs are projections: no engine object, no write), rule 8 (no `??=` partial document writes — the proxy for writes
+ * only inside commits), rule 9 (only the park helpers and the sanctioned phase answer sleep carry `signals`; no
+ * `until`), rule 10's import/file-shape proxies (downward imports through barrels, 500-line ceiling, ≥2-line intent
+ * comment naming dependents, one heading per file), and rule 11 (`background: true` only on the controller's admission
+ * anchor, bound to the `JobTask` creation).
  * Why: the contract's import direction and sole-writer rules decay silently under ordinary edits, so a boundary needs an
  * assertion that fails on violation instead of a convention a reviewer must remember. Each rule below is one
  * `node:test` case named after its rule and subject, so a red run names the broken boundary; the registry test makes a
  * deleted rule fail the run, and every matcher is also exercised on a conforming and a violating snippet.
  *
  * Scope: every `.ts` file under `src/`, read with `node:fs` and parsed with the pinned `typescript` package. The AST
- * rules see aliases through local variable declarations; the text proxies keep their documented limits (a receiver
- * bound through a call, a specifier built at run time, prose that confuses the comment stripper), and review owns what
- * they cannot see. The file-shape proxies are deliberately cheap text checks — review owns whether the prose is
- * faithful and whether two paragraphs hide a second intent.
+ * rules see aliases through local variable declarations and mutation calls; the text proxies keep their documented
+ * limits (a receiver bound through a call, a specifier built at run time, prose that confuses the comment stripper), and
+ * review owns what they cannot see. The file-shape proxies are deliberately cheap text checks — review owns whether the
+ * prose is faithful and whether two paragraphs hide a second intent.
  * Depends on: `node:fs`, `node:path`, `node:os`, `node:test`, `node:assert`, `typescript`. Consumers: `pnpm test` and
  * every reviewer of `src/`.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 import { after, test } from "node:test";
@@ -62,18 +65,7 @@ type Source = {
 	readonly text: string;
 };
 
-/** Every TypeScript source directly in `directory`, sorted so failures read identically on every run. */
-function sourcesUnder(directory: string, prefix: string): Source[] {
-	return readdirSync(directory, { withFileTypes: true })
-		.filter((entry) => entry.isFile() && entry.name.endsWith(".ts"))
-		.map((entry) => {
-			const path = join(directory, entry.name);
-			return { path, rel: `${prefix}${entry.name}`, text: readFileSync(path, "utf8") };
-		})
-		.sort((left, right) => left.rel.localeCompare(right.rel));
-}
-
-/** Every TypeScript source under `directory`, recursively — `workflow/checks/` is a module of its own. */
+/** Every TypeScript source under `directory`, recursively — a nested module such as `workflow/checks/` is scanned too. */
 function sourcesDeep(directory: string, prefix: string): Source[] {
 	const found: Source[] = [];
 	for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -158,7 +150,10 @@ function withAst<T>(sources: readonly Source[], body: (parsed: readonly AstSourc
 			});
 			return body(parsed);
 		} finally {
+			// Release the `openFiles` registrations too: a snapshot disposal does not close them, and the shared client
+			// would otherwise accumulate one registration per guard snapshot.
 			snapshot.dispose();
+			api.updateSnapshot({ closeFiles: files.map((file) => file.path) }).dispose();
 		}
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
@@ -238,9 +233,15 @@ function isAllowedBareImport(zone: string, specifier: string): boolean {
 	return false;
 }
 
+/** Whether a `src/`-relative directory is a module with an `index.ts` barrel. */
+function hasBarrel(directory: string): boolean {
+	return existsSync(join(SRC, directory, "index.ts"));
+}
+
 /**
- * Rule 10's AST import pass: every relative import stays in its zone or lands on an allowed lower-zone barrel; every
- * bare import is in the zone's allowlist; `createRequire` is never allowed. A relative specifier built at run time is
+ * Rule 10's AST import pass: every relative import stays in its zone and enters another module through its `index.ts`
+ * barrel; every bare import is in the zone's allowlist; `createRequire` is never allowed. A module is any directory
+ * with an `index.ts`, so the rule generalizes beyond a literal `checks/`. A relative specifier built at run time is
  * invisible to this pass, and review owns that hole.
  */
 function rule10ImportViolations(sources: readonly Source[]): string[] {
@@ -258,9 +259,21 @@ function rule10ImportViolations(sources: readonly Source[]): string[] {
 					continue;
 				}
 				const target = posix.normalize(posix.join(posix.dirname(rel), specifier));
-				if (zoneOf(target) === zone) continue;
-				if (ZONE_BARRELS[zone]?.has(target) === true) continue;
-				violations.push(`${rel} imports ${JSON.stringify(specifier)}, which leaves the ${zone} zone without a barrel`);
+				if (zoneOf(target) !== zone) {
+					if (ZONE_BARRELS[zone]?.has(target) === true) continue;
+					violations.push(`${rel} imports ${JSON.stringify(specifier)}, which leaves the ${zone} zone without a barrel`);
+					continue;
+				}
+				// Same zone: another module is private behind its barrel, while a sibling file stays legal.
+				const targetDirectory = posix.dirname(target);
+				const barrel = posix.join(targetDirectory, "index.ts");
+				if (
+					target !== barrel &&
+					targetDirectory !== posix.dirname(rel) &&
+					hasBarrel(targetDirectory)
+				) {
+					violations.push(`${rel} imports ${JSON.stringify(specifier)}, bypassing the ${targetDirectory}/index.ts barrel`);
+				}
 			}
 			return violations;
 		}),
@@ -338,10 +351,30 @@ function baseIdentifier(node: any): string | undefined {
 	return current !== undefined && ast.isIdentifier(current) ? current.text : undefined;
 }
 
+/** In-place methods that mutate a document field, so a call through a family receiver is a write. `set` is included
+ * defensively for a Map-shaped field. */
+const MUTATING_METHODS = new Set([
+	"push",
+	"pop",
+	"shift",
+	"unshift",
+	"splice",
+	"sort",
+	"reverse",
+	"fill",
+	"copyWithin",
+	"set",
+]);
+
 /**
  * Rule 2's AST sole-writer pass. A `tx.doc(Family, …)` call (including through a local alias of `tx`) must come from
- * a sanctioned materializer; a field assignment to a value known to be a family (including through local aliases)
- * must come from a sanctioned writer. Reads through `snapshot`/`observeDoc` are not assignments and stay legal.
+ * a sanctioned materializer; a write to a value known to be a family (including through local aliases) must come from
+ * a sanctioned writer. A write is a field assignment, a mutating method call (`job.runs.push(…)`), `Object.assign`
+ * with the family as its target, or `delete job.field`. Reads through `snapshot`/`observeDoc` stay legal.
+ *
+ * Receivers are seeded exactly as before — a family alias from an identifier initializer or a `tx.doc(Family, …)`
+ * declaration — so `lines.push(…)` is not a document write. A receiver bound through a parameter or a call
+ * (`pick().runs.push(…)`), or found by destructuring, is invisible to this pass; review owns those.
  */
 function rule2WriteViolations(sources: readonly Source[]): string[] {
 	return withAst(sources, (parsed) =>
@@ -358,6 +391,25 @@ function rule2WriteViolations(sources: readonly Source[]): string[] {
 			};
 			const familiesOf = (name: string | undefined): Set<string> =>
 				name === undefined ? new Set<string>() : (families.get(name) ?? new Set<string>());
+
+			const propertyName = (node: any): string | undefined => {
+				const target = unwrapExpression(node);
+				if (target === undefined) return undefined;
+				if (ast.isIdentifier(target)) return target.text;
+				if (ast.isPropertyAccessExpression(target)) {
+					return ast.isIdentifier(target.name) ? target.name.text : target.name.getText(sourceFile);
+				}
+				return undefined;
+			};
+
+			const noteWrite = (family: string, property: string | undefined, base: string | undefined, how?: string): void => {
+				if (DOC_FAMILY_RULES[family]?.assign.includes(rel) === true) return;
+				const target = property === undefined ? family : `${family}.${property}`;
+				const method = how === undefined ? "" : ` via ${how}`;
+				violations.push(
+					`${rel} writes ${target}${method} through \`${base}\`; only ${DOC_FAMILY_RULES[family]?.assign.join(", ")} may write it`,
+				);
+			};
 
 			const docCallFamily = (node: any): string | undefined => {
 				const call = unwrapExpression(node);
@@ -390,11 +442,29 @@ function rule2WriteViolations(sources: readonly Source[]): string[] {
 					if (ast.isPropertyAccessExpression(left)) {
 						const base = baseIdentifier(left.expression);
 						const property = ast.isIdentifier(left.name) ? left.name.text : left.name.getText(sourceFile);
-						for (const family of familiesOf(base)) {
-							if (!DOC_FAMILY_RULES[family]?.assign.includes(rel)) {
-								violations.push(`${rel} writes ${family}.${property} through \`${base}\`; only ${DOC_FAMILY_RULES[family]?.assign.join(", ")} may write it`);
-							}
+						for (const family of familiesOf(base)) noteWrite(family, property, base);
+					}
+				}
+
+				if (ast.isCallExpression(node)) {
+					const callee = unwrapExpression(node.expression);
+					if (callee !== undefined && ast.isPropertyAccessExpression(callee)) {
+						const method = ast.isIdentifier(callee.name) ? callee.name.text : callee.name.getText(sourceFile);
+						if (method === "assign" && baseIdentifier(callee.expression) === "Object") {
+							const target = baseIdentifier(node.arguments[0]);
+							for (const family of familiesOf(target)) noteWrite(family, undefined, target, "Object.assign");
+						} else if (MUTATING_METHODS.has(method)) {
+							const base = baseIdentifier(callee.expression);
+							for (const family of familiesOf(base)) noteWrite(family, propertyName(callee.expression), base, method);
 						}
+					}
+				}
+
+				if (ast.isDeleteExpression(node)) {
+					const target = unwrapExpression(node.expression);
+					if (target !== undefined && ast.isPropertyAccessExpression(target)) {
+						const base = baseIdentifier(target.expression);
+						for (const family of familiesOf(base)) noteWrite(family, propertyName(target), base, "delete");
 					}
 				}
 
@@ -534,7 +604,7 @@ function executionOffenders(sources: readonly Source[]): string[] {
 }
 
 /** Rule 3 (verification): external verification commands only under `workflow/checks/` plus the two exceptions. */
-function rule5ExecutionViolations(sources: readonly Source[]): string[] {
+function rule3ExecutionViolations(sources: readonly Source[]): string[] {
 	return executionOffenders(sources);
 }
 
@@ -604,31 +674,31 @@ const ENTRY_WRITE = /\.appendEntry\s*\(|\.commit\s*\(|\btx\.(?:set|appendEntry|s
 /** The admission boundary's engine entry points: storage, the session lock, and opening a Harness. */
 const ENGINE_ADMISSION = /\bopenNodeSqliteStorage\b|pi-durable\/storage|\bproper-lockfile\b|\bHarness\s*\.\s*open\s*\(/;
 
-/** Rule 4 (signals): the controller's verbs are the only external signal senders. */
+/** Rule 1 (signals): the controller's verbs are the only external signal senders. */
 const SIGNAL_DELIVERY = /\btx\.signal\s*\(|\bharness\.signal\s*\(/;
 
 /** Task creation sites, for rule 11's "the anchor is the only background creation" half. */
 const TASK_CREATION = /\btx\.createTask\s*\(|\bharness\.createTask\s*\(/;
 
-/** Rule 6: a literal `git` launch; the host backend is the only file allowed to carry one. */
+/** Rule 3: a literal `git` launch; the host backend is the only file allowed to carry one. */
 const GIT_LAUNCH = /\b(?:execFileSync|execSync|execFile|exec|spawnSync|spawn|fork)\s*\(\s*["']git["']/;
 
-/** Rule 7: the one hasher. */
+/** Rule 3: the one hasher. */
 const HASHING = /\bcreateHash\b|\bsha256\b/;
 const DIGEST_FILE = "composition/plan-digest.ts";
 
 /** The files that may admit a plan: the controller's `commitPlan` is the one sanctioned `createTask` at admission. */
 const ADMISSION_FILE = "composition/controller.ts";
 
-/** Rule 3 (admission): storage, the session lock, and `Harness.open` live only in `composition/`. A call reached through
- * an alias or a dynamically built storage specifier is invisible to this token scan; review owns it. */
+/** Rule 1 (admission): storage, the session lock, and `Harness.open` live only in `composition/`. A call reached
+ * through an alias or a dynamically built storage specifier is invisible to this token scan; review owns it. */
 function rule3AdmissionViolations(sources: readonly Source[]): string[] {
 	return sources
 		.filter((source) => ENGINE_ADMISSION.test(codeOf(source.text)) && !source.rel.startsWith("composition/"))
 		.map((source) => source.rel);
 }
 
-/** Rule 4 (signals): only `composition/controller.ts` delivers a hand signal. An alias to `tx.signal` or a delivery
+/** Rule 1 (signals): only `composition/controller.ts` delivers a hand signal. An alias to `tx.signal` or a delivery
  * hidden behind a helper is invisible to this token scan; review owns it. */
 function rule4SignalViolations(sources: readonly Source[]): string[] {
 	return sources
@@ -636,12 +706,91 @@ function rule4SignalViolations(sources: readonly Source[]): string[] {
 		.map((source) => source.rel);
 }
 
+/** The `espec.check.*` task tokens defined inside the `workflow/checks/` module. */
+function checkTaskTokens(sources: readonly Source[]): string[] {
+	const found: string[] = [];
+	for (const source of sources.filter((candidate) => candidate.rel.startsWith("workflow/checks/"))) {
+		for (const match of codeOf(source.text).matchAll(/export const (\w+Task)\s*=\s*defineTask\s*[<(]/g)) {
+			if (match[1] !== undefined) found.push(match[1]);
+		}
+	}
+	return [...new Set(found)].sort();
+}
+
 /**
- * Rule 6: git's probes live only in the job backend; `composition/reconcile.ts` reads through `backend.verify` and is
+ * Rule 5 proxy: every task under `workflow/checks/` is spawned by a phase task as a conversation-owned child and runs
+ * the `commandCheck` sandwich, so its result is journaled on the check task before the phase joins it. Deliberately
+ * narrow: a token held in a variable, a spawn reached through a helper, or a check whose ownership is computed is
+ * invisible to this text scan, and it does not prove the phase waits before it reads. Review owns those.
+ */
+function rule5CheckSpawnViolations(sources: readonly Source[]): string[] {
+	const violations: string[] = [];
+	for (const token of checkTaskTokens(sources)) {
+		const definer = sources.find((source) => new RegExp(`\\bexport const ${token}\\b`).test(codeOf(source.text)));
+		if (definer !== undefined && !/\bcommandCheck\s*\(/.test(codeOf(definer.text))) {
+			violations.push(`${definer.rel} defines ${token} without commandCheck(); its outcome would not be journaled`);
+		}
+		const spawners = sources.filter((source) =>
+			new RegExp(`\\btx\\.createTask\\s*\\(\\s*${token}\\b`).test(codeOf(source.text)),
+		);
+		if (spawners.length === 0) {
+			violations.push(`${token} is defined but no phase task spawns it as a child`);
+			continue;
+		}
+		for (const spawner of spawners) {
+			const code = codeOf(spawner.text);
+			if (!spawner.rel.startsWith("workflow/") || spawner.rel.startsWith("workflow/checks/")) {
+				violations.push(`${spawner.rel} spawns ${token}; only a phase task in workflow/ may`);
+			}
+			const owned = new RegExp(
+				`tx\\.createTask\\s*\\(\\s*${token}\\b[\\s\\S]*?ownership:\\s*\\{\\s*kind:\\s*"conversation"\\s*\\}`,
+			).test(code);
+			if (!owned) violations.push(`${spawner.rel} creates ${token} without conversation ownership`);
+		}
+	}
+	return violations;
+}
+
+/** The phase tasks whose context must come from committed documents, never from an inherited transcript. */
+const PHASE_CONTEXT_FILES = ["workflow/red.ts", "workflow/green.ts", "workflow/prove.ts"] as const;
+
+/**
+ * Rule 6 proxy: each phase task configures its own task-owned conversation through the sections seam (and a role pack
+ * where one exists), and never reads the carrier transcript or names a parent conversation. Deliberately narrow: a
+ * context assembled through a helper or a history token held in a variable is invisible, and review owns the prose.
+ */
+function rule6PhaseContextViolations(sources: readonly Source[]): string[] {
+	const phases = sources.filter((source) => (PHASE_CONTEXT_FILES as readonly string[]).includes(source.rel));
+	if (phases.length === 0) return ["no phase task source was scanned"];
+	const violations: string[] = [];
+	for (const source of phases) {
+		const code = codeOf(source.text);
+		if (!/\bcreateEspecContext\s*\(/.test(code)) {
+			violations.push(`${source.rel} does not configure the plan sections`);
+		}
+		if (!/\bconfigure\s*\(\s*tx\s*,/.test(code)) {
+			violations.push(`${source.rel} does not configure its own phase conversation`);
+		}
+		if (
+			!/tx\.createConversation\s*\(\s*\{\s*ownership:\s*\{\s*kind:\s*"task"\s*,\s*taskId:\s*runtime\.taskId\s*\}\s*,?\s*\}\s*\)/.test(
+				code,
+			)
+		) {
+			violations.push(`${source.rel} does not create its own task-owned conversation`);
+		}
+		if (/\bruntime\.entry\s*\(|\btask\.conversationId\b|\bparentConversation(?:Id)?\b/.test(code)) {
+			violations.push(`${source.rel} names inherited conversation history instead of committed documents`);
+		}
+	}
+	return violations;
+}
+
+/**
+ * Rule 3: git's probes live only in the job backend; `composition/reconcile.ts` reads through `backend.verify` and is
  * the sole `ReconciliationEvent` writer; the dashboard source may read the entry but never write one. A receiver bound
  * through a helper or a dynamically built command is invisible to this text proxy, and review owns those.
  */
-function rule6Violations(sources: readonly Source[]): string[] {
+function rule3GitViolations(sources: readonly Source[]): string[] {
 	const violations: string[] = [];
 	const reconcile = sources.find((source) => source.rel === "composition/reconcile.ts");
 	if (reconcile !== undefined) {
@@ -672,24 +821,94 @@ function rule6Violations(sources: readonly Source[]): string[] {
 	return violations;
 }
 
-/** Rule 7: sha-256 is computed only in the one digest module. Another hash spelling or an alias to `createHash` is
+/** Rule 3: sha-256 is computed only in the one digest module. Another hash spelling or an alias to `createHash` is
  * invisible to this token scan; review owns it. */
-function rule7Violations(sources: readonly Source[]): string[] {
+function rule3DigestViolations(sources: readonly Source[]): string[] {
 	return sources.filter((source) => HASHING.test(codeOf(source.text)) && source.rel !== DIGEST_FILE).map((source) => source.rel);
 }
 
-/** Rule 8: no partial document write in the `??=` style, anywhere in `src/`. The token scan is deliberately crude and
- * stronger than the document-writing set the rule needs, so there is no alias hole to document. */
+/** Rule 8's proxy: AGENTS.md rule 8 says writes happen only inside commits; the `??=` partial-document write is the
+ * shape that silently escapes one. The token scan is deliberately crude and stronger than the document-writing set the
+ * rule needs, so there is no alias hole to document. */
 function rule8Violations(sources: readonly Source[]): string[] {
 	return sources.filter((source) => codeOf(source.text).includes("??=")).map((source) => source.rel);
 }
 
+/** Whether an object literal carries an inline `background: true` property. */
+function hasBackgroundTrue(options: any): boolean {
+	for (const property of options.properties) {
+		if (!ast.isPropertyAssignment(property)) continue;
+		const name = ast.isIdentifier(property.name)
+			? property.name.text
+			: ast.isStringLiteral(property.name)
+				? property.name.text
+				: undefined;
+		if (name !== "background") continue;
+		const initializer = unwrapExpression(property.initializer);
+		return initializer !== undefined && initializer.kind === ast.SyntaxKind.TrueKeyword;
+	}
+	return false;
+}
+
 /** Rule 11: every `background: true` anchor outside the controller's admission is a violation. A flag assembled in a
- * variable is invisible to this token scan; review owns it. */
+ * variable is invisible to this token scan; the AST pass below binds the controller's one creation to it. */
 function rule11Violations(sources: readonly Source[]): string[] {
 	return sources
 		.filter((source) => /background\s*:\s*true/.test(codeOf(source.text)) && source.rel !== ADMISSION_FILE)
 		.map((source) => source.rel);
+}
+
+/**
+ * Rule 11's AST anchor binding: the controller's one `tx.createTask` names the `JobTask` token and carries an inline
+ * `background: true` option. A detached options variable is a violation; a value built through a helper is invisible
+ * to this pass, and review owns it.
+ */
+function rule11AnchorViolations(sources: readonly Source[]): string[] {
+	const controller = sources.filter((source) => source.rel === ADMISSION_FILE);
+	if (controller.length === 0) return [`${ADMISSION_FILE} is missing`];
+	return withAst(controller, (parsed) =>
+		parsed.flatMap(({ rel, sourceFile }): string[] => {
+			const violations: string[] = [];
+			let creations = 0;
+			const nameOf = (node: any): string | undefined => {
+				const value = unwrapExpression(node);
+				if (value === undefined) return undefined;
+				if (ast.isIdentifier(value)) return value.text;
+				if (ast.isPropertyAccessExpression(value)) {
+					return ast.isIdentifier(value.name) ? value.name.text : value.name.getText(sourceFile);
+				}
+				return undefined;
+			};
+			const visit = (node: any): void => {
+				if (ast.isCallExpression(node) && ast.isPropertyAccessExpression(node.expression)) {
+					const callee = node.expression;
+					const method = ast.isIdentifier(callee.name) ? callee.name.text : callee.name.getText(sourceFile);
+					if (method === "createTask" && baseIdentifier(callee.expression) === "tx") {
+						creations += 1;
+						const token = nameOf(node.arguments[0]);
+						if (token !== "JobTask") {
+							violations.push(
+								`${rel} creates ${token === undefined ? "an unnamed task" : JSON.stringify(token)} instead of the JobTask admission anchor`,
+							);
+						}
+						const options = unwrapExpression(node.arguments[2]);
+						if (options === undefined || !ast.isObjectLiteralExpression(options)) {
+							violations.push(
+								`${rel} creates the job with options that are not an inline object literal; the \`background: true\` anchor must be in the createTask call`,
+							);
+						} else if (!hasBackgroundTrue(options)) {
+							violations.push(`${rel} creates the job without \`background: true\`; the admission anchor is the one background task`);
+						}
+					}
+				}
+				node.forEachChild(visit);
+			};
+			visit(sourceFile);
+			if (creations === 0) violations.push(`${rel} creates no task at admission; the JobTask anchor is missing`);
+			if (creations > 1) violations.push(`${rel} creates ${creations} tasks at admission; only the JobTask anchor may be created`);
+			return violations;
+		}),
+	);
 }
 
 /** The line count a file's text represents, not counting the empty element after a trailing newline. */
@@ -835,6 +1054,36 @@ const samples: readonly Sample[] = [
 		expect: /materializes JobDoc/,
 	},
 	{
+		id: 2,
+		name: "an in-place JobDoc array mutation",
+		conforming: [
+			fixture("workflow/phase-runs.ts", `function record(job: any) { job.runs.push({ phase: "red", attempt: 1 }); }`),
+		],
+		violating: [
+			fixture("composition/dashboard-source.ts", `function mutate(job: any) { job.runs.push({ phase: "red", attempt: 1 }); }`),
+		],
+		find: rule2WriteViolations,
+		expect: /writes JobDoc\.runs via push/,
+	},
+	{
+		id: 2,
+		name: "an Object.assign onto a JobDoc",
+		conforming: [fixture("workflow/job.ts", `function write(job: any) { Object.assign(job, { phase: "red" }); }`)],
+		violating: [
+			fixture("composition/dashboard-source.ts", `function mutate(job: any) { Object.assign(job, { phase: "red" }); }`),
+		],
+		find: rule2WriteViolations,
+		expect: /writes JobDoc via Object\.assign/,
+	},
+	{
+		id: 2,
+		name: "a delete of a JobDoc field",
+		conforming: [fixture("workflow/job.ts", `function write(job: any) { delete job.park; }`)],
+		violating: [fixture("composition/dashboard-source.ts", `function mutate(job: any) { delete job.park; }`)],
+		find: rule2WriteViolations,
+		expect: /writes JobDoc\.park via delete/,
+	},
+	{
 		id: 3,
 		name: "Harness.open in the admission zone",
 		conforming: [fixture("composition/main.ts", `Harness.open(storage, options);`)],
@@ -851,39 +1100,77 @@ const samples: readonly Sample[] = [
 		expect: /workflow\/job\.ts/,
 	},
 	{
-		id: 5,
+		id: 3,
 		name: "an external command in an evidence check",
 		conforming: [fixture("workflow/checks/command.ts", `spawn(command);`)],
 		violating: [fixture("workflow/red.ts", `spawn(command);`)],
-		find: rule5ExecutionViolations,
+		find: rule3ExecutionViolations,
 		expect: /workflow\/red\.ts/,
 	},
 	{
-		id: 6,
+		id: 3,
 		name: "reconciliation probing read-only through the backend port",
 		conforming: [fixture("composition/reconcile.ts", `async function reconcile(backend: any) { await backend.verify({}); }`)],
 		violating: [
 			fixture("composition/reconcile.ts", `async function reconcile(backend: any) { await backend.verify({}); }`),
 			fixture("workflow/job.ts", `const entry = ReconciliationEvent;`),
 		],
-		find: rule6Violations,
+		find: rule3GitViolations,
 		expect: /workflow\/job\.ts names ReconciliationEvent/,
 	},
 	{
-		id: 6,
+		id: 3,
 		name: "git launched only from the host backend",
 		conforming: [fixture("composition/backend-git.ts", `execFile("git", ["status"]);`)],
 		violating: [fixture("workflow/red.ts", `execFile("git", ["status"]);`)],
-		find: rule6Violations,
+		find: rule3GitViolations,
 		expect: /workflow\/red\.ts launches git/,
 	},
 	{
-		id: 7,
+		id: 3,
 		name: "the one digest implementation",
 		conforming: [fixture("composition/plan-digest.ts", `const digest = createHash("sha256");`)],
 		violating: [fixture("workflow/job.ts", `const digest = createHash("sha256");`)],
-		find: rule7Violations,
+		find: rule3DigestViolations,
 		expect: /workflow\/job\.ts/,
+	},
+	{
+		id: 5,
+		name: "a conversation-owned evidence check spawned by a phase task",
+		conforming: [
+			fixture("workflow/checks/capture.ts", `export const CaptureTask = defineTask({}); function check() { commandCheck({}); }`),
+			fixture(
+				"workflow/red.ts",
+				`async function spawn(tx: any) { await tx.createTask(CaptureTask, input, { ownership: { kind: "conversation" }, conversationId }); }`,
+			),
+		],
+		violating: [
+			fixture("workflow/checks/capture.ts", `export const CaptureTask = defineTask({}); function check() { commandCheck({}); }`),
+			fixture(
+				"workflow/red.ts",
+				`async function spawn(tx: any) { await tx.createTask(CaptureTask, input, { ownership: { kind: "task", taskId } }); }`,
+			),
+		],
+		find: rule5CheckSpawnViolations,
+		expect: /without conversation ownership/,
+	},
+	{
+		id: 6,
+		name: "a phase task that builds its own conversation from committed sections",
+		conforming: [
+			fixture(
+				"workflow/red.ts",
+				`async function brief(tx: any, runtime: any) { const created = await tx.createConversation({ ownership: { kind: "task", taskId: runtime.taskId } }); await configure(tx, created.id, { extensions: [createEspecContext(planId), RedRolePack] }); }`,
+			),
+		],
+		violating: [
+			fixture(
+				"workflow/red.ts",
+				`async function brief(tx: any, runtime: any) { await configure(tx, runtime.entry("root").conversationId, { extensions: [createEspecContext(planId)] }); }`,
+			),
+		],
+		find: rule6PhaseContextViolations,
+		expect: /task-owned conversation|inherited conversation history/,
 	},
 	{
 		id: 8,
@@ -932,6 +1219,14 @@ const samples: readonly Sample[] = [
 	},
 	{
 		id: 10,
+		name: "a same-zone import entering a module through its barrel",
+		conforming: [fixture("workflow/prove.ts", `import { CommandCheckTask } from "./checks/index.ts";`)],
+		violating: [fixture("workflow/prove.ts", `import { CommandCheckTask } from "./checks/command.ts";`)],
+		find: rule10ImportViolations,
+		expect: /bypassing the workflow\/checks\/index\.ts barrel/,
+	},
+	{
+		id: 10,
 		name: "a file under the 500-line ceiling",
 		conforming: [fixture("workflow/job.ts", `export const x = 1;`)],
 		violating: [fixture("workflow/job.ts", "export const x = 1;\n".repeat(501))],
@@ -967,6 +1262,27 @@ const samples: readonly Sample[] = [
 		find: rule11Violations,
 		expect: /workflow\/red\.ts/,
 	},
+	{
+		id: 11,
+		name: "the admission creation bound to the JobTask and an inline background flag",
+		conforming: [fixture("composition/controller.ts", `tx.createTask(JobTask, input, { background: true });`)],
+		violating: [fixture("composition/controller.ts", `tx.createTask(JobTask, input, { ownership: { kind: "conversation" } });`)],
+		find: rule11AnchorViolations,
+		expect: /without `background: true`/,
+	},
+	{
+		id: 11,
+		name: "a detached background flag",
+		conforming: [fixture("composition/controller.ts", `tx.createTask(JobTask, input, { background: true });`)],
+		violating: [
+			fixture(
+				"composition/controller.ts",
+				`const options = { background: true }; tx.createTask(JobTask, input, options);`,
+			),
+		],
+		find: rule11AnchorViolations,
+		expect: /not an inline object literal/,
+	},
 ];
 
 test("every rule matcher accepts its conforming sample and reports its violating sample", () => {
@@ -989,7 +1305,7 @@ test("the guard registry names every rule 1–11 as a runnable assertion", () =>
 });
 
 ruleTest(10, "(state) src/state/ imports only pi-durable's root, pi-schema, and its own files", () => {
-	const zone = sourcesUnder(STATE, "state/");
+	const zone = sourcesDeep(STATE, "state/");
 	assert.ok(zone.length > 0, "the vocabulary zone should have sources to scan");
 	assert.deepEqual(
 		rule10ImportViolations(zone),
@@ -1009,7 +1325,7 @@ ruleTest(10, "(workflow) src/workflow/ imports only pi-durable's root, pi-schema
 });
 
 ruleTest(10, "(composition) src/composition/ imports only the engine, pi-schema, node builtins, the lock, and lower-zone barrels", () => {
-	const zone = sourcesUnder(COMPOSITION, "composition/");
+	const zone = sourcesDeep(COMPOSITION, "composition/");
 	assert.ok(zone.length > 0, "the admission zone should have sources to scan");
 	assert.deepEqual(
 		rule10ImportViolations(zone),
@@ -1019,7 +1335,7 @@ ruleTest(10, "(composition) src/composition/ imports only the engine, pi-schema,
 });
 
 ruleTest(10, "(context) src/context/ imports only pi-durable (with /tools), pi-schema, the state barrel, and its own files", () => {
-	const zone = sourcesUnder(CONTEXT, "context/");
+	const zone = sourcesDeep(CONTEXT, "context/");
 	assert.ok(zone.length > 0, "the agent-shape zone should have sources to scan");
 	assert.deepEqual(
 		rule10ImportViolations(zone),
@@ -1029,21 +1345,26 @@ ruleTest(10, "(context) src/context/ imports only pi-durable (with /tools), pi-s
 });
 
 ruleTest(10, "(ui) src/ui/ imports only its own files plus the state and composition barrels", () => {
-	const zone = sourcesUnder(UI, "ui/");
+	const zone = sourcesDeep(UI, "ui/");
 	assert.ok(zone.length > 0, "the projection zone should have sources to scan");
 	assert.deepEqual(
 		rule10ImportViolations(zone),
 		[],
 		"the ui zone may import only ./siblings, ../state/index.ts, and ../composition/index.ts; never pi-durable, storage, or workflow",
 	);
+});
 
-	// The zone names the engine nowhere, not merely in an import: the ui suite owns R-8.1's boundary proxy, and this
-	// covers every ui file — a projection is plain values, so no Harness, document watch, or observer token appears.
+ruleTest(7, "(projection) src/ui/ names no engine object and writes nothing", () => {
+	const zone = sourcesDeep(UI, "ui/");
+	assert.ok(zone.length > 0, "the projection zone should have sources to scan");
+
+	// A projection is plain values: no Harness, document watch, observer, write, or signal token appears. The ui suite
+	// owns R-8.1's boundary proxy; this covers every ui file, at any depth.
 	for (const source of zone) {
 		assert.doesNotMatch(
 			codeOf(source.text),
-			/@earendil-works\/pi-durable|pi-durable\/storage|\bHarness\b|\bwatchDoc\b|\bobserveDoc\b/,
-			`src/${source.rel} names no engine object: the source supplies plain values`,
+			/@earendil-works\/pi-durable|pi-durable\/storage|\bHarness\b|\bwatchDoc\b|\bobserveDoc\b|\btx\.|\.commit\s*\(|\bappendEntry\b|\bcreateTask\b|\bsignal\s*\(/,
+			`src/${source.rel} names no engine object and writes nothing: the source supplies plain values`,
 		);
 	}
 });
@@ -1163,7 +1484,30 @@ ${offenders.join("\n")}`,
 	);
 });
 
-ruleTest(5, "external commands execute only in workflow/checks/ and the two sanctioned sites", () => {
+ruleTest(5, "evidence checks are conversation-owned child tasks journaled before a gate reads them", () => {
+	const all = sourcesDeep(SRC, "");
+	const tokens = checkTaskTokens(all);
+	assert.deepEqual(tokens, ["CaptureTask", "CommandCheckTask"], "the two evidence checks are defined under workflow/checks/");
+	assert.deepEqual(
+		rule5CheckSpawnViolations(all),
+		[],
+		"each check is a conversation-owned child of RED or PROVE and runs the journaling commandCheck sandwich",
+	);
+});
+
+ruleTest(6, "phase context is a projection of committed documents, never inherited conversation history", () => {
+	const all = sourcesDeep(SRC, "");
+	for (const rel of PHASE_CONTEXT_FILES) {
+		assert.ok(all.some((source) => source.rel === rel), `${rel} exists`);
+	}
+	assert.deepEqual(
+		rule6PhaseContextViolations(all),
+		[],
+		"each phase configures its own task-owned conversation through the sections seam and reads no carrier transcript",
+	);
+});
+
+ruleTest(3, "external commands execute only in workflow/checks/ and the two sanctioned sites", () => {
 	const all = sourcesDeep(SRC, "");
 	const offenders = executionOffenders(all);
 	assert.deepEqual(
@@ -1175,7 +1519,7 @@ ruleTest(5, "external commands execute only in workflow/checks/ and the two sanc
 
 ruleTest(3, "(verification) external verification commands execute only in workflow/checks/ and the two sanctioned sites", () => {
 	const all = sourcesDeep(SRC, "");
-	const offenders = rule5ExecutionViolations(all);
+	const offenders = rule3ExecutionViolations(all);
 	assert.deepEqual(
 		offenders,
 		[],
@@ -1194,7 +1538,7 @@ ruleTest(3, "(verification) external verification commands execute only in workf
 	}
 });
 
-ruleTest(6, "git's probes live only in the job backend; reconcile reads through backend.verify and is the sole ReconciliationEvent writer", () => {
+ruleTest(3, "git's probes live only in the job backend; reconcile reads through backend.verify and is the sole ReconciliationEvent writer", () => {
 	const all = sourcesDeep(SRC, "");
 	const reconcile = all.find((source) => source.rel === "composition/reconcile.ts");
 	assert.ok(reconcile !== undefined, "the reconciliation observer exists");
@@ -1213,7 +1557,7 @@ ruleTest(6, "git's probes live only in the job backend; reconcile reads through 
 		[],
 		"reconcile.ts imports only pi-durable's root and the state barrel (the port), never backend-git or a node executor",
 	);
-	assert.deepEqual(rule6Violations(all), [], "reconciliation is read-only, and only its sanctioned files name its entry");
+	assert.deepEqual(rule3GitViolations(all), [], "reconciliation is read-only, and only its sanctioned files name its entry");
 
 	const mentioning = all
 		.filter((source) => /\bReconciliationEvent\b/.test(codeOf(source.text)))
@@ -1242,6 +1586,7 @@ ruleTest(6, "git's probes live only in the job backend; reconcile reads through 
 	);
 });
 
+/** Rule 8's proxy: a write outside a commit is the hazard, and `??=` is the partial-document spelling of it. */
 ruleTest(8, "no src/ file carries a `??=` partial document write", () => {
 	const all = sourcesDeep(SRC, "");
 	assert.deepEqual(
@@ -1283,7 +1628,13 @@ ruleTest(11, "`background: true` appears exactly once in src/, in the controller
 	assert.deepEqual(rule11Violations(all), [], "no other creation site is background");
 
 	// The anchor is a property of admission, not of the tree: it is the token that creates the job, so the file that
-	// carries it must also be the one file that creates a task at admission.
+	// carries it must also be the one file that creates a task at admission. The AST pass binds the flag to that call
+	// instead of merely finding the token somewhere in the file.
+	assert.deepEqual(
+		rule11AnchorViolations(all),
+		[],
+		"the controller's one createTask names the JobTask token and carries an inline background: true",
+	);
 	const controller = all.find((source) => source.rel === ADMISSION_FILE);
 	assert.ok(controller !== undefined, "the controller exists");
 	const created = [...codeOf(controller.text).matchAll(/tx\.createTask\s*\(/g)];
@@ -1297,7 +1648,7 @@ ruleTest(11, "`background: true` appears exactly once in src/, in the controller
 	assert.deepEqual(creators, [ADMISSION_FILE], "composition creates tasks only in the controller's commitPlan");
 });
 
-ruleTest(3, "(admission) storage, the session lock, and Harness.open live only in src/composition/", () => {
+ruleTest(1, "(admission) storage, the session lock, and Harness.open live only in src/composition/", () => {
 	const all = sourcesDeep(SRC, "");
 	assert.deepEqual(
 		rule3AdmissionViolations(all),
@@ -1324,7 +1675,7 @@ ruleTest(3, "(admission) storage, the session lock, and Harness.open live only i
 	);
 });
 
-ruleTest(4, "(signals) hand signals are delivered only from src/composition/controller.ts", () => {
+ruleTest(1, "(signals) hand signals are delivered only from src/composition/controller.ts", () => {
 	const all = sourcesDeep(SRC, "");
 	const senders = all.filter((source) => SIGNAL_DELIVERY.test(codeOf(source.text))).map((source) => source.rel);
 	assert.deepEqual(
@@ -1343,7 +1694,7 @@ ruleTest(4, "(signals) hand signals are delivered only from src/composition/cont
 	}
 });
 
-ruleTest(7, "sha-256 is computed only in src/composition/plan-digest.ts, and every verb's decision carries a digest", () => {
+ruleTest(3, "sha-256 is computed only in src/composition/plan-digest.ts, and every verb's decision carries a digest", () => {
 	const all = sourcesDeep(SRC, "");
 	const hashers = all.filter((source) => HASHING.test(codeOf(source.text))).map((source) => source.rel);
 	assert.deepEqual(
@@ -1351,7 +1702,7 @@ ruleTest(7, "sha-256 is computed only in src/composition/plan-digest.ts, and eve
 		[DIGEST_FILE],
 		`one digest implementation, called only by the controller verbs (R-7.4):\n${hashers.join("\n")}`,
 	);
-	assert.deepEqual(rule7Violations(all), [], "no other file computes a hash");
+	assert.deepEqual(rule3DigestViolations(all), [], "no other file computes a hash");
 
 	const digest = all.find((source) => source.rel === DIGEST_FILE);
 	assert.ok(digest !== undefined, "the digest module exists");
