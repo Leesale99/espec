@@ -7,7 +7,8 @@
  * verification commands only under `workflow/checks/`, plus the two sanctioned sites), rule 4 (tools/sections/hooks only
  * in `context/`), rule 6 (git only behind the job backend; `composition/reconcile.ts` reads through `backend.verify` and
  * is the sole `ReconciliationEvent` writer), rule 9 (`signals:` only in the park helpers and the sanctioned phase answer
- * sleep, and no `until` anywhere in `src/`), and rule 11 (`background: true` nowhere in `src/`).
+ * sleep, and no `until` anywhere in `src/`), rule 10 (the ui zone's import allowlist: plain values and barrels only), and
+ * rule 11 (`background: true` nowhere in `src/`).
  * Why: the contract's import direction and sole-writer rules decay silently under ordinary edits, so a boundary needs an
  * assertion that fails on violation instead of a convention a reviewer must remember. Each rule below is one
  * `node:test` case named after its rule and subject, so a red run names the broken boundary. Phase 9 completes the suite
@@ -30,6 +31,7 @@ import { fileURLToPath } from "node:url";
 
 const SRC = fileURLToPath(new URL("../../src", import.meta.url));
 const STATE = join(SRC, "state");
+const UI = join(SRC, "ui");
 const WORKFLOW = join(SRC, "workflow");
 
 /** One source file, read once: where it is, and what it says. */
@@ -116,6 +118,17 @@ function isAllowedWorkflowImport(specifier: string): boolean {
 }
 
 /**
+ * Whether one specifier is inside the ui zone's allowlist: the state and composition barrels, and the zone's own files.
+ * Nothing else — not `pi-durable` (a projection must not name the engine), not `pi-durable/storage/*`, not `node:*`, and
+ * not `workflow/` — because a projection receives plain boundary values and verb *names* from composition and reads no
+ * committed document, watch, or task itself (rule 7/R-8.1).
+ */
+function isAllowedUiImport(specifier: string): boolean {
+	if (specifier === "../state/index.ts" || specifier === "../composition/index.ts") return true;
+	return specifier.startsWith("./") && !specifier.includes("../");
+}
+
+/**
  * A sleep deadline the guard refuses: an `until` property on a committed sleeping state, or a direct `sleepUntil(` call.
  * Deliberately narrow — a computed property key (`{ ["until"]: t }`), a deadline assembled in a variable, or an alias
  * to `sleepUntil` is invisible to it, so review owns those. The token scan is comment-stripped like every matcher here,
@@ -125,9 +138,10 @@ const UNTIL = /\buntil\s*:|\bsleepUntil\s*\(/;
 
 /**
  * The files allowed to mention the `JobDoc` family: its definition, its re-export, the supervisor's writers, and the
- * sanctioned readers. `context/sections.ts` only *reads* `JobDoc` through the `DocumentReader` in a render, and
- * `composition/reconcile.ts` only reads it with `harness.snapshot()` to reconcile promotion receipts and divergence;
- * rule 2 constrains writers, so the mention allowlist names the readers outside the workflow zone.
+ * sanctioned readers. `context/sections.ts` only *reads* `JobDoc` through the `DocumentReader` in a render,
+ * `composition/reconcile.ts` only reads it with `harness.snapshot()` to reconcile promotion receipts and divergence, and
+ * `composition/dashboard-source.ts` only reads it through `observeDoc` to render a frame; rule 2 constrains writers, so
+ * the mention allowlist names the readers outside the workflow zone.
  */
 const JOB_DOC_FILES = new Set([
 	"state/job.ts",
@@ -140,6 +154,8 @@ const JOB_DOC_FILES = new Set([
 	// The controller verbs read the committed job with `harness.snapshot()` to validate the phase a verb addresses
 	// (R-7.3) and the committed park round the retry/intervention keys derive from; they never write it.
 	"composition/controller.ts",
+	// The dashboard source reads the committed job through `observeDoc` to render a frame; it never writes it (Phase 8).
+	"composition/dashboard-source.ts",
 ]);
 
 /**
@@ -163,32 +179,39 @@ const PLAN_DOC_FILES = new Set([
 	"composition/controller.ts",
 	// Reconciliation reads the workspace of each admitted plan to probe its target.
 	"composition/reconcile.ts",
+	// The dashboard source renders the plan summary from the committed plan document, through `observeDoc` (Phase 8).
+	"composition/dashboard-source.ts",
 	// The plan section renders the committed plan for every phase conversation.
 	"context/sections.ts",
 ]);
 
 /**
- * The files allowed to mention the `ProofDoc` family: its definition, its re-export, PROVE (its sole writer), and the
- * supervisor, which only names the family kind in the proof receipt.
+ * The files allowed to mention the `ProofDoc` family: its definition, its re-export, PROVE (its sole writer), the
+ * supervisor, which only names the family kind in the proof receipt, and the dashboard source, which reads the verdict
+ * through `observeDoc` when no receipt is joined yet.
  */
 const PROOF_DOC_FILES = new Set([
 	"state/proof.ts",
 	"state/index.ts",
 	"workflow/prove.ts",
 	"workflow/job.ts",
+	// The dashboard source reads the proof verdict through `observeDoc` when the job has joined no receipt yet (Phase 8).
+	"composition/dashboard-source.ts",
 ]);
 
 /** The two self-verification executors outside `workflow/checks/` that AGENTS.md sanctions (rule 3/4). */
 const EXECUTION_EXCEPTIONS = new Set(["context/run-tests.ts", "composition/backend-git.ts"]);
 
 /**
- * The files allowed to mention the `ReconciliationEvent` entry: its definition and re-export, and its sole writer. The
- * abort handler records the same verdict shape on `JobDoc.divergence`, never an entry, so it is not on this list.
+ * The files allowed to mention the `ReconciliationEvent` entry: its definition and re-export, its sole writer, and the
+ * dashboard source, which reads the newest verdict recorded for a plan — a read, never an append. The abort handler
+ * records the same verdict shape on `JobDoc.divergence`, never an entry, so it is not on this list.
  */
 const RECONCILIATION_EVENT_FILES = new Set([
 	"state/entries.ts",
 	"state/index.ts",
 	"composition/reconcile.ts",
+	"composition/dashboard-source.ts",
 ]);
 
 /**
@@ -262,6 +285,33 @@ test("rule 10 (workflow): src/workflow/ imports only pi-durable's root, pi-schem
 	);
 });
 
+test("rule 10 (ui): src/ui/ imports only its own files plus the state and composition barrels", () => {
+	const zone = sourcesUnder(UI, "ui/");
+	assert.ok(zone.length > 0, "the projection zone should have sources to scan");
+
+	const violations = zone.flatMap((source) =>
+		importSpecifiers(source.text)
+			.filter((specifier) => !isAllowedUiImport(specifier))
+			.map((specifier) => `src/${source.rel} imports ${JSON.stringify(specifier)}`),
+	);
+
+	assert.deepEqual(
+		violations,
+		[],
+		`the ui zone may import only ./siblings, ../state/index.ts, and ../composition/index.ts; never pi-durable, storage, or workflow:\n${violations.join("\n")}`,
+	);
+
+	// The zone names the engine nowhere, not merely in an import: the ui suite owns R-8.1's boundary proxy, and this
+	// covers every ui file — a projection is plain values, so no Harness, document watch, or observer token appears.
+	for (const source of zone) {
+		assert.doesNotMatch(
+			codeOf(source.text),
+			/@earendil-works\/pi-durable|pi-durable\/storage|\bHarness\b|\bwatchDoc\b|\bobserveDoc\b/,
+			`src/${source.rel} names no engine object: the source supplies plain values`,
+		);
+	}
+});
+
 test("rule 1: tasks are defined only in src/workflow/, are `espec.`-prefixed, and declare version + migrate", () => {
 	const all = sourcesDeep(SRC, "");
 	const definitions = all.filter((source) => /\bdefineTask\b/.test(codeOf(source.text)));
@@ -300,11 +350,17 @@ test("rule 2 (JobDoc): the family is mentioned only by its definition and the su
 	assert.deepEqual(
 		outside,
 		[],
-		`JobDoc is written only by workflow/job.ts, workflow/phase-runs.ts and workflow/needs-human.ts; context/sections.ts and composition/reconcile.ts may read it:\n${outside.join("\n")}`,
+		`JobDoc is written only by workflow/job.ts, workflow/phase-runs.ts and workflow/needs-human.ts; context/sections.ts, composition/reconcile.ts, composition/controller.ts, and composition/dashboard-source.ts may read it:\n${outside.join("\n")}`,
 	);
 
-	// The readers outside the zone read with `snapshot()` only: composition never `tx.doc()`s the supervisor's document.
-	for (const rel of ["context/sections.ts", "composition/reconcile.ts", "composition/controller.ts"]) {
+	// The readers outside the zone read with `snapshot()` or an observer only: composition never `tx.doc()`s the
+	// supervisor's document.
+	for (const rel of [
+		"context/sections.ts",
+		"composition/reconcile.ts",
+		"composition/controller.ts",
+		"composition/dashboard-source.ts",
+	]) {
 		const reader = all.find((source) => source.rel === rel);
 		assert.ok(reader !== undefined, `${rel} exists`);
 		assert.doesNotMatch(codeOf(reader.text), /tx\.doc\(\s*JobDoc/, `${rel} reads JobDoc with snapshot(), never tx.doc()`);
@@ -322,7 +378,7 @@ test("rule 2 (PlanDoc): the family is mentioned only by its writers, its sanctio
 	assert.deepEqual(
 		outside,
 		[],
-		`PlanDoc is written by the admission verbs and read only by workflow/job.ts, composition/reconcile.ts, and context/sections.ts:\n${outside.join("\n")}`,
+		`PlanDoc is written by the admission verbs and read only by workflow/job.ts, composition/reconcile.ts, composition/dashboard-source.ts, and context/sections.ts:\n${outside.join("\n")}`,
 	);
 
 	// The sanctioned pair: admission writes through tx.doc(), the spec gate reads through the same transaction API inside
@@ -349,7 +405,7 @@ test("rule 2 (ProofDoc): the family is written only by workflow/prove.ts", () =>
 	assert.deepEqual(
 		outside,
 		[],
-		`ProofDoc is written only by workflow/prove.ts; workflow/job.ts may name the family kind in its receipt:\n${outside.join("\n")}`,
+		`ProofDoc is written only by workflow/prove.ts; workflow/job.ts may name the family kind in its receipt, and composition/dashboard-source.ts reads it through observeDoc:\n${outside.join("\n")}`,
 	);
 
 	// Proxies stop here: an alias (`const proof = await tx.doc(ProofDoc, …); proof.verdict = …`) is not detected, and
