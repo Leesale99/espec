@@ -5,8 +5,8 @@
  * only git as evidence. Reconciliation is the Z4 pass that probes the target through the job backend's read-only
  * `verify`, classifies the same four verdicts, and appends at most one `ReconciliationEvent` on the root conversation per
  * `{ planId, targetHead }` — never a write to `JobDoc`/`ProofDoc`, never a fix. A green suite must observe the real
- * repository (the merge, the moved target, the removed `.git`), the committed entries, and the unchanged job document,
- * so no git behavior is mocked.
+ * repository (the merge, the moved target, the deleted worktree, the removed `.git`), the committed entries, and the
+ * unchanged job document, so no git behavior is mocked.
  *
  * Depends on: `tests/helpers/harness.ts` (memory), `graph.ts` (`parkedIn`/`settled`), `clock.ts`, `faux.ts`, `tool.ts`,
  * `git.ts` (the real repository fixture), `plan.ts` (the test-local admission and registry), and the composition/state
@@ -284,12 +284,14 @@ test("a target moved by someone else records target-diverged and leaves main and
 		fixture.git(fixture.repository, ["commit", "--allow-empty", "-m", "somebody else's main"]);
 		const moved = mainHead(fixture);
 		assert.notEqual(moved, receiptTip);
+		// The job's worktree is gone as well, so no phase workspace resolves: the probe still reads the real target.
+		rmSync(join(fixture.worktrees, PLAN_ID), { recursive: true, force: true });
 
 		const first = await pass(session);
 		assert.equal(first.appended.length, 1);
 		assert.equal(first.reported.length, 1);
 		assert.equal(first.appended[0]?.kind, "target-diverged");
-		assert.equal(first.appended[0]?.targetHead, moved);
+		assert.equal(first.appended[0]?.targetHead, moved, "a readable target is recorded as observed");
 		assert.equal(first.appended[0]?.receiptTip, receiptTip);
 		assert.equal(mainHead(fixture), moved, "reconciliation never repairs the target");
 		assert.deepEqual(await jobDoc(session), before, "reconciliation never mutates the job");
@@ -314,16 +316,19 @@ test("an unreadable target records unknown and changes nothing", async () => {
 		const before = await jobDoc(session);
 		assert.ok(before?.promotion !== undefined);
 
-		// Git is gone: the probes fail, which is the `unknown` verdict, never a guess.
+		// The job's worktree is gone and git is gone: no phase environment resolves and the probes fail, which is the
+		// `unknown` verdict, never a guess.
+		rmSync(join(fixture.worktrees, PLAN_ID), { recursive: true, force: true });
 		rmSync(join(fixture.repository, ".git"), { recursive: true, force: true });
 
 		const first = await pass(session);
 		assert.equal(first.appended.length, 1);
 		assert.equal(first.reported.length, 1);
 		assert.equal(first.appended[0]?.kind, "unknown");
-		assert.ok(
-			(first.appended[0]?.targetHead.length ?? 0) > 0,
-			"the entry stays schema-valid: an unreadable head normalizes to a non-empty sentinel",
+		assert.equal(
+			first.appended[0]?.targetHead,
+			"(unreadable)",
+			"the entry stays schema-valid: an unreadable head normalizes to the shared sentinel",
 		);
 		assert.deepEqual(await jobDoc(session), before, "reconciliation never mutates the job");
 		assert.equal((await reconciliationEntries(session)).length, 1);
@@ -375,6 +380,11 @@ test("an unknown abort's empty target head is recorded once and deduped", async 
 		const first = await pass(session);
 		assert.equal(first.appended.length, 1);
 		assert.equal(first.appended[0]?.kind, "unknown");
+		assert.equal(
+			first.appended[0]?.targetHead,
+			"(unreadable)",
+			"the job's honest empty head and the failed probe both normalize to the appended entry's sentinel",
+		);
 		assert.equal((await reconciliationEntries(session)).length, 1);
 
 		const second = await pass(session);

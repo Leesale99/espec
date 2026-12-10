@@ -8,7 +8,9 @@
  * means GREEN's content wins, exactly the union overlay PROVE verified. The crash window is simulated by cutting the
  * process off with a durable block in `land`: the first Harness closes while the effect has landed but the receipt has
  * not committed, and a second Harness over the same SQLite file resumes the running task from the committed memos. That
- * is the same recovery shape a host restart produces (R-10.2's real kill is Phase 10's drill, not this suite). The abort
+ * is the same recovery shape a host restart produces (R-10.2's real kill is Phase 10's drill, not this suite). The
+ * resume's first read-only probe is held open so the suite reads the reopened `JobDoc` before anything settles and
+ * asserts the cut-off process committed no receipt; the recorded probe then proves the settle came from verification. The abort
  * window is deterministic through engine fact 6: `land` lands and then blocks, the test abort-marks the job and waits
  * until the promote child's durable abort mark is visible, then releases it; the run's next memo write is refused by
  * the abort mark, the invocation drains, and the abort handler performs the read-only verification.
@@ -227,6 +229,43 @@ function gatedBackend(
 	};
 }
 
+/**
+ * A host backend wrapper for the reopened Harness only: it records every read-only probe and holds the first one open.
+ *
+ * The crash window's second half is the resume, and its one claim is that the settlement came from verification, not
+ * from a memo the first process never committed: holding the probe lets the suite read the job before that verification
+ * settles it, and the recorded targets are the evidence that a probe happened at all.
+ */
+function probeGate(host: JobBackend): {
+	backend: JobBackend;
+	probed: Promise<void>;
+	release: () => void;
+	/** Each `verify` the resumed session asked for, in call order, by target. */
+	probes: string[];
+} {
+	const probed = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	const probes: string[] = [];
+	let held = false;
+	const backend: JobBackend = {
+		name: host.name,
+		prepareJob: (input) => host.prepareJob(input),
+		envFor: (ref) => host.envFor(ref),
+		async verify(input) {
+			probes.push(input.target);
+			if (!held) {
+				held = true;
+				probed.resolve();
+				await gate.promise;
+			}
+			return host.verify(input);
+		},
+		land: (input) => host.land(input),
+		close: (ref) => host.close(ref),
+	};
+	return { backend, probed: probed.promise, release: () => gate.resolve(), probes };
+}
+
 test("a clean landing applies /spec then /src to the branch, merges to main, and mints the promotion receipt", async () => {
 	const fixture = mainFixture({ files: { "shared.txt": "base\n" } });
 	const session = await started({
@@ -338,6 +377,7 @@ test("a crash after the merge but before the receipt resumes by verification wit
 		base: fixture.base,
 	});
 	const gated = gatedBackend(host, { block: "land" });
+	const resumed = probeGate(host);
 	const session = await started({
 		fixture,
 		plan: promotable(),
@@ -365,16 +405,29 @@ test("a crash after the merge but before the receipt resumes by verification wit
 		gated.release();
 		await closing;
 
-		// A second Harness over the same durable session recovers the running promote and resumes it.
+		// A second Harness over the same durable session recovers the running promote and resumes it. Its first step is the
+		// read-only probe, held here so the lost outcome is observed before verification settles it.
 		const clock = createClock(START);
 		reopened = await openSqlite(dir, {
-			registry: workflowRegistry({ planId: PLAN_ID, backend: gated.backend }),
+			registry: workflowRegistry({ planId: PLAN_ID, backend: resumed.backend }),
 			now: clock.now,
 			models: fauxModel([]).models,
-			env: sandboxEnv(gated.backend),
+			env: sandboxEnv(resumed.backend),
 		});
 		const plan = await reopened.harness.snapshot(PlanDoc, PLAN_ID, BACKGROUND_CONTEXT);
 		assert.ok(plan !== undefined);
+		await resumed.probed;
+
+		// The first process got the merge committed but never the outcome: the durable job carries no receipt yet, so the
+		// resume below can only settle by verification. This is the assertion a close-semantics change would break.
+		const atReopen = await reopened.harness.snapshot(JobDoc, PLAN_ID, BACKGROUND_CONTEXT);
+		assert.ok(atReopen !== undefined);
+		assert.equal(atReopen.promotion, undefined, "the cut-off process never committed a promotion receipt");
+		const waiting = await reopened.harness.getTask(plan.jobTaskId, BACKGROUND_CONTEXT);
+		assert.notEqual(waiting?.state.status, "terminal", "the job is still waiting on the resumed landing");
+		assert.deepEqual(resumed.probes, ["main"], "the resume probed the target before settling anything");
+
+		resumed.release();
 		const done = await settled(reopened.harness, plan.jobTaskId);
 		assert.equal(done.state.outcome.status, "completed");
 
@@ -386,6 +439,7 @@ test("a crash after the merge but before the receipt resumes by verification wit
 		assert.equal(job.promotion.preEffectTip, fixture.base);
 		assert.equal(mergeCount(fixture), 1, "the resume verified instead of merging a second time");
 		assert.equal(mainHead(fixture), merged);
+		assert.equal(resumed.probes.length, 1, "the one settle came from one read-only probe");
 	} finally {
 		await reopened?.close();
 		await session.close().catch(() => undefined);

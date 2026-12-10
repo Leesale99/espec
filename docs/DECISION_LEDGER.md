@@ -222,18 +222,40 @@ receipts under verb/crash interleavings, and the promote effect sandwich — are
 
 **Promote record (Phase 6, landed).** `spec/Promote.tla` + `spec/Promote.cfg` model the effect sandwich as a durable
 journal (effect memo, receipt memo, target/branch heads, merge count, terminal outcome) plus an ephemeral program
-counter a crash resets. Actions: `Intent`, `Land`, `Receipt`, `Settle`, `MoveTarget`, `CrashAndRestart`, and the four
-recovery actions (`RecoverReceipt`, `RecoverLanded`, `RecoverNotLanded`, `RecoverDiverged`) that read the journal
-instead of trusting the lost invocation. Invariants: `NoSecondMerge`, `ReceiptAfterEffect`, `LandedFromBase` (the
-divergence fail-closed property), `DivergenceFailsClosed`, and `TypeOK`; liveness is deliberately not claimed because a
-crash loop can always starve the settle action. Honest boundary: git's own failures are not modelled, only our windows
-around the effect; the abort handler is not modelled because it performs no effect and cannot merge, so it adds no
-interleaving to these invariants. The correct spec explores 23 generated / 17 distinct states at depth 6 clean. Mutation
-validation on introduction, with the broken variants left commented in the module and the traces in its header:
-(1) `LandBroken` + `RecoverLandedBroken` (re-merge without verification) violates `NoSecondMerge` — 33 generated / 27
-distinct, depth 7, trace `merges = 0 → 1 → crash → intended → 2`; (2) `LandBroken` alone (no base/target guard) violates
-`LandedFromBase` — 28 generated / 21 distinct, depth 6, trace `MoveTarget → pre = Elsewhere → land → landed`. Both must
-fail on any change to the promote recovery mechanism, together with the rest of `pnpm tla`.
+counter a crash resets. Actions: `Intent`, `Land`, `RefuseLanding`, `Receipt`, `Settle`, `MoveTarget`,
+`MoveTargetAfterMerge`, `CrashAndRestart`, and the four recovery actions (`RecoverReceipt`, `RecoverLanded`,
+`RecoverNotLanded`, `RecoverDiverged`) that read the journal instead of trusting the lost invocation. `MoveTarget` and
+`MoveTargetAfterMerge` are two separate windows because the resume path classifies them differently
+(`workflow/promote.ts:203-227`): a target that moved before the effect has no readable landing, and a target that moved
+off the merge while the receipt was lost is neither the recorded pre-effect tip nor a reachable landing — both settle
+`unsatisfied`, so no receipt is minted and no second landing happens. Invariants: `NoSecondMerge`, `ReceiptAfterEffect`,
+`LandedFromBase` (a landed outcome carries the job's base and a target that still contains the merge),
+`DivergenceFailsClosed` (an `unsatisfied` outcome mints no receipt and never renames a target that moved off the merge
+as anything but diverged), and `TypeOK`; liveness is deliberately not claimed because a crash loop can always starve the
+settle action. `DivergenceFailsClosed` holds on a reachable `merged = 1` state by `RecoverDiverged`'s guard, not by an
+absent transition. Honest boundary: git's own failures are not modelled, only our windows around the effect; an
+unreadable target, a target that advances past the merge while still containing it, and a target that moves after the
+receipt settled (reconciliation's receipt-tip classification) are named in the header's unmodelled list, as is the
+abort handler, which performs no effect and cannot merge, so it adds no interleaving to these invariants. The correct
+spec explores 26 generated / 20 distinct states at depth 7 clean. Mutation validation on introduction, with the broken
+bodies left commented in the module and the exact edits plus traces in its header — under the shipped
+`spec/Promote.cfg` each variant fails, and the variant-specific invariants are shown with only that invariant in the
+config (TLC reports one violated invariant per run):
+
+- (1) `Land` + `RecoverLanded` replaced by their broken bodies (re-merge without verification) violates
+  `LandedFromBase` (42 generated / 33 distinct, depth 8), `NoSecondMerge` alone (45 / 35, trace
+  `merges = 0 → 1 → crash → intended → 2`), and `ReceiptAfterEffect` alone (49 / 37).
+- (2) `Land` alone replaced by its broken body (drops the `merged = 0` / `pre = Base` / `targetHead = Base` guards)
+  violates `LandedFromBase` (34 / 27, depth 8, trace `MoveTarget → pre = Elsewhere → land → landed`); every other
+  invariant holds.
+- (3) `RecoverDiverged` alone replaced by its broken body (a target that lost the merge settles `landed-unreceipted`)
+  violates `LandedFromBase` (24 / 19, depth 8, trace `Land → crash → MoveTargetAfterMerge → landed`), which is what
+  makes the post-merge window load-bearing rather than unreachable.
+
+All three must fail on any change to the promote recovery mechanism, together with the rest of `pnpm tla`. The
+broken `Land` keeps the module's `merges < 2` bound so each mutant's state space stays finite and every run above
+terminates; the depth and counts were re-measured under TLC 2.0 (rev ee917f6, TLA+ Tools 2.0 2026-12-06) on
+OpenJDK 21.0.13.1.
 
 Rationale:
 - The duplicate-signal storm drill samples one interleaving out of many; TLC exhausts all of them at this state

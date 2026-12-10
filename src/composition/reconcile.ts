@@ -113,6 +113,11 @@ async function rootIndex(
  * currently in the `promote` phase (the crash window this pass is the backstop for). A plan parked before PROMOTE has
  * touched nothing external, so it has nothing to reconcile. The target comes from `PlanDoc.workspace` — the admission
  * declaration PROMOTE lands into — and the branch from the receipt, falling back to the deterministic job branch.
+ *
+ * One degenerate probe is known and accepted: a job still in the `promote` phase whose landing has not happened yet has
+ * the job branch and the target sitting on the same base commit, and `verify` reads that as `landed-unreceipted` (the
+ * source tip is reachable from the target head). The pass may therefore append one repair note for a promotion that is
+ * merely in flight; the `{ planId, targetHead }` dedupe key keeps it to one, and the note is read-only either way.
  */
 async function reconcilePlan(
 	harness: Harness,
