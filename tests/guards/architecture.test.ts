@@ -215,6 +215,14 @@ const RECONCILIATION_EVENT_FILES = new Set([
 ]);
 
 /**
+ * A durable entry write the dashboard source must never carry: an entry append, or a commit that could carry one.
+ * Deliberately narrow — an append reached through a locally aliased `tx`, a family token held in a variable, or a helper
+ * that writes on the caller's behalf is invisible to this scan, so review owns those; the spellings a real writer uses
+ * are not. The source reads the entry kind through `ReconciliationEvent.is(...)`, which this pattern does not match.
+ */
+const ENTRY_WRITE = /\.appendEntry\s*\(|\.commit\s*\(|\btx\.(?:set|appendEntry|signal|createTask)\s*\(/;
+
+/**
  * The admission boundary's engine entry points: opening storage, the session lock, opening a Harness, delivering a
  * signal, and creating a task. Rule 3 (admission half) and rule 4 (signal half) are text proxies over these tokens;
  * `composition/` is the only zone allowed to open or signal, and `controller.ts` alone may create a task at admission.
@@ -487,6 +495,21 @@ test("rule 6: git's probes live only in the job backend; reconcile reads through
 		`ReconciliationEvent is written only by composition/reconcile.ts (state/entries.ts defines it):\n${outside.join("\n")}`,
 	);
 	assert.ok(mentioning.includes("composition/reconcile.ts"), "the observer still writes the entry");
+
+	// The allowlist says the dashboard source may *mention* the entry; this says it only reads it. Proxies stop here: an
+	// append reached through an alias or a helper is invisible to the token scan, so review still owns what it cannot see.
+	const dashboard = all.find((source) => source.rel === "composition/dashboard-source.ts");
+	assert.ok(dashboard !== undefined, "the dashboard source exists");
+	assert.equal(
+		ENTRY_WRITE.test(codeOf(dashboard.text)),
+		false,
+		"the dashboard source reads ReconciliationEvent; it never appends or commits one",
+	);
+	assert.match(
+		codeOf(dashboard.text),
+		/ReconciliationEvent\.is\s*\(/,
+		"the dashboard source reads the entry kind, so the no-write assertion is not vacuous",
+	);
 
 	// Proxies stop here: a dynamically built specifier or an executor hidden behind an alias is invisible to this scan,
 	// and Phase 9's AST pass owns the import allowlist; review owns the rest.

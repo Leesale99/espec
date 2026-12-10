@@ -22,10 +22,12 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createDashboardSource } from "../src/composition/index.ts";
-import type { Controller } from "../src/composition/index.ts";
+import type { Controller, Machine } from "../src/composition/index.ts";
 import {
 	GATE_VERBS,
 	JOB_PHASES,
+	JobDoc,
+	PlanEvent,
 	ReconciliationEvent,
 	type JobPhase,
 	type PlanContent,
@@ -35,12 +37,13 @@ import {
 	followDashboard,
 	renderDashboard,
 	type DashboardSnapshot,
+	type DashboardSource,
 	type DashboardVerb,
 	type DivergenceSummary,
 	type JobSnapshot,
 	type RunSummary,
 } from "../src/ui/index.ts";
-import { parkedIn } from "./helpers/graph.ts";
+import { parkedIn, settled } from "./helpers/graph.ts";
 import { MACHINE_PLAN_ID, jobDocOf, openMachine } from "./helpers/machine.ts";
 import { PLAN } from "./helpers/plan.ts";
 
@@ -88,7 +91,10 @@ function refusingController(): { readonly calls: readonly string[]; readonly con
 /**
  * The renders a follow loop delivered, and a wait for the next one that satisfies a predicate.
  *
- * No sleeps: a wait is resolved by the source's own frame tick, which is exactly the event under test.
+ * No sleeps: a wait is resolved by the source's own frame tick, which is exactly the event under test. The wait is
+ * bounded because the follow loop deliberately drops a failed snapshot (a closing session) instead of throwing into the
+ * host's event loop — so a projection that reached for a verb would have thrown in the recorder and rendered nothing. A
+ * bound turns that regression into a named failure instead of a hung suite.
  */
 function renderLog(): {
 	readonly paints: string[];
@@ -96,7 +102,11 @@ function renderLog(): {
 	when(where: (text: string) => boolean): Promise<string>;
 } {
 	const paints: string[] = [];
-	const waiters: Array<{ where: (text: string) => boolean; resolve: (text: string) => void }> = [];
+	const waiters: Array<{
+		where: (text: string) => boolean;
+		resolve: (text: string) => void;
+		timer: ReturnType<typeof setTimeout>;
+	}> = [];
 	return {
 		paints,
 		render(text) {
@@ -104,15 +114,35 @@ function renderLog(): {
 			for (const waiter of [...waiters]) {
 				if (!waiter.where(text)) continue;
 				waiters.splice(waiters.indexOf(waiter), 1);
+				clearTimeout(waiter.timer);
 				waiter.resolve(text);
 			}
 		},
 		when(where) {
 			const seen = paints.find((text) => where(text));
 			if (seen !== undefined) return Promise.resolve(seen);
-			return new Promise((resolve) => waiters.push({ where, resolve }));
+			return new Promise((resolve, reject) => {
+				const timer = setTimeout(() => {
+					const index = waiters.findIndex((waiter) => waiter.timer === timer);
+					if (index >= 0) waiters.splice(index, 1);
+					reject(
+						new Error(
+							"timed out waiting for a dashboard render: a projection that called a verb would have thrown in the recorder and had its frame dropped",
+						),
+					);
+				}, 5_000);
+				waiters.push({ where, resolve, timer });
+			});
 		},
 	};
+}
+
+/** A source opened over the machine's real Harness and controller: the seam a projection receives. */
+function sourceOver(machine: Machine, planId: string): DashboardSource {
+	return createDashboardSource(
+		{ harness: machine.harness, controller: machine },
+		{ planId, context: BACKGROUND_CONTEXT },
+	);
 }
 
 /** One run as the boundary shape carries it, copied field for field from the committed registry. */
@@ -183,7 +213,12 @@ test("phase conversations come from JobDoc.runs, and a stored commit is only a f
 		await machine.start(PLAN_ID);
 		await parkedIn(machine.harness, jobTaskId, "spec-gate");
 
-		const source = createDashboardSource(machine.harness, { planId: PLAN_ID, context: BACKGROUND_CONTEXT });
+		// The projection is opened over a machine whose every verb records and refuses; the real machine drives the loop.
+		const refusing = refusingController();
+		const source = createDashboardSource({ ...machine, controller: refusing.controller }, {
+			planId: PLAN_ID,
+			context: BACKGROUND_CONTEXT,
+		});
 		const before = await jobDocOf(machine.harness);
 		assert.ok(before !== undefined, "the job committed its receipts");
 		const frame = await source.snapshot();
@@ -219,6 +254,55 @@ test("phase conversations come from JobDoc.runs, and a stored commit is only a f
 		);
 		assert.equal(reframed.plans[0]?.runs.length, 1, "the amendment added no run");
 		assert.equal(reframed.plans[0]?.plan.summary, AMENDED.summary, "the frame shows the amended plan");
+		assert.deepEqual(refusing.calls, [], "following and reading executed no controller verb");
+	} finally {
+		await session.dispose();
+	}
+});
+
+test("the whole loop renders through a recording machine and executes no controller verb", async () => {
+	const session = await openMachine({
+		steps: [fauxAssistantMessage("RED wrote the failing suite."), fauxAssistantMessage("GREEN implemented it.")],
+	});
+	try {
+		const { machine } = session;
+		const { jobTaskId } = await machine.commitPlan(PLAN_ID, PLAN);
+
+		// The same seam as the follow cases: the projection receives a controller that records and throws, while the real
+		// controller performs every commit below. A projection that gained a verb dependency fails with its name.
+		const refusing = refusingController();
+		const source = createDashboardSource({ ...machine, controller: refusing.controller }, {
+			planId: PLAN_ID,
+			context: BACKGROUND_CONTEXT,
+		});
+
+		await parkedIn(machine.harness, jobTaskId, "plan-gate");
+		const backlog = await currentDashboard(source);
+		assert.match(backlog, /phase: plan-gate/, "admission is the plan gate");
+		assert.match(backlog, /waiting on verb: start/, "the plan gate names start");
+
+		await machine.start(PLAN_ID);
+		await parkedIn(machine.harness, jobTaskId, "spec-gate");
+		const atSpec = await currentDashboard(source);
+		assert.match(atSpec, /phase: spec-gate/, "RED joined and the spec gate is current");
+		assert.match(atSpec, /runs: red#1/, "the committed RED run is rendered");
+		assert.match(atSpec, /waiting on verb: approve/, "the spec gate names approve");
+
+		await machine.approve(PLAN_ID, { approved: true, note: "ship it" });
+		await parkedIn(machine.harness, jobTaskId, "promote-gate");
+		const atPromote = await currentDashboard(source);
+		assert.match(atPromote, /phase: promote-gate/, "GREEN and PROVE joined the promote gate");
+		assert.match(atPromote, /proof: passed/, "the rendered proof is the committed receipt, not a recomputation");
+		assert.match(atPromote, /waiting on verb: promote/, "the promote gate names promote");
+
+		await machine.promote(PLAN_ID);
+		await settled(machine.harness, jobTaskId);
+		const terminal = await currentDashboard(source);
+		assert.match(terminal, /phase: promote \(proved\)/, "the job records its proved outcome after the one effect");
+		assert.match(terminal, /job task: \d+ \(terminal\)/, "the supervisor task left the live graph");
+		assert.doesNotMatch(terminal, /waiting on verb:/, "a terminal job awaits no verb");
+
+		assert.deepEqual(refusing.calls, [], "the projection executed no controller verb across the whole loop");
 	} finally {
 		await session.dispose();
 	}
@@ -301,8 +385,12 @@ test("following an amendment repaints the amended summary, and a refusing contro
 	try {
 		const { machine } = session;
 		await machine.commitPlan(PLAN_ID, PLAN);
-		const source = createDashboardSource(machine.harness, { planId: PLAN_ID, context: BACKGROUND_CONTEXT });
+		// The projection receives a recorder for every verb and the real Harness; the real controller makes the commits.
 		const refusing = refusingController();
+		const source = createDashboardSource({ ...machine, controller: refusing.controller }, {
+			planId: PLAN_ID,
+			context: BACKGROUND_CONTEXT,
+		});
 
 		// The source's whole surface is names, one read, and one tick: no Harness, no watch handle, no verb method.
 		assert.deepEqual(Object.keys(source).sort(), ["snapshot", "subscribe", "verbs"]);
@@ -323,18 +411,15 @@ test("following an amendment repaints the amended summary, and a refusing contro
 		assert.match(repainted, new RegExp(`plan ${PLAN_ID}`), "the amended frame is still the plan's block");
 		assert.equal(await currentDashboard(source), repainted, "a one-shot read renders the same committed state");
 
-		// Nothing the projection did touched a verb: the refusing controller saw no call at all (R-8.5).
-		assert.deepEqual(refusing.calls, []);
+		// Nothing the projection did touched a verb: the refusing controller saw no call during the repaint (R-8.5).
+		assert.deepEqual(refusing.calls, [], "the repaint executed no controller verb");
 
 		// Detaching releases the source's commit observation: a later commit repaints nothing (R-8.4).
 		detach();
 		const painted = log.paints.length;
 		await machine.amendPlan(PLAN_ID, PLAN);
 		assert.equal(log.paints.length, painted, "no frame arrives after the detach: no watcher leaked");
-
-		// The fixture really refuses, so a projection that gained the capability would fail loudly rather than pass.
-		assert.throws(() => refusing.controller.start(PLAN_ID), /a projection never invokes a verb/);
-		assert.deepEqual(refusing.calls, ["start"]);
+		assert.deepEqual(refusing.calls, [], "the whole drive, detach included, executed no controller verb");
 	} finally {
 		await session.dispose();
 	}
@@ -361,7 +446,7 @@ test("a frame carries the newest reconciliation verdict the machine recorded for
 			BACKGROUND_CONTEXT,
 		);
 
-		const source = createDashboardSource(machine.harness, { planId: PLAN_ID, context: BACKGROUND_CONTEXT });
+		const source = sourceOver(machine, PLAN_ID);
 		const frame = await source.snapshot();
 		assert.deepEqual(frame.plans[0]?.divergence, {
 			kind: "landed-unreceipted",
@@ -376,8 +461,75 @@ test("a frame carries the newest reconciliation verdict the machine recorded for
 		);
 
 		// A source for another plan shows its own (absent) verdict, never this one's.
-		const other = createDashboardSource(machine.harness, { planId: "another-plan", context: BACKGROUND_CONTEXT });
+		const other = sourceOver(machine, "another-plan");
 		assert.deepEqual((await other.snapshot()).plans, [], "a plan nobody admitted renders nothing");
+	} finally {
+		await session.dispose();
+	}
+});
+
+test("a frame reads the divergence the abort path journaled on the job", async () => {
+	const session = await openMachine({});
+	try {
+		const { machine } = session;
+		await machine.commitPlan(PLAN_ID, PLAN);
+		// What `workflow/job.ts` commits when a `landed`/`unknown` abort settles the job (design §6/R-6.9).
+		const recorded: DivergenceSummary = {
+			kind: "landed-unreceipted",
+			targetHead: "f".repeat(40),
+			sourceTip: "g".repeat(40),
+			at: START,
+		};
+		await machine.harness.commit(async (tx) => {
+			const doc = await tx.doc(JobDoc, PLAN_ID, { planId: PLAN_ID });
+			doc.divergence = recorded;
+		}, BACKGROUND_CONTEXT);
+
+		// No `ReconciliationEvent` exists: the job's committed record alone must reach the frame, deterministically.
+		const frame = await sourceOver(machine, PLAN_ID).snapshot();
+		assert.deepEqual(frame.plans[0]?.divergence, recorded, "the job's own verdict is the frame's divergence");
+		assert.match(
+			renderDashboard(frame, GATE_VERBS),
+			/divergence: landed-unreceipted target=ffff/,
+			"the job-recorded verdict is rendered",
+		);
+	} finally {
+		await session.dispose();
+	}
+});
+
+test("a divergence verdict stays reachable behind more than a page of newer root entries", async () => {
+	const session = await openMachine({});
+	try {
+		const { machine } = session;
+		await machine.commitPlan(PLAN_ID, PLAN);
+		const root = await machine.harness.root(BACKGROUND_CONTEXT);
+		const recorded: DivergenceSummary = {
+			kind: "landed-unreceipted",
+			targetHead: "h".repeat(40),
+			sourceTip: "i".repeat(40),
+			at: START,
+		};
+		await root.commit(
+			(tx) =>
+			tx.appendEntry(ReconciliationEvent, root.id, {
+				data: { planId: PLAN_ID, ...recorded },
+			}),
+			BACKGROUND_CONTEXT,
+		);
+
+		// More than one 200-entry page of unrelated traffic commits after the verdict. A windowed scan read `null` here;
+		// the cursor scan must continue to the page that holds the plan's record.
+		await root.commit(async (tx) => {
+			for (let index = 0; index < 250; index += 1) {
+				await tx.appendEntry(PlanEvent, root.id, {
+					data: { planId: "unrelated-plan", event: "amended", at: START + index },
+				});
+			}
+		}, BACKGROUND_CONTEXT);
+
+		const frame = await sourceOver(machine, PLAN_ID).snapshot();
+		assert.deepEqual(frame.plans[0]?.divergence, recorded, "the verdict survives a page of newer unrelated entries");
 	} finally {
 		await session.dispose();
 	}

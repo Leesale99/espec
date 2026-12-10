@@ -13,7 +13,7 @@
  * open `Harness` (the host handle a projection attaches watches to), and `close()`.
  */
 export { InvalidPlanId, createHostBackend, type HostBackendOptions } from "./backend-git.ts";
-export { createDashboardSource, type DashboardSourceOptions } from "./dashboard-source.ts";
+export { createDashboardSource, type DashboardMachine, type DashboardSourceOptions } from "./dashboard-source.ts";
 export {
 	PlanAlreadyCommittedError,
 	PlanValidationError,
