@@ -4,8 +4,11 @@
  *
  * Why: Z3/R-7.6 close the "amendment between the approval and the freeze" window. `amendPlan` before the freeze must win
  * — the gate re-reads `PlanDoc` with `tx.doc` inside the commit that freezes — and an amendment after the freeze must
- * never change the frozen plan or the digest the decision recorded. The cases also pin that a plan that was never
- * admitted is refused with zero writes: the freeze reads a sentinel and fails closed rather than freezing an empty plan.
+ * never change the frozen plan or the digest the decision recorded. The never-admitted case proves the controller's
+ * refusal instead: `approve` and `amendPlan` on an unknown planId throw `UnknownPlanError` before any commit, so the
+ * session journals nothing. It does not reach the freeze's own sentinel guard — the `isUncommittedPlan(plan)` throw in
+ * `src/workflow/job.ts` — and nothing drives that throw today: `state.test.ts` unit-tests the sentinel predicate, but
+ * the throw path is covered by neither these cases nor the Phase 10 drills, so review owns it.
  *
  * What the sequential case does and does not prove: amending while the spec gate sleeps, then approving, disproves
  * admission-time caching — the freeze reads the document at freeze time, not the plan seen at `commitPlan`/`approve`.
@@ -127,6 +130,8 @@ test("the gate refuses a plan that was never admitted, with zero writes", async 
 	const session = await openMachine();
 	try {
 		const { machine } = session;
+		// Both verbs refuse in the controller, before any signal or commit: the spec gate never wakes, so this pins the
+		// refusal and its zero-write property, not the freeze's own sentinel guard (see the header).
 		const before = (await rootEntries(machine.harness)).length;
 		await assert.rejects(machine.approve("never-admitted", { approved: true }), (error: unknown) => {
 			assert.ok(error instanceof UnknownPlanError);

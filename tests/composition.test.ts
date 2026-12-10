@@ -159,7 +159,8 @@ test("commitPlan parks the job in plan-gate, start runs RED, and approve's decis
 		assert.equal(atGate?.gates.start?.at, START, "the engine receipt shares the controller's clock");
 		assert.equal(atGate?.runs.filter((run) => run.phase === "red").length, 1, "one RED run was joined");
 
-		// approve → the freeze, one digest through entry, signal, and receipt.
+		// approve → the freeze: with no amendment, the decision, the signal payload, the receipt, and the frozen content
+		// name one digest.
 		assert.equal(await machine.approve(PLAN_ID, { approved: true, note: "ship it" }), "delivered");
 		await parkedIn(machine.harness, jobTaskId, "promote-gate");
 
@@ -174,7 +175,11 @@ test("commitPlan parks the job in plan-gate, start runs RED, and approve's decis
 		const approved = (await planDoc(machine.harness))?.plan;
 		assert.ok(approved !== undefined);
 		assert.equal(approval.planDigest, planDigest(approved), "the decision digests the plan read in its commit");
-		assert.equal(frozen.planDigest, approval.planDigest, "JobDoc names the signal's digest");
+		assert.equal(
+			frozen.planDigest,
+			approval.planDigest,
+			"with no amendment, the frozen digest coincides with the approve decision's digest",
+		);
 		assert.equal(approval.key, planSignalKey(PLAN_ID), "a first gate entry answers on the plan key");
 	} finally {
 		await session.dispose();
