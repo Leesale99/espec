@@ -693,7 +693,7 @@ const ADMISSION_FILE = "composition/controller.ts";
 
 /** Rule 1 (admission): storage, the session lock, and `Harness.open` live only in `composition/`. A call reached
  * through an alias or a dynamically built storage specifier is invisible to this token scan; review owns it. */
-function rule3AdmissionViolations(sources: readonly Source[]): string[] {
+function rule1AdmissionViolations(sources: readonly Source[]): string[] {
 	return sources
 		.filter((source) => ENGINE_ADMISSION.test(codeOf(source.text)) && !source.rel.startsWith("composition/"))
 		.map((source) => source.rel);
@@ -701,7 +701,7 @@ function rule3AdmissionViolations(sources: readonly Source[]): string[] {
 
 /** Rule 1 (signals): only `composition/controller.ts` delivers a hand signal. An alias to `tx.signal` or a delivery
  * hidden behind a helper is invisible to this token scan; review owns it. */
-function rule4SignalViolations(sources: readonly Source[]): string[] {
+function rule1SignalViolations(sources: readonly Source[]): string[] {
 	return sources
 		.filter((source) => source.rel !== ADMISSION_FILE && SIGNAL_DELIVERY.test(codeOf(source.text)))
 		.map((source) => source.rel);
@@ -1085,19 +1085,19 @@ const samples: readonly Sample[] = [
 		expect: /writes JobDoc\.park via delete/,
 	},
 	{
-		id: 3,
+		id: 1,
 		name: "Harness.open in the admission zone",
 		conforming: [fixture("composition/main.ts", `Harness.open(storage, options);`)],
 		violating: [fixture("state/plan.ts", `Harness.open(storage, options);`)],
-		find: rule3AdmissionViolations,
+		find: rule1AdmissionViolations,
 		expect: /state\/plan\.ts/,
 	},
 	{
-		id: 4,
+		id: 1,
 		name: "a hand signal from the controller",
 		conforming: [fixture("composition/controller.ts", `tx.signal(task, StartRequest, key, payload);`)],
 		violating: [fixture("workflow/job.ts", `harness.signal(task, StartRequest, key, payload);`)],
-		find: rule4SignalViolations,
+		find: rule1SignalViolations,
 		expect: /workflow\/job\.ts/,
 	},
 	{
@@ -1656,7 +1656,7 @@ ruleTest(11, "`background: true` appears exactly once in src/, in the controller
 ruleTest(1, "(admission) storage, the session lock, and Harness.open live only in src/composition/", () => {
 	const all = sourcesDeep(SRC, "");
 	assert.deepEqual(
-		rule3AdmissionViolations(all),
+		rule1AdmissionViolations(all),
 		[],
 		"only composition/ may import pi-durable/storage, take the session lock, or open a Harness",
 	);
@@ -1688,7 +1688,7 @@ ruleTest(1, "(signals) hand signals are delivered only from src/composition/cont
 		[ADMISSION_FILE],
 		`the controller's verbs are the only signal senders (R-7.4):\n${senders.join("\n")}`,
 	);
-	assert.deepEqual(rule4SignalViolations(all), [], "no other file delivers a hand signal");
+	assert.deepEqual(rule1SignalViolations(all), [], "no other file delivers a hand signal");
 
 	const controller = all.find((source) => source.rel === ADMISSION_FILE);
 	assert.ok(controller !== undefined, "the controller exists");

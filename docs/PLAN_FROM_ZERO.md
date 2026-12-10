@@ -156,7 +156,7 @@ not exist yet.
 - given the Gates spec, when TLC runs (`pnpm tla`), then every `spec/*.cfg` reports ok; given the deliberately
   broken variant, then TLC fails.
 
-**Exit.** `pnpm test` green. Guard assertions for rules 1 (task definitions, `espec.` names, `version` + `migrate`), 2 (JobDoc writers), 5 (no external command outside `checks/` and the two sanctioned sites), 9 (park helpers), and 11 (exactly one `background: true`, the `espec.job` anchor) land in this phase. The Gates spec's TLC run reports ok (Java 11+; not part of `pnpm test`).
+**Exit.** `pnpm test` green. Guard assertions for rules 3 (task definitions, `espec.` names, `version` + `migrate`, and no external command outside `checks/` and the two sanctioned sites), 2 (JobDoc writers), 9 (park helpers), and 11 (exactly one `background: true`, the `espec.job` anchor) land in this phase. The Gates spec's TLC run reports ok (Java 11+; not part of `pnpm test`).
 **Depends on.** Phase 1.
 
 ---
@@ -196,7 +196,7 @@ conversation-owned in that conversation. The attempt budget and the fork-on-retr
 - given a budget-exhausting capture, when the budget is spent, then the job parks with reason `budget`.
 - given `run_tests`, when invoked, then its schema rejects a `command` argument, it execs the plan's capture command, and it fails closed with no plan or no declared command.
 
-**Exit.** `pnpm test` green. Guard assertions for rule 4 (tools/sections/hooks only in `context/`) and the `run_tests` exception in rule 5 land here.
+**Exit.** `pnpm test` green. Guard assertions for rule 4 (tools/sections/hooks only in `context/`) and the `run_tests` exception in rule 3 land here.
 **Depends on.** Phase 2.
 
 ---
@@ -291,7 +291,7 @@ auto-fix.
 - **R-6.4** Git is invoked only by `composition/backend-git.ts` (D23); `reconcile.ts` calls `backend.verify` and never runs a probe itself; it runs no write and no shell.
 - **R-6.5** The target is resolved from `PlanDoc.workspace` → worktree → repository checkout, and the verdict is classified `consistent` (target head is the receipt tip or descends from it), `landed-unreceipted` (worktree tip is an ancestor of the target head with no completed receipt), `target-diverged` (receipt tip is not an ancestor), `unknown` (missing worktree, dirty repository, git unavailable).
 - **R-6.6** It appends exactly one `ReconciliationEvent` per `{ planId, targetHead }` by first reading the root's existing reconciliation entries **and** the job's committed divergence record, so the same divergence is reported once whichever path journaled it; a second pass is an idempotent no-op; it never mutates `JobDoc`/`ProofDoc` and never blocks the loop; `onReport` receives the verdict.
-- **R-6.7** Guard rule 6 (`reconcile.ts` reads only through `backend.verify` + `ReconciliationEvent` sole writer) lands here with the file and the AGENTS.md amendment (P7 wires the caller).
+- **R-6.7** Guard rule 3 (`reconcile.ts` reads only through `backend.verify` + `ReconciliationEvent` sole writer) lands here with the file and the AGENTS.md amendment (P7 wires the caller).
 - **R-6.8** `PromoteTask` declares an `abort` handler that runs the same verification as resume — `backend.verify` against the declared target, reads only, never an effect — and commits `{ status: "aborted", result: { effectStatus: "landed" | "not-landed" | "unknown" } }`. It commits no waiting or sleeping state (the engine refuses those in an abort handler) and always commits a terminal outcome (returning without one faults the task). It is rerun-safe: reads plus one terminal outcome, so a crash inside the handler repeats the verification with no effect.
 - **R-6.9** `JobTask` reads the joined outcome's `effectStatus`; `landed` or `unknown` commits the divergence record on `JobDoc` — the `ReconciliationEvent` verdict shape `{ kind, targetHead, receiptTip?, sourceTip?, at }` — in the same commit that settles the job aborted. `not-landed` commits none, and an aborted promote never mints a promotion receipt.
 - **R-6.10** `spec/Promote.tla` (D22) models the promote sandwich in the Pots `Outbox.tla` shape — no second
@@ -311,8 +311,8 @@ auto-fix.
 - given a failed proof retried and then promoted, when PROMOTE completes through the re-entered gate, then the receipt is the terminal one.
 - given the Promote spec, when TLC runs, then every `spec/*.cfg` reports ok; the deliberately broken variant fails.
 
-**Exit.** `pnpm test` green; `AGENTS.md` and guard rule 6 ship with the file; the Promote spec's TLC run reports ok
-(not part of `pnpm test`). Git appears only in `composition/backend-git.ts`; guard rules 5/6 assert the port (D23).
+**Exit.** `pnpm test` green; `AGENTS.md` and guard rule 3 ship with the file; the Promote spec's TLC run reports ok
+(not part of `pnpm test`). Git appears only in `composition/backend-git.ts`; guard rule 3 asserts the port (D23).
 **Depends on.** Phase 5 (real git fixture, PROVE's conversation).
 
 ---
@@ -361,7 +361,7 @@ live settings, telemetry pass-through, the reconciliation pass, and command seri
 - given `restartLimit: 5` at open, when `machine.settings.update({ restartLimit: 2 })` runs mid-session and the next task is cut off twice, then the task faults with `restart_limit` at the new limit and no reopen was needed.
 - given no `SandboxDoc`, when a check runs, then the env callback returns `undefined` and the check fails closed; given a sandbox doc, then the env is built from its ref.
 
-**Exit.** `pnpm test` green. Guard assertions for rules 3 (storage/Harness/lock only in `composition/`), 4 (`controller.ts` sole signal sender), 7 (sha-256 only in `plan-digest.ts`), and the `commitPlan`-only `createTask` at admission land here.
+**Exit.** `pnpm test` green. Guard assertions for rules 1 (storage/Harness/lock only in `composition/`, `controller.ts` sole signal sender, and the `commitPlan`-only `createTask` at admission) and 3 (sha-256 only in `plan-digest.ts`) land here.
 **Depends on.** Phases 2–6, and the `JobInput` contract from Phase 2.
 
 ---
@@ -486,7 +486,7 @@ deadline mechanism and its signals-only parks, asserted by the guard suite (P2/P
 reconciliation observer
 and its idempotency (P6/P10, Z4); fault drills as acceptance tests, including real `SIGKILL` windows (P10, Z5);
 `telemetry` pass-through (P7, Z6); identity `migrate` stubs plus the upgrade drill (P2/P10, Z7); the check-sandwich
-key test (P2); and the new guard rules 6–11, two of them AST-based (P6/P7/P9); and the two TLA+ mechanism
+key test (P2); and the new guard rules, two of them AST-based (P6/P7/P9); and the two TLA+ mechanism
 specs with their lockstep and mutation rules (P2/P6, D22); the job backend port with the host backend and the
 two-worktree workspace model (P3–P7, D23), and the one background anchor `espec.job` (P7, rule 11).
 
