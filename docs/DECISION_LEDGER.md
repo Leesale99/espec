@@ -1,8 +1,8 @@
 # Decision ledger — the settled and designed-but-unbuilt decisions
 
 The forward-looking half of the v2 design record: every decision this project has settled, with its rationale and
-status. The architectural contract is `AGENTS.md`; the target design is `DESIGN_FROM_ZERO.md` (which defers the
-out-of-scope rows to this file); the completed build order is `history/PLAN_FROM_ZERO.md` (archived). D7–D21 are not
+status. The architectural contract is `AGENTS.md`; the target design is `DESIGN.md` (which defers the
+out-of-scope rows to this file). D7–D21 are not
 built and are not part of the local MVP; D22's TLA+ mechanism specs are MVP scope, built with Phases 2 and 6 and
 TLC-verified; D23's port and its host backend are MVP scope (they amend the workspace model of Phases 3–6), while
 D23's sandbox backends, D24, D25, and D26 are post-MVP, designed and unbuilt; D27 records two composition validation
@@ -427,7 +427,7 @@ Rationale:
   consumer — the same reduction steadies the model (D22) and the code.
 
 Obligations carried with the deferral:
-- `DESIGN_FROM_ZERO.md` marks **Z2 deferred (D26)** in place, keeping the Z-numbering stable; §8's host gate policy,
+- `DESIGN.md` marks **Z2 deferred (D26)** in place, keeping the Z-numbering stable; §8's host gate policy,
   the `commitPlan` snapshot, the deadline fault row, and the modelled action all go with it in the same change.
 - `spec/Gates.tla` loses the deadline dimension (`until`/`deadline`/`deadlineKey`/`Tick`/`ExpireGate`/`ExpirePark`/
   `RerunCommit`/`DeadlineIsMemoized`), and its broken-variant mutation moves to the disapproval park: a reachable
@@ -499,8 +499,8 @@ Rationale:
   window amendment surfaces as a decision-vs-frozen digest mismatch — evidence, not a gate. No verb refuses on a
   mismatch, and the freeze's own in-commit `tx.doc` re-read (R-7.6, rule 2) remains the only resolution.
 
-Obligations carried with it: `DESIGN_FROM_ZERO.md` §5's `PlanDoc` row and §6's Z3 paragraph, and
-`history/PLAN_FROM_ZERO.md` R-7.2/R-7.6/R-10.9 with their acceptance rows, state the document-digest semantics in the
+Obligations carried with it: `DESIGN.md` §5's `PlanDoc` row and §6's Z3 paragraph, and
+R-7.2/R-7.6/R-10.9 with their acceptance rows, state the document-digest semantics in the
 same change. `AGENTS.md` is untouched: rule 3 still holds verbatim (the controller verbs are the only `plan-digest.ts`
 callers, and every `GateDecision` names the plan read in that commit) and rule 2 already names the freeze's in-commit
 `PlanDoc` read.

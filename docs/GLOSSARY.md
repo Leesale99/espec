@@ -117,7 +117,7 @@ All seven task identifiers are `version: 1` with an identity `migrate`.
 ## Decisions and status
 
 - **D-number** — `D1`–`D28` are the settled decisions in `docs/DECISION_LEDGER.md`; cite the number and its ledger entry, never a paraphrase.
-- **R-number** — an acceptance requirement (`R-2.6`, `R-6.11`) from the archived build plan; code comments cite them as settled acceptance text. `docs/history/PLAN_FROM_ZERO.md`
+- **R-number** — an acceptance-requirement id (`R-2.6`, `R-6.11`) inherited from the original P0–P10 build plan, which is no longer in the repo; the tests and `spec/` still cite the ids as stable labels.
 - **Status** — D1–D6 are built; D22 (the TLA+ specs) and D23's port plus its git host backend are landed MVP scope; D27 and D28 are settled; D7–D21, D23's sandbox backends, D24, D25 and D26 are designed but unbuilt.
 
 ## Platform

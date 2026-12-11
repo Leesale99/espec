@@ -34,7 +34,8 @@ export function humanKey(planId: string, round: number): string {
 	return round === 0 ? planSignalKey(planId) : attemptSignalKey(planId, round + 1);
 }
 
-/** The key of the retry half of a park: always one attempt key past the round, so it never reuses the human key. */
+/** The key of the retry half of a park: one attempt key past the round. It matches the human key from round 1 on —
+ * the wake router tells the halves apart by the signal a wake carries, not by the key. */
 export function retryKey(planId: string, round: number): string {
 	return attemptSignalKey(planId, round + 1);
 }

@@ -1,7 +1,7 @@
 # espec — product overview
 
 A high-level, non-authoritative tour: what it is, the architecture at a glance, the user flow, and what it does and
-does not claim. [`DESIGN_FROM_ZERO.md`](DESIGN_FROM_ZERO.md) is authoritative where this file is imprecise;
+does not claim. [`DESIGN.md`](DESIGN.md) is authoritative where this file is imprecise;
 [`../AGENTS.md`](../AGENTS.md) is authoritative on ownership and file shape. Five-minute orientation, nothing more.
 
 ## What it is
@@ -23,33 +23,34 @@ receipts intact.
 
 ## Architecture
 
-```
-        ┌──────────────────────── HUMAN / CLIENT ─────────────────────────┐
-        │            (CLI, pi-tui, HTTP — all adapters later)             │
-        └───────────────────────────┬─────────────────────────────────────┘
-                                    │  typed verb  (never prose)
-┌───────────────────────────────────▼─────────────────────────────────────┐
-│  src/composition/   ADMISSION & MACHINE                                 │
-│  session lock + SQLite · registry · Harness.open · controller (9 verbs) │
-│  env callback · live settings · plan-digest · reconcile · backend-git   │
-└───────┬───────────────────────────────────────────────┬─────────────────┘
-        │ creates tasks / delivers signals              │ plain values only
-┌───────▼──────────────────────────────┐   ┌────────────▼─────────────────┐
-│ src/workflow/   DURABLE TASK TREE    │   │ src/ui/   PROJECTION         │
-│ JobTask (supervisor, sole JobDoc     │   │ watches → plain snapshot     │
-│ writer) ─┬─ RedTask                  │   │ dashboard (pure renderer)    │
-│          ├─ GreenTask                │   │ reads only, writes never     │
-│          ├─ ProveTask → checks/      │   └──────────────────────────────┘
-│          └─ PromoteTask              │
-└───────┬──────────────────────────────┘
-        │ sections: committed docs → prompt
-┌───────▼──────────────────────────────┐        ┌──────────────────────────┐
-│ src/context/   AGENT SHAPE           │        │ src/state/   VOCABULARY  │
-│ sections · role packs · run_tests    │◄───────┤ PlanDoc JobDoc ProofDoc  │
-│ audit wraps (wrapTool / beforeTool)  │        │ SandboxDoc · signals ·   │
-└──────────────────────────────────────┘        │ entries · JobBackend port│
-                                                └──────────────────────────┘
-        Import direction is DOWNWARD ONLY. Each zone is a barrel.
+```text
+ HUMAN / CLIENT · CLI · TUI · HTTP
+ │  typed verbs — never prose
+ ▼
+ composition · ADMISSION & MACHINE
+ │    session lock + storage open · Harness.open · the 9 verbs · registry
+ │    env callback · live settings · plan-digest · reconcile · backend-git
+ │
+ ├──────────▶ workflow · DURABLE TASK TREE
+ │              JobTask (supervisor; sole JobDoc writer)
+ │                ├─ RedTask
+ │                ├─ GreenTask
+ │                ├─ ProveTask ──▶ checks/
+ │                └─ PromoteTask
+ │              │ sections render committed documents
+ │              ▼
+ │              context · AGENT SHAPE
+ │              sections · role packs · run_tests · audit wraps
+ │
+ └──────────▶ ui · PROJECTION
+                watches → plain snapshot · pure render · never writes
+
+ state · VOCABULARY
+   PlanDoc · JobDoc · ProofDoc · SandboxDoc · signals · entries · JobBackend port
+   read by every zone; imports none of them in return
+
+ Import direction is DOWNWARD ONLY — composition → {state, workflow, context, ui boundary},
+ workflow → {state, context}, context → {state}. Each zone is a barrel.
 ```
 
 **Each phase conversation is reconstructible from committed state**: sections render `PlanDoc`/`JobDoc` by
@@ -57,29 +58,59 @@ receipts intact.
 
 ## The user flow
 
+```text
+ YOU ──▶ commitPlan(planId, plan)
+           validate · write PlanDoc · create JobTask
+         │
+         ▼
+         plan-gate ·············· sleeps on StartRequest — no process, no timer
+ YOU ──▶ start(planId)
+         │
+         ▼
+         RED ···················· fresh agent writes failing tests in /spec/
+                                  evidence = the capture command FAILING
+         │
+         ▼
+         spec-gate ·············· sleeps on SpecApproval
+                                  on approval, freezes JobDoc.approvedPlan + its digest
+ YOU ──▶ approve(planId, {approved: true})
+         │
+         ▼
+         GREEN ·················· fresh agent, audit-wrapped tools,
+                                  progress checks (self-verify only)
+         │
+         ▼
+         PROVE ·················· no agent at all — evidence check tasks
+                                  run in the worktree sandbox
+         ├──── proof did not pass ────▶ needs-human park
+         │
+         ▼
+         promote-gate ··········· sleeps on PromoteRequest
+ YOU ──▶ promote(planId)
+         │
+         ▼
+         PROMOTE ················ the ONE external effect: land the branch
+                                  memo-keyed — a resume verifies, never re-merges
+         │
+         ▼
+         terminal ··············· outcome: proved
 ```
- you: commitPlan(planId, plan)      ← the plan is validated & committed with its job task
-        │                             job parks in "plan-gate", sleeping on StartRequest
- you: start(planId)                  ─┐
-                                     │
-   RED  ── fresh agent writes failing tests ── must FAIL (that failure is the evidence)
-        │
-   ┌────▼──────────────────────────────────────────┐
-   │ GATE 1: spec-gate                             │◄── you: approve(planId, {approved})
-   │ human reads the failing spec                  │    frozen: approvedPlan.planDigest
-   └────┬──────────────────────────────────────────┘
-        │
-   GREEN ── fresh agent, coding tools + audit wraps, progress checks (self-verify)
-        │
-   PROVE ── no agent at all: evidence check tasks in the worktree
-        │
-   ┌────▼──────────────────────────────────────────┐
-   │ proof passed? → promote-gate   │  failed? → needs-human park (reason:"failed")
-   └────┬──────────────────────────────────────────┘        └──► retry / intervene
-        │
-   │ PROMOTE ── the ONE external effect: land the branch (memo-keyed,
-        │      crash-safe by design: resume verifies instead of re-merging)
-   terminal
+
+```text
+ Parked in needs-human — the job holds no process and can wait indefinitely.
+ Four typed reasons:
+
+     "disapproved"           the spec gate refused the failing spec
+     "failed"                a phase task failed, or PROVE's verdict was not "passed"
+     "budget"                RED or GREEN spent its two attempts
+     "promote-unsatisfied"   the landing evidence did not check out
+
+ Two verbs leave a park:
+
+     retry(planId, scope)            re-runs one phase — scope is "red" | "green" | "prove"
+     intervene(planId, instruction)  resumes the parked phase carrying your feedback
+
+ abortJob(planId) and cancelPlan(planId) abandon the job at any point.
 ```
 
 **Nobody can skip a gate.** Each verb first checks (outside any commit) that the job is parked in the phase it
@@ -115,5 +146,3 @@ end: 45 source files, 20 test files, and the TLA+ mechanism specs in `spec/`.
   `JobBackend` port with its host backend).
 - **Designed but unbuilt (post-MVP)**: D24, D25, D26's expiry verb, and D23's sandbox backends.
 - **Settled and implemented**: D27 (composition validation windows) and D28 (freeze-digest hardening).
-
-[`history/PLAN_FROM_ZERO.md`](history/PLAN_FROM_ZERO.md) is the archived P0–P10 build record — history, not status.

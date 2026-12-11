@@ -34,4 +34,4 @@ Sources: the 1.8.0 delta and the canonical examples, read from the pinned local 
 | waiting-only parks | Also `sleeping` states with **signals** (1.6.0) — the human-gate primitive |
 | `runtime.sleep()` | Removed in 1.4.0 → committed `{ status: "sleeping", until?, signals? }` or `sleepUntil()` |
 
-The target design for the rebuild is `docs/DESIGN_FROM_ZERO.md`; the settled decisions live in `docs/DECISION_LEDGER.md`.
+The target design for the rebuild is `docs/DESIGN.md`; the settled decisions live in `docs/DECISION_LEDGER.md`.

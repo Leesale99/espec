@@ -2,7 +2,7 @@
 (*
  * The gate machine: how a job waits for a human decision, and why no wake can be taken twice.
  *
- * What is modelled (design ledger D22 and D26, `docs/DESIGN_FROM_ZERO.md` §10.3). One job's gate-and-park machine as
+ * What is modelled (design ledger D22 and D26, `docs/DESIGN.md` §10.3). One job's gate-and-park machine as
  * committed state: the gate entry it sleeps on, the receipt and verdict a consumed signal leaves, the park round, the
  * per-key signal state, and the routing decision a wake produces. Actions:
  *
