@@ -1,21 +1,115 @@
-# Phase 2 — Interview STATE (continuation handoff, self-contained)
+# Phase 2 — Interview STATE (fresh-session handoff, self-contained)
 
 **You are starting a session with a clean context.** This document is self-contained. Execute it end to end.
 
-## What this is
+---
 
-Phase 2 of espec's product definition: a structured interview of the owner, **one question at a time**, producing `docs/PROJECT.md`. The original handoff `docs/sessions/PHASE-2-INTERVIEW.md` defines the mission, protocol, challenge list, and acceptance criteria — it remains authoritative. This file carries the live state so the interview can span multiple sessions without relying on conversation memory.
+## CURRENT STATUS (read this first)
+
+**ARCHITECTURE ROUND IN PROGRESS — D18, D19, D20 are owner-approved; the NEXT decision is D21 Storage.**
+
+- **The next session starts with exactly:**
+  `Read ./docs/sessions/PHASE-2-STATE.md and execute it end to end.`
+- `docs/sessions/PHASE-2-ARCHITECTURE.md` remains authoritative for the architecture agenda, protocol, session challenge list, and acceptance criteria — but **its researcher-first step is COMPLETE** (R24 persisted, indexed, and cited). **Do NOT repeat the initial researcher dispatch** unless a new, specific evidence gap emerges; if one does, dispatch a focused researcher and persist findings as a new `RNN` or an addendum to R24.
+- Do not restart or re-litigate the architecture round from the beginning. D17–D20 are settled; continue from D21.
+- **The architecture round is NOT complete:** D21–D27 remain, full-grain §5 is not written, the final 14-section PROJECT.md restructure is not done, and the owner has not signed off.
+
+---
 
 ## Read first (in order)
 
-1. `docs/sessions/PHASE-2-INTERVIEW.md` — mission + strict protocol + deliverable structure + acceptance criteria.
-2. `docs/OVERVIEW.md` — owner intent (read-only).
-3. `docs/PROJECT.md` — decision log; read **in full** before composing any question; re-read before every question.
-4. `docs/research/INDEX.md` — evidence base; re-read the specific `RNN` file before each topic.
+1. **This file** (`docs/sessions/PHASE-2-STATE.md`) — live state and exact next action.
+2. `docs/sessions/PHASE-2-ARCHITECTURE.md` — authoritative for the **remaining** protocol, agenda, challenge list, and architecture acceptance criteria (skip/ignore its now-complete researcher-first step).
+3. `docs/PROJECT.md` — all decisions D1–D20. Read **in full before composing any question**; **re-read before every question**.
+4. `docs/research/INDEX.md` — evidence map; then the relevant topic files before each decision, especially **R24** and **R01, R03, R06, R07, R11, R19, R23** as relevant to the item at hand.
+5. `docs/OVERVIEW.md` — owner intent (**read-only background**).
 
-## Decisions recorded so far
+`docs/sessions/PHASE-2-INTERVIEW.md` defines the original interview mission, the §Deliverable 14-section structure, and the final Phase-2 acceptance criteria; consult it for the final restructure. `docs/sessions/PHASE-2-ARCHITECTURE.md` defines the architecture session's acceptance criteria.
 
-- **D1 — Identity & audience:** personal-first OSS (MIT); owner is the first/only MVP user; single TS package in this repo, Node ≥22.19.0, pinned `pi-durable@1.11.0` + `pi-tui@1.11.0`; `sbx` behind a `SandboxBackend` adapter.
+---
+
+## Architecture round — research status (COMPLETE for initial dispatch)
+
+- **`docs/research/R24-architecture-plugins.md` is persisted and indexed** in `docs/research/INDEX.md` (focused re-verification **2026-12-28** against **pi-durable 1.11.0** and pi coding-agent extensions docs).
+- **Key constraints established by R24 (verified against pi-durable 1.11.0):**
+  - `HarnessOptions.env` is **conversation-keyed, not phase-keyed**: `(target: { conversationId, cwd?, read }, context) => ExecutionEnv`. Per-phase sandbox/mount selection must read a conversation-scoped app document via `target.read` or run through host-owned tool execution.
+  - `ToolExecutionApi.env` is a **property** (the resulting `ExecutionEnv`), **not a hook**; the only env hook is `HarnessOptions.env`.
+  - `onRunEnd` is **observe-only and not crash-durable** (called one microtask after the ending commit, never awaited, not redelivered on crash). Durable post-run work belongs in `afterRun` (returns `hookTask()` tasks).
+  - **Extensions/adapters run with process-level trust** (in-process, full OS permissions; pi-durable's `Registry` is host-owned with no trust layer; "catalogue entries and permission descriptions are not a sandbox"). **Config-only kits and trusted host-registered adapters are the supported pattern**; capability flags are not a security boundary.
+  - `ToolRegistration.subject()` is **nested-call UI metadata** (capped 1024 chars, settled nested calls only), **not test-report input** for report adapters.
+  - Wider evidence: comparable local-first tools split manifest+process isolation (VS Code), in-process hook hosts (pytest/ESLint/Biome), and subprocess protocols (git/LSP); late-2026 agent harnesses converge on config-files + hooks + trust gates, not capability-sandboxed in-process plug-ins.
+- R24 open questions are recorded in the file (trust mechanism, extension docs, etc.); no unresolved item blocks D21–D27.
+
+---
+
+## Architecture decisions recorded (owner-approved)
+
+Full text with evidence lives in `docs/PROJECT.md`.
+
+- **D17 — Workflow decomposition:** **two task kinds on one shared core substrate.** PlanTask and JobTask remain separate root task types with a physical 1:1 frozen-PlanDoc boundary (hash-verified at every gate), sharing one substrate (gate signal/decision machinery, audit ledger, retry/iteration counters, SandboxBackend, lifecycle verb framework). R11's single state machine is a **derived aggregate view** only. Binding gate naming: **PlanGate** (inside PlanTask), **RedGate** (post-RED), **ProveGate** (post-PROVE). Phase vocabulary: "Task" reserved for PlanTask/JobTask; internal steps are phases (PlanTask: PLAN → PlanGate → CREATE_JOB; JobTask: RED → RedGate → GREEN → PROVE → ProveGate → PROMOTE). Substrate is **CORE** (never a plug-in).
+- **D18 — SandboxBackend (Option A):** espec-owned minimal backend-neutral port with **trusted host-registered adapters**; core computes/freezes mount topology, adapters are translation only. Interface: `create(spec)`, `exec(session, request)`, `stop(session)`, `ensureRunning(ref)`, `destroy(ref)`. `stop` confirms stopped state (may be stop-as-destroy); `ensureRunning` warm-resumes or cold-boots. `SandboxSpec` = espec conversation ID, phase, frozen mount topology, pinned image/template, network policy. `ExecRequest` carries D12 durable exec-session ID (reissue reaps stale processes). Pi bridge via conversation-scoped `HarnessOptions.env` + conversation-scoped app doc for phase/mount descriptors. **Snapshot demoted** (not in interface; no approved behavior uses it). **MVP default/fallbacks unchanged:** Docker `sbx` v0.57.0 SDK-first with CLI fallback; microsandbox v0.8.7 first fallback; BoxLite v0.17.3 second. Config selects adapter ID only; cannot load executable code. OUT of core: backend SDKs/CLIs, image/template caching, mount/network translation, VM process management, warm/cold mechanics, stop-as-destroy, stale-process reaping. Rejected: pi-durable `ExecutionEnv` as espec port; out-of-process protocol for MVP.
+- **D19 — Check runner (Option A):** check orchestration is **core-owned** with two narrow adapter edges: `HostCommandExecutor` (start host commands) and `CheckEvidenceReader` (normalize raw results). Core interface `CheckRunner { runAgent(AgentCheckRequest): Promise<CheckRun>; runHost(HostCheckRequest): Promise<CheckRun> }`. Core binds agent calls to phase (RED → `checks.red` only; GREEN → `checks.green` only; `checks.prove` has no agent-facing tool; promote is outside `CheckRunner` and belongs to the Git/promotion architecture). Only strict-validated configured commands run; agent supplies allowed scope only — never command, cwd, env, or executable. Core owns success + D6 failure classes (`errored`/`test-failure`/`spec-defect`), deterministic classification, retry policy (**1s→2s→4s, max 3 attempts** for host-run infra errors, never burn a GREEN iteration, escalate when exhausted), audit under one durable check-run identity, and separate red-assertion vs red-compile digest classes. Same stream to agent and gate; raw result retained for evidence readers. **MVP adapter:** `LocalCommandExecutor` only required executor (worktree cwd, host env/credentials, process groups, cancellation, stdout/stderr); remote executor post-MVP. Structured readers come from D20 registry; fallback reader = process status + stdout/stderr with no language knowledge in core. OUT of core: OS spawn/reaping, shell/argv, env construction, checker installation, command text, scope-to-CLI translation, runner regexes/report parsing, language diagnostics.
+- **D20 — Report adapters (Option A):** one `ReportAdapter` port extending `CheckEvidenceReader` with `readonly id: string` and `read(result: RawCheckResult): Promise<CheckEvidence>`. Adapters **normalize evidence only**; core computes D6 outcomes, red classifications, digests, coverage flags, and RedGate preconditions. `CheckEvidence` carries process termination/timeout, runner started/executed tests, normalized failures (stable test identity, optional file/location, rule IDs, excerpt), red-assertion/red-compile/generic failure evidence incl. adapter-extracted missing-symbol facts, adapter ID, report-format version, nonfatal diagnostics. Adapters never decide coverage, approve redness, select retries, or route jobs. Rejected: finished digest/classification per adapter (policy divergence); stdout-only universal parser (loses R19 metadata, regex bloat in core). **MVP adapters:** first structured adapter = **Vitest JSON tags/meta** (TS dogfooding / first future kit); fallback = process/stdout/stderr reader incl. existing rule-ID and missing-symbol conventions; other R19 formats join registry without core changes. Trusted host-registered adapters selected by strict config or kit output; no repo auto-discovery of executable adapters. **Golden fixtures required per structured adapter** (pass/fail/compile-red/malformed/truncated/version-drift). **Malformed declared report** (selected structured adapter + missing/malformed/truncated report) = evidence/adapter error, **not a silent stdout verdict**; stdout fallback only when no usable structured report was declared; diagnostics preserved in evidence/audit. OUT of core: JSON/XML/NDJSON parsers, report locations, runner versions, tag/meta joins, stdout regexes, per-language missing-symbol extraction. `ToolRegistration.subject()` excluded (nested-call UI metadata).
+
+#### Earlier architecture context (already decided)
+
+- **D16 — First principle:** "the harness stays pure" — SMALL CORE, ports & adapters, plug-in architecture wherever a boundary exists. One dedicated architecture round before final restructure (this round).
+- **Q15 / E1–E24:** edge-case catalogue owner-approved 2026-12-24; currently marked approved in PROJECT.md as `## §11 DRAFT`; lands as §11 at the final restructure.
+
+---
+
+## Remaining architecture agenda — EXACT ORDER (next decisions)
+
+Continue from **D21**; record each as `### Dn — title (owner-approved)` in `docs/PROJECT.md` via a worker after owner approval.
+
+1. **D21 — Storage:** D11 two stores (pi-durable engine storage + espec-owned append-only `audit.db`). Is storage a port? What exactly is core? Interface sketch, MVP adapter/default/fallbacks, explicit OUT-of-core list (or explicit park with disposition).
+2. **D22 — Git layer:** D3/D12 worktrees, per-subtask settlement commits, gate-boundary commits, archive tags, promote presets. Interface sketch, MVP adapter/default/fallbacks, explicit OUT-of-core list (or explicit park with disposition).
+3. **D23 — Conversation/subagent configuration:** D8 pi-durable child-conversation patterns as configuration, never reimplementation. Interface sketch, MVP adapter/default/fallbacks, explicit OUT-of-core list (or explicit park with disposition).
+4. **D24 — TUI client:** R03/D2 standalone pi-tui app over watch/transcript APIs as a client port. Interface sketch, MVP adapter/default/fallbacks, explicit OUT-of-core list (or explicit park with disposition).
+5. **D25 — Kits:** D15 config+scaffolding plug-ins over the generic core; config-only vs code loading/trust per R24. Interface sketch, MVP adapter/default/fallbacks, explicit OUT-of-core list (or explicit park with disposition).
+6. **D26 — CLI:** D14 thin shell over a core programmatic API. Interface sketch, MVP adapter/default/fallbacks, explicit OUT-of-core list (or explicit park with disposition).
+7. **D27 — Mandatory explicit CORE list:** what can **NEVER** be a plug-in (candidates already signaled: task/gate state machines per D17, hash verification, audit-ledger writes, mount-topology policy, no-agent-PROVE, strict config validation; add/remove only by explicit owner approval).
+
+**For EVERY remaining item (D21–D27)** require: interface sketch; MVP adapter/default/fallbacks; explicit OUT-of-core list **or** explicit park with disposition. No item is done without all three.
+
+**After D27:** verify ALL architecture acceptance criteria in `PHASE-2-ARCHITECTURE.md` **before** starting the restructure. Then:
+
+8. **Full-grain §5** (System architecture) content staged in `docs/PROJECT.md`.
+9. **Final `docs/PROJECT.md` restructure** into the 14-section structure defined in `docs/sessions/PHASE-2-INTERVIEW.md` §Deliverable — every decision Dn lands in it; **E1–E24 become §11** (remove the draft section marker only at restructure); verify every `docs/OVERVIEW.md` claim is confirmed/changed/dropped.
+10. **Owner sign-off** on the final `docs/PROJECT.md`.
+
+Do **not** claim any of steps 8–10 (or D21–D27) are complete until actually done. After sign-off, Phase 3 starts with `Read ./docs/sessions/PHASE-3-PLAN.md and execute it end to end.`
+
+---
+
+## Architecture protocol (unchanged, binding)
+
+1. **One decision-forcing question per turn.** State the topic and why it matters; present options grounded in `docs/research/` with citations/dates; give YOUR recommendation with rationale; include a challenge where warranted; ask exactly **one** decision-forcing question.
+2. **Evidence-backed.** Re-read `docs/PROJECT.md` in full **before every question**, and the relevant `docs/research/` file(s) before each topic. **Do not repeat the R24 researcher dispatch** unless a specific new evidence gap emerges (then dispatch focused researcher; persist via worker).
+3. **Record continuously.** After each explicit owner answer, dispatch a `worker` to append `### Dn — title (owner-approved)` to `docs/PROJECT.md`. Re-read PROJECT.md before composing the next question.
+4. **Silence is not approval.** Ask for explicit confirm/reject. No proposed default is adopted without owner confirmation.
+5. **No silent semantic changes to D1–D16** (nor to approved D17–D20). This round shapes STRUCTURE, not product semantics. If a port design forces a semantic change, stop and ask the owner explicitly.
+6. **Challenge core bloat and plug-in trust.** Every "just this once" core addition is a D16 violation; verify code-level plug-ins are not introduced where config-only/host-registered adapters suffice; interface stability vs experimental pi-durable deps (R04).
+7. **CLI/TUI are shells:** business logic belongs behind a core API, never in either shell.
+
+---
+
+## Acceptance progress
+
+**Architecture round (per `PHASE-2-ARCHITECTURE.md`):**
+
+- R24 research persisted in `docs/research/` and cited ✅ (2026-12-28, indexed in INDEX.md).
+- D18, D19, D20 owner-approved ✅ (each with interface sketch, MVP adapter/default/fallbacks, explicit OUT-of-core list).
+- **Pending:** D21–D27 (remaining ports + mandatory explicit CORE list) ❌ not started/done; full-grain §5 content ❌ not written; final 14-section PROJECT.md restructure ❌ not done; owner sign-off ❌ not done.
+- No product semantics from D1–D16 intentionally changed (D18's snapshot demotion is interface refinement of an unused sketch; D17 vocabulary amendment only; D18–D20 shape structure, not behavior).
+
+**Phase 2 final criteria (verbatim below)** — only the §11/edge-case catalogue (Q15) is approved; OVERVIEW coverage check and final owner sign-off remain after the restructure.
+
+---
+
+## Prior decisions D1–D16 (history; full text in `docs/PROJECT.md`)
+
+- **D1 — Identity & audience:** personal-first OSS (MIT); owner is first/only MVP user; single TS package in this repo, Node ≥22.19.0, pinned `pi-durable@1.11.0` + `pi-tui@1.11.0`; `sbx` behind a `SandboxBackend` adapter.
 - **D2 — MVP cut:** walking skeleton — full local loop (PLAN → RED → RedGate → GREEN → PROVE→GREEN retry → ProveGate → Promote), TUI client. Out: remote/cloud spawning, kits, multi-workspace, HTTP/WebUI, multi-approver quorum, mutation testing at PROVE.
 - **D3 — Git & concurrency; checks topology:** branch + worktree per job on host; one fresh sandbox per phase (RED: spec RW / src `:ro`; GREEN: src RW / spec `:ro`); no agent git-write; `checks.{red,green,prove}` + `promote` all host-executed, agents call `run_check`; per-subtask host commits at subagent settlement (idempotent, NO event machinery) + two gate-boundary commits; frozen-spec hash verified by PROVE; `espec_git` read-only tool for agents; PROVE→GREEN retry brief includes failing paths' subtask commits; PROMOTE presets merge-to-main / open-PR, conflicts eject to human.
 - **D4 — RED quality:** RED never verifies its own redness; RedGate artifact is host-computed (one `red digest` script: per-rule digest {rule, failing test, excerpt, flags}); single linking convention (rule file stem = ID, @rule: tag in feature, rule ID cited in failing tests); mutation-at-PROVE post-MVP; negative controls dropped; lt-api policy/checker apparatus explicitly NOT ported (owner: too complex).
@@ -30,57 +124,67 @@ Phase 2 of espec's product definition: a structured interview of the owner, **on
 - **D13 — Product name:** keep `espec` ("for now" — rename window open until first public launch); rejected ~60 rename candidates on R21/R22 gold-rush evidence (incl. `encode`); npm `espec` to be registered promptly (squatting risk); R22 free pool + metaphor map recorded if a rename is ever revisited.
 - **D14 — Product surface (owner-approved 2026-12-24):** noun-first CLI verbs (`espec init`; bare `espec` TUI; `espec plan create|abort`; `espec job start|stop|resume|abort [--purge]`; `espec gate plan|red|proof approve|reject`; `espec gate escalate continue|return-red|abort`; `espec log [--job] [--format table|jsonl|md] [--events]` absorbing audit export); strict `espec.json` JSON Schema (unknown keys = hard error; trust boundary per D3/R10) with keys from D3–D12; directory rule singular-collective/plural-countable → `./spec` unchanged, **`./plans/` top-level amends D7's `./plan/`** (machine triad src/spec/plans vs live-human docs/ incl. KB — mounting docs/ into RED/GREEN would leak the live KB, D8 footgun); unscoped npm publish, bin `espec`, MIT, register promptly (owner action). `config.schemaVersion` resolved same day (R23): NO version field in MVP — `$schema` + strict load-time validation + errors naming key/path/binary-version; optional version field + migration machinery pre-declared as the trigger for the first breaking schema change.
 - **D15 — Kits (owner-approved 2026-12-24):** `espec init` = GENERIC language-agnostic harness (checks unwired, fail-fast at `espec job start` pre-flight; harness core pure per OVERVIEW/D3); kits = opinionated, OPT-IN npm packages (`@espec/<lang>-kit` scoped); **typescript-kit is the first kit** (owner directive); install scope = pinned deps (R17 mapping) + `./spec` scaffolding w/ R19 report metadata + `espec.json` writes (strict-validated) + report-adapter selection + optional D10 template override; governance: kits never write src / relax mounts / touch network; jqwik ≥1.10 excluded (Anti-AI clause), Jazzer.js re-verify before JS fuzzing kit. MVP boundary resolved same day (Option A): kits stay post-MVP per D2 — owner hand-wires TS during MVP, captured in-repo as the documented TS wiring example that becomes typescript-kit's install content post-MPU; only packaging is deferred, not the work.
-- **D16 — Architectural first principle + dedicated architecture session (owner-approved 2026-12-24):** "the harness stays pure" — SMALL CORE, ports & adapters, plug-in architecture wherever a boundary exists (instances already decided: SandboxBackend D10, report adapters D7/R19, kits D15, checks-as-commands D3, strict config D14b, TUI-as-client R03/D2). ONE dedicated architecture session to work the full core/ports/adapters decomposition (sandbox, report adapters, check runner, storage, git layer, conversation config, TUI, kits, CLI) before the final PROJECT.md restructure so §5 is full-grain. Researcher dispatch required before the session. Placement resolved same day (Option A, owner-approved): the session runs after Q15 and before the final restructure + sign-off, in a NEW FRESH SESSION via `docs/sessions/PHASE-2-ARCHITECTURE.md` (self-contained handoff created; researcher dispatch is its protocol step 1).
+- **D16 — Architectural first principle + dedicated architecture session (owner-approved 2026-12-24):** "the harness stays pure" — SMALL CORE, ports & adapters, plug-in architecture wherever a boundary exists (instances already decided: SandboxBackend D10, report adapters D7/R19, kits D15, checks-as-commands D3, strict config D14b, TUI-as-client R03/D2). ONE dedicated architecture session to work the full core/ports/adapters decomposition before the final PROJECT.md restructure so §5 is full-grain. Researcher dispatch required before the session (COMPLETE — R24). Placement Option A: session runs after Q15 and before final restructure + sign-off, started in a fresh session via `docs/sessions/PHASE-2-ARCHITECTURE.md`.
 
-Full text with evidence citations lives in `docs/PROJECT.md`.
+---
 
-## Remaining question bank (work in this order; adapt — skip resolved, add emergent)
+## Question bank status (historical)
 
-- **Q4–Q9 — resolved as D4–D9** (owner-approved).
-- **Q10 — resolved as D10; Q11 — resolved as D11; Q12 — resolved as D12** (owner-approved, Q12 after two amendments incl. the emergent verb-set expansion).
-- **Q13 — fully resolved as D13 (name) + D14 (surface)** (owner-approved 2026-12-24), including the `config.schemaVersion` sub-item (resolved 2026-12-24 per R23: dropped from MVP; `$schema` + strict validation + errors naming key/path/binary-version; optional version field + migration machinery pre-declared as the trigger for the first breaking schema change).
-- **Q14 — fully resolved as D15** (owner-approved 2026-12-24; MVP boundary = Option A: kits post-MVP, owner hand-wires TS, example becomes the kit's content post-MPU).
-- **Architecture session round — placement resolved (Option A, owner-approved 2026-12-24):** runs in a NEW FRESH SESSION via `docs/sessions/PHASE-2-ARCHITECTURE.md` (handoff doc created; contains mission, protocol [researcher-first], the 10-item port agenda, session challenge list, acceptance criteria). Q15 completes in the current session FIRST.
-- **Q15 — fully resolved (owner-approved 2026-12-24):** E1–E24 catalogue approved as drafted; marked approved in PROJECT.md (`## §11 DRAFT`); lands as §11 at the final restructure.
-- **Final (order confirmed):** after the architecture session (fresh session via `docs/sessions/PHASE-2-ARCHITECTURE.md`) produces D18+ decisions and full-grain §5 content — restructure `docs/PROJECT.md` from decision-log form into the 14-section required structure defined in PHASE-2-INTERVIEW.md §Deliverable (every Dn lands in it; E1–E24 becomes §11; verify every OVERVIEW.md claim is confirmed/changed/dropped); then owner sign-off. Phase 2 then ends and the owner starts Phase 3 with `Read ./docs/sessions/PHASE-3-PLAN.md and execute it end to end.`
+- **Q4–Q9** — resolved as D4–D9 (owner-approved).
+- **Q10** — resolved as D10; **Q11** — as D11; **Q12** — as D12 (owner-approved; Q12 after two amendments incl. emergent verb-set expansion).
+- **Q13** — resolved as D13 (name) + D14 (surface), incl. `config.schemaVersion` (dropped per R23).
+- **Q14** — resolved as D15 (kits; MVP boundary Option A).
+- **Q15** — resolved (owner-approved 2026-12-24): E1–E24 catalogue approved as drafted; marked approved in PROJECT.md (`## §11 DRAFT`); lands as §11 at final restructure.
+- **Interview question bank is exhausted.** All remaining Phase-2 work is the architecture round (D21–D27, §5) + final restructure + sign-off. Do NOT restart the interview question bank.
 
-## Challenge list status
+---
 
-Resolved by D1–D3: parallel jobs one repo ✅(D3); host-configured checks trust ✅(D3: host-exec, creds never in sandbox); two agents/two sandboxes state sync ✅(D3: one shared host worktree, fresh VM per phase); GREEN claims/shallow pass ✅(D3 retry brief + D6 loop budget); workspace scoping ✅(D2 cut); PROVE failure interpretation ✅(D3: host-computed brief + GREEN restart).
+## Challenge list status (historical)
 
-Resolved by D4–D6: RED quality asserted-never-verified ✅(D4 host-computed red digest); GREEN blind spot/typed languages ✅(D5: src `:ro` for RED, compile-red classified, GREEN owns all src); pre-existing tests ✅(D5: stay in place, hash-frozen, PROVE refuses tampering); failure loops ✅(D6: 3-way classification, caps, ESCALATE gate).
+Resolved by D1–D3: parallel jobs one repo ✅; host-configured checks trust ✅; two agents/two sandboxes state sync ✅; GREEN claims/shallow pass ✅; workspace scoping ✅; PROVE failure interpretation ✅.
 
-Resolved by D7–D9: subagent taxonomy vs pi ✅(D8); PlanDoc freezing vs mid-job changes ✅(D9 abort-and-replan); secrets ✅ partially (D3 host-only creds; D8 KB publishable-only; D10 deny-all network closes it fully).
+Resolved by D4–D6: RED quality ✅; GREEN blind spot/typed languages ✅; pre-existing tests ✅; failure loops ✅.
 
-Resolved by D10–D12: sandbox backend/network/image/boundary trust ✅(D10); storage & audit trail ✅(D11: two stores + append-only ledger w/ minimum event set); gate timeouts/hold-vs-reject ✅(D12: hold-forever + notify-only); abort semantics at every state ✅(D12 per-state definition); stop/resume/cancel ✅(D12 verb set, cancel rejected); rollback after bad promote ✅(D12: git-native + audit discoverability); SQLite vs remote truth ✅(mooted by D2; D11 two-store; remote shape sketched in D12 post-MVP direction).
+Resolved by D7–D9: subagent taxonomy vs pi ✅; PlanDoc freezing vs mid-job changes ✅; secrets ✅ (D3 host-only creds; D8 KB publishable-only; D10 deny-all network).
 
-Remaining open: nothing in this interview session — Q15 approved (E1–E24). Remaining Phase-2 work lives in the architecture session (fresh, `docs/sessions/PHASE-2-ARCHITECTURE.md`), then the final restructure + owner sign-off. Owner actions: npm `espec` registration; docs/ git-checkpoint decision.
+Resolved by D10–D12: sandbox backend/network/image/boundary trust ✅; storage & audit trail ✅; gate timeouts/hold-vs-reject ✅; abort semantics at every state ✅; stop/resume/cancel ✅; rollback after bad promote ✅; SQLite vs remote truth ✅.
 
-Still parked: human on critical path / gate fatigue / Jev-assisted gates (R16 verdict: Jev never sole approver, P1 shadow-advisory only — disposition recorded in D12); automated KB curation (D8, post-MVP); in-flight PlanDoc amendments (D9, post-MVP tier); mutation testing at PROVE (D4/D2, post-MVP); budget gates (D6, post-MVP); multi-approver quorum (D9/D11 k=1 shape carries it); remote/cloud spawning (D2 cut; D12 records the owner's post-MPU multiplayer sketch + open questions: DO granularity, host-project location, Pi Roam research task).
+Architecture-round challenges (core bloat, interface stability vs experimental deps R04, plug-in trust, no semantics redesign, CLI/TUI shells): **in progress** — apply on every D21–D27 question; not yet fully adjudicated (CORE list D27 is the explicit closure).
 
-## Handover notes (2026-12-24 session end)
+Still parked: human on critical path / gate fatigue / Jev-assisted gates (R16: Jev never sole approver, P1 shadow-advisory only — disposition in D12); automated KB curation (D8 post-MVP); in-flight PlanDoc amendments (D9 post-MVP tier); mutation testing at PROVE (D4/D2 post-MVP); budget gates (D6 post-MVP); multi-approver quorum (D9/D11 k=1 shape carries it); remote/cloud spawning (D2 cut; D12 records post-MPU multiplayer sketch + open questions).
 
-- Interview position (updated at session close, 2026-12-24): **interview session COMPLETE.** This session decided: D14 fully (product surface + schemaVersion dropped per R23, trigger clause pre-declared), D15 (generic default harness, opt-in opinionated kits, typescript-kit first, MVP boundary Option A), D16 (architectural first principle: pure small core / ports & adapters / plug-ins; dedicated architecture session, placement Option A), and Q15 (E1–E24 edge-case catalogue owner-approved, marked in PROJECT.md). Research persisted: R23 (config-schema versioning), indexed. Session doc created: `docs/sessions/PHASE-2-ARCHITECTURE.md`. **Next session: the owner starts the architecture session with `Read ./docs/sessions/PHASE-2-ARCHITECTURE.md and execute it end to end.`** After it: final PROJECT.md restructure (14 sections, full-grain §5, E1–E24 → §11, OVERVIEW coverage check) then owner sign-off, then Phase 3 (`Read ./docs/sessions/PHASE-3-PLAN.md and execute it end to end.`). Owner actions still pending: npm `espec` registration (acute), docs/ git checkpoint (docs/ already tracked via commit 26f5e4b; uncommitted = this session's 3 modified + 3 new files).
-- This session (2026-12-24) decided **D13 (product name: keep `espec`)** after five naming-research rounds (~60 names checked). Evidence persisted: **R22 added** (naming rounds 2–5, indexed in INDEX.md; includes the metaphor map for future glossary use and the free-name pool if a rename is ever revisited). `encode` evaluated and rejected on evidence. Key finding: the agent-verification naming namespace is strip-mined by 2026 gold-rush tools — four candidates (castellan, remontoire, mandrel, sprag) were claimed by competitors DURING the research window.
-- **Owner action pending: register npm `espec` promptly** (free as of 2026-12-23; squatting risk acute). `which espec` PATH pre-flight goes into Phase 3 acceptance checks.
-- Operational facts (carried): researcher subagents cannot write files — orchestrator persists their output via workers; oversized researcher returns preserved in the session jsonl under ~/.pi/agent/sessions/ (extract with python marker-search). **docs/ is tracked in git** (checkpoint commit 26f5e4b covered OVERVIEW, R01–R21, INDEX, and the session docs through 2026-12-24 morning; R22, R23, PHASE-2-ARCHITECTURE.md and all of this session's edits to PROJECT.md/INDEX.md/PHASE-2-STATE.md are uncommitted working-tree changes — a checkpoint commit before Phase 2 ends is still recommended).
+---
+
+## Owner actions & repo state
+
+- **Owner action still pending: register npm `espec` promptly** (free as of 2026-12-23; squatting risk acute — R21/R22). `which espec` PATH pre-flight goes into Phase 3 acceptance checks.
+- **Owner action: docs/ git checkpoint** — `docs/` is tracked in git (checkpoint commit `26f5e4b` covered OVERVIEW, R01–R21, INDEX, and session docs through 2026-12-24 morning). A checkpoint commit before Phase 2 ends is still recommended (owner decision pending).
+- **Current uncommitted working-tree changes (as of this handoff, NOT committed):** architecture work includes `docs/research/R24-architecture-plugins.md`, `docs/research/INDEX.md`, `docs/PROJECT.md`, and this `docs/sessions/PHASE-2-STATE.md`. Earlier uncommitted R22/R23/session-doc edits may also still be in the working tree; verify with `git status` before claiming anything is committed. **Do not claim any commit exists for this work.**
 - Owner's standing instructions (in force): start simple, add complexity only if GREEN proves unpredictable; anything decided can change if a better solution is found; challenge all ideas; treat lt-api as reference only, aim for simpler. Adapter architecture is an owner directive (D10). Post-MVP remote-multiplayer direction recorded in D12 (Pi Roam research task stays parked for the post-MVP design session).
-- Acceptance-criteria progress: Q13 half-resolved (name → D13); ≥15 challenge items resolved across D3–D12 (Q15 formalizes the catalogue); the final PROJECT.md restructure (14 sections) and owner sign-off remain.
+
+---
+
+## Handover notes (chronological history)
+
+- **2026-12-24 session end (interview session):** decided D14 (product surface + schemaVersion dropped per R23, trigger clause pre-declared), D15 (generic default harness, opt-in kits, typescript-kit first, MVP boundary Option A), D16 (pure small core / ports & adapters / plug-ins; dedicated architecture round, placement Option A), and Q15 (E1–E24 owner-approved). Research persisted: R23 indexed; R22 added earlier. Session doc created: `docs/sessions/PHASE-2-ARCHITECTURE.md`. [Historical pointer superseded: the architecture session has now started and D18–D20 are approved.]
+- **Architecture round so far (to present):** R24 researcher dispatch completed, persisted, indexed (re-verified 2026-12-28 against pi-durable 1.11.0); **D18 SandboxBackend, D19 Check runner, D20 Report adapters owner-approved**; STATE updated for fresh-session continuation. Next decision: **D21 Storage**.
+- Operational facts (carried): researcher subagents cannot write files — orchestrator persists their output via workers; oversized researcher returns preserved in the session jsonl under `~/.pi/agent/sessions/` (extract with python marker-search).
+
+---
 
 ## Session protocol (unchanged — from PHASE-2-INTERVIEW.md)
 
 1. **One question per turn.** State topic + why it matters; present options with sources/dates from `docs/research/`; give YOUR recommendation with rationale including a challenge where warranted; ask exactly one decision-forcing question.
-2. **Back questions with evidence.** Re-read the relevant `docs/research/` file before each topic; dispatch a `researcher` subagent to fill gaps BEFORE asking.
+2. **Back questions with evidence.** Re-read the relevant `docs/research/` file before each topic; dispatch a `researcher` subagent to fill gaps BEFORE asking (only if a real gap exists; the initial R24 dispatch is already complete).
 3. **Record continuously.** After each answered question, dispatch a `worker` to append `### Dn — title (owner-approved)` to `docs/PROJECT.md`. Re-read it before composing the next question.
 4. **Silence is not approval.** Propose a default with rationale; require explicit confirm/reject.
 5. **Challenge, don't obey.**
-6. When the bank and challenge list are exhausted: draft final PROJECT.md per the required structure; ask for sign-off.
+6. **No silent semantic changes to D1–D16** (and approved D17–D20). If a design forces one, stop and ask the owner explicitly.
+7. When the agenda is exhausted and all architecture acceptance criteria are verified: draft final PROJECT.md per the required structure; ask for sign-off.
 
-## Ending a session (do this BEFORE context fills)
+---
 
-Dispatch a `worker` to update this file: mark newly decided Dn numbers, prune the remaining bank, update challenge-list status, note anything emergent. The next session starts with: `Read ./docs/sessions/PHASE-2-ARCHITECTURE.md and execute it end to end.` (Once the architecture session is done, its own ending protocol restores the pointer to this file for the final restructure + sign-off session.) Never rely on conversation memory; every decision must already be in `docs/PROJECT.md`.
-
-## Acceptance criteria (verbatim from PHASE-2-INTERVIEW.md — verify before ending Phase 2)
+## Phase-2 acceptance criteria (verbatim from PHASE-2-INTERVIEW.md — verify before ending Phase 2)
 
 - [ ] Every claim/feature in `docs/OVERVIEW.md` is either confirmed, changed (rationale recorded), or dropped in `docs/PROJECT.md`.
 - [ ] The entire challenge list is resolved with owner decisions or explicitly parked as open items.
@@ -89,3 +193,13 @@ Dispatch a `worker` to update this file: mark newly decided Dn numbers, prune th
 - [ ] Owner has explicitly signed off on the final `docs/PROJECT.md`.
 
 After sign-off, the owner starts Phase 3 with: `Read ./docs/sessions/PHASE-3-PLAN.md and execute it end to end.`
+
+---
+
+## Ending a session (do this BEFORE context fills)
+
+Dispatch a `worker` to update this file: mark newly decided Dn numbers (D21+), prune the remaining agenda, update challenge-list and acceptance status, note anything emergent, and keep the ending pointer to THIS file. Never rely on conversation memory; every decision must already be in `docs/PROJECT.md`.
+
+The next session starts with: `Read ./docs/sessions/PHASE-2-STATE.md and execute it end to end.`
+
+(Do not point the next session at `PHASE-2-ARCHITECTURE.md` as its start command; that file is reference for the remaining protocol and acceptance criteria only.)

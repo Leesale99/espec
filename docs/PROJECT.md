@@ -303,6 +303,99 @@ No `verification.*` pointers, no catalog↔tree checker, no per-language parsers
 
 **Evidence:** R11 §"Cleanest JobTask lifecycle" (unified machine — adopted as aggregate view only), R15 P3 (intent/execution co-ownership), D3/D6/D7/D8/D9/D12 (mechanics that pay for separation), D16 (core-first principle; substrate is core), docs/research/INDEX.md naming open item (resolved by this decision).
 
+### D18 — SandboxBackend: espec-owned minimal port with trusted host adapters (owner-approved)
+
+**Decision (Option A):** espec owns a minimal, backend-neutral `SandboxBackend` port; concrete backends are trusted host-registered adapters. Core computes and freezes the phase mount topology (D3/D5/D7); adapters are translation only and cannot choose or relax it.
+
+**Interface sketch (core-owned):**
+
+```ts
+interface SandboxBackend {
+  create(spec: SandboxSpec): Promise<SandboxSession>;
+  exec(session: SandboxSession, request: ExecRequest): Promise<SandboxExec>;
+  stop(session: SandboxSession): Promise<void>;
+  ensureRunning(ref: SandboxRef): Promise<SandboxSession>;
+  destroy(ref: SandboxRef): Promise<void>;
+}
+```
+
+- `stop` confirms actual stopped state and may be implemented as stop-as-destroy (D12/R05 confirmed-stop semantics).
+- `ensureRunning` warm-resumes when possible, otherwise cold-boots from the pinned spec.
+- `SandboxSpec`: espec-owned conversation ID, phase, frozen mount topology, pinned image/template, and network policy.
+- `ExecRequest`: carries D12's durable exec-session ID; reissue first reaps stale processes.
+- `SandboxExec`: streamed output, terminal result, and cancellation.
+
+**Pi integration:** a small bridge exposes the selected sandbox through conversation-scoped `HarnessOptions.env`. Phase/mount descriptors are resolved via a conversation-scoped app document because pi-durable 1.11.0's env hook receives `{conversationId, cwd?, read}`, not a phase argument. D3's historical example-29 wording is unchanged.
+
+**MVP adapter:** Docker `sbx` v0.57.0 stays SDK-first with CLI fallback; microsandbox v0.8.7 first fallback and BoxLite v0.17.3 second — unchanged from D10.
+
+**Loading and trust:** adapters are compiled and registered by the trusted host; project config selects an adapter ID but cannot load executable adapter code. Capability flags are not treated as a security boundary.
+
+**Snapshot demoted:** D10's required sketch (`create/exec/snapshot/destroy`) no longer includes `snapshot`; no approved behavior uses it and D12 stop/resume is not snapshot restore. Any future snapshot support is a separate capability introduced for a concrete use case. This is interface refinement, not a product-semantics change.
+
+**Explicit OUT of core (adapter/host territory):** backend SDKs/CLIs, OCI/template caching, backend mount/network translation, VM process management, warm-vs-cold mechanics, stop-as-destroy, stale-process reaping.
+
+**Rejected:** Option B — adopting pi-durable `ExecutionEnv` as espec's own port (leaks the experimental dependency and a broad unstable surface); Option C — out-of-process protocol for MVP (unnecessary infrastructure and not a trust solution by itself).
+
+**Evidence:** D10/D12; R06; R24 verified 2026-12-28 against pi-durable 1.11.0.
+
+### D19 — Check runner: deterministic core with host-execution and evidence ports (owner-approved)
+
+**Decision (Option A):** check orchestration is core-owned with two narrow adapter edges — host execution and evidence reading. Fully pluggable runners are rejected because a runner could alter the GREEN retry/no-agent PROVE invariants; a wholly core runner is rejected because OS and language details would bloat core.
+
+**Interface sketch (core-owned):**
+
+```ts
+interface CheckRunner {
+  runAgent(request: AgentCheckRequest): Promise<CheckRun>;
+  runHost(request: HostCheckRequest): Promise<CheckRun>;
+}
+interface HostCommandExecutor {
+  start(command: ResolvedHostCommand, context: HostExecContext): Promise<HostCommandProcess>;
+}
+interface CheckEvidenceReader {
+  read(result: RawCheckResult): Promise<CheckEvidence>;
+}
+```
+
+- Core binds agent calls to phase: RED may only invoke `checks.red`; GREEN may only invoke `checks.green`; `checks.prove` has no agent-facing tool. Promote is outside `CheckRunner` and belongs to the Git/promotion architecture.
+- Only strict-validated configured commands run. An agent may supply the allowed scope only — never command, cwd, env, or executable.
+- Core owns success plus D6's failure classes `errored`/`test-failure`/`spec-defect`, deterministically reducing normalized evidence; evidence adapters never route tasks, retries, or GREEN iterations. Keep red-assertion and red-compile digest classes separate.
+- Preserve D6 retry semantics exactly: no mechanical policy for inline agent errors; host-run infra errors use the approved 1s→2s→4s backoff and attempt cap, never burn a GREEN iteration, and escalate when exhausted.
+- The same stream is shown to agent and gate; the raw result is retained for evidence readers; every attempt is audited under one durable check-run identity.
+- **MVP adapters:** `LocalCommandExecutor` is the only required executor — job-worktree cwd, host env/credentials, process groups, cancellation, stdout/stderr; remote executor is post-MVP. Structured evidence readers come from D20's report-adapter registry; the fallback reader uses process status plus stdout/stderr without language knowledge in core.
+
+**Explicit OUT of core (adapter/host territory):** OS spawn/reaping, shell/argv, environment construction, checker installation, command text, scope-to-CLI translation, runner regexes/report parsing, language diagnostics.
+
+**Challenge/rationale:** process execution is replaceable via the executor port, while deterministic classification, no-agent authorization, retry accounting, and audit are core invariants and stay in core.
+
+**Evidence:** D3/D5/D6/D11/D14b/D16, R10, R11, R24.
+
+### D20 — Report adapters: normalized evidence with core-owned digests and gate decisions (owner-approved)
+
+**Decision (Option A):** espec owns one `ReportAdapter` port extending `CheckEvidenceReader` with `readonly id: string` and `read(result: RawCheckResult): Promise<CheckEvidence>`. Adapters normalize evidence only; core computes D6 outcomes, red classifications, digest, coverage flags, and RedGate preconditions.
+
+**Interface sketch (core-owned):**
+
+```ts
+interface ReportAdapter extends CheckEvidenceReader {
+  readonly id: string;
+  read(result: RawCheckResult): Promise<CheckEvidence>;
+}
+```
+
+**`CheckEvidence` facts:** process termination/timeout; runner started/executed tests; normalized failures (stable test identity, optional file/location, rule IDs, excerpt); evidence for red-assertion, red-compile, and generic failures, including adapter-extracted missing-symbol facts; adapter ID, report-format version, and nonfatal diagnostics.
+
+- Adapters never decide coverage, approve redness, select retries, or route jobs.
+- **Rejected:** Option B — finished digest/classification per adapter (policy divergence); Option C — stdout-only universal parser (loses R19 metadata, regex bloat in core).
+- **MVP adapters:** first structured adapter = Vitest JSON tags/meta for TS dogfooding/first future kit; fallback = process/stdout/stderr reader including existing rule-ID and missing-symbol conventions. Other R19 formats join the registry without core changes.
+- **Loading and trust:** trusted host-registered adapters selected by strict config or kit output; no repository auto-discovery of executable adapters.
+- **Golden fixtures:** required per structured adapter for pass/fail/compile-red/malformed/truncated/version-drift.
+- **Malformed-report rule:** selected structured adapter + missing/malformed/truncated declared report = evidence/adapter error, not a silent stdout verdict; stdout fallback applies when no usable structured report was declared; fallback and diagnostics preserved in evidence/audit.
+- **Explicit OUT of core (adapter/host territory):** JSON/XML/NDJSON parsers, report locations, runner versions, tag/meta joins, stdout regexes, per-language missing-symbol extraction. `ToolRegistration.subject()` is excluded as nested-call UI metadata, not test reports.
+
+**Evidence:** D4/D5/D7/D15/D19, R19 (2026-12-23), R24 (2026-12-28).
+
 ## Open items
 
 (interview in progress — open items are collected at the end)
