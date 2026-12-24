@@ -1,0 +1,35 @@
+{
+  "name": "espec",
+  "version": "0.0.1",
+  "description": "Executable Specification — a harness that puts mechanical boundaries around the agent loop. Name reservation; implementation not yet released.",
+  "license": "MIT",
+  "author": "Aleksandar Radovanovic <aleks.rdvn@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Leesale99/espec.git"
+  },
+  "homepage": "https://github.com/Leesale99/espec#readme",
+  "bugs": {
+    "url": "https://github.com/Leesale99/espec/issues"
+  },
+  "bin": {
+    "espec": "bin/espec.js"
+  },
+  "files": [
+    "bin/"
+  ],
+  "keywords": [
+    "espec",
+    "executable-specification",
+    "spec-driven-development",
+    "bdd",
+    "agent",
+    "harness"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
