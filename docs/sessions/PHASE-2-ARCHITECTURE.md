@@ -4,13 +4,13 @@
 
 ## What this is
 
-The dedicated core/ports/adapters architecture session (D16, owner-requested and owner-approved 2026-12-24): work the full decomposition of espec into a **small pure core + ports with swappable adapters/plug-ins**, record the decisions as D17+ in `docs/PROJECT.md`, and produce full-grain §5 (System architecture) content for the final PROJECT.md restructure.
+The dedicated core/ports/adapters architecture session (D16, owner-requested and owner-approved 2026-12-24): work the full decomposition of espec into a **small pure core + ports with swappable adapters/plug-ins**, record the decisions as D18+ in `docs/PROJECT.md`, and produce full-grain §5 (System architecture) content for the final PROJECT.md restructure.
 
 **First principle (D16, binding on everything):** "the harness needs to stay pure" — keep the core small; wherever a boundary exists, model it as a port with swappable adapters / plug-ins, never core code. Already-decided instances: `SandboxBackend` (D10 — backend choice is a plug-in decision, never an architectural commitment), report adapters per runner family (D7/R19), kits as opt-in plug-ins over a generic core (D15), checks as plain host commands with zero language knowledge in core (D3), strict config as the trust boundary (D14b), TUI as a client over watch/transcript APIs (R03/D2).
 
 ## Read first (in order)
 
-1. `docs/PROJECT.md` — ALL decisions D1–D16. Read in full before composing any question; re-read before every question.
+1. `docs/PROJECT.md` — ALL decisions D1–D17. Read in full before composing any question; re-read before every question.
 2. `docs/research/INDEX.md` — then the specific files: R01 (pi-durable 1.11.0 API), R03 (pi-tui / client routes), R06 (SandboxBackend interface + landscape), R07 (engine alternatives), R11 (gate patterns), R19 (report adapters), R23 (config schema).
 3. `docs/OVERVIEW.md` — owner intent (read-only, background).
 
@@ -33,7 +33,7 @@ For each port: the interface sketch, the MVP adapter (default + fallbacks), and 
 7. **TUI client** — R03/D2: standalone pi-tui app over watch/transcript APIs as a client port (pi-tui ships no Tabs/Dashboard — composition work lives client-side).
 8. **Kits** — D15: config+scaffolding plug-ins over the generic core.
 9. **CLI** — D14: thin shell over a core programmatic API?
-10. **THE CORE LIST (mandatory output)** — an explicit, owner-approved list of what can NEVER be a plug-in. Candidates: task/gate state machines, hash verification, audit-ledger writes, mount-topology policy, no-agent-PROVE, strict config validation.
+10. **THE CORE LIST (mandatory output)** — an explicit, owner-approved list of what can NEVER be a plug-in. Candidates: task/gate state machines (D17 already declares the task/gate substrate core), hash verification, audit-ledger writes, mount-topology policy, no-agent-PROVE, strict config validation.
 
 ## Session-specific challenge list
 
