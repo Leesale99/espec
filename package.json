@@ -1,5 +1,5 @@
 {
-  "name": "espec",
+  "name": "@espec/cli",
   "version": "0.0.1",
   "description": "Executable Specification — a harness that puts mechanical boundaries around the agent loop. Name reservation; implementation not yet released.",
   "license": "MIT",
